@@ -2062,10 +2062,17 @@ class SmaractSettings(Assembly):
             alias = stages[idx][0]
         stage_settings = setting_table[alias]
         if np.any([mcs in self.pvname for mcs in ["SARES20-MCS1", "SARES20-MCS2"]]):
-            mcs_code = stage_settings["MCS"]
+            controller = "MCS"
         else:
-            mcs_code = stage_settings["MCS2"]
-        stage_settings["settings"]["sensor_type_num"] = mcs_code
+            controller = "MCS2"
+        mcs_code = stage_settings.get(controller)
+        if mcs_code is None:
+            print(
+                f"No {controller} sensor code known for {alias}; add it to "
+                "smaract_settings_collection.json. Sensor type left unchanged."
+            )
+        else:
+            stage_settings["settings"]["sensor_type_num"] = mcs_code
         self.memory.recall(input_obj=stage_settings)
 
 
