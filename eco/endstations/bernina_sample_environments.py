@@ -168,6 +168,7 @@ THC_CONFIG_FALLBACK = {
             "kwargs": {"accuracy": 0.01},
         },
         "rx": {
+            # model: SGO-93.5-S-UHV (sensor MCS1 47 / MCS2 331)
             # "id": "SARES23-USR:MOT_13",
             "id": "SARES20-MCS2:MOT_16",
             "pv_descr": "Module6:1 THz Chamber Rx",
@@ -178,6 +179,7 @@ THC_CONFIG_FALLBACK = {
             "kwargs": {"accuracy": 0.01},
         },
         "x": {
+            # model: SLC-24120-S-UHV (sensor MCS1 1 / MCS2 300)
             # "id": "SARES23-USR:MOT_14",
             "id": "SARES20-MCS2:MOT_17",
             "pv_descr": "Module6:2 THz Chamber x ",
@@ -187,6 +189,7 @@ THC_CONFIG_FALLBACK = {
             "home_direction": "back",
         },
         "z": {
+            # model: SLS-5252-S-UHV (sensor MCS1 1 / MCS2 300)
             # "id": "SARES23-USR:MOT_10",
             "id": "SARES20-MCS2:MOT_13",
             "pv_descr": "Module5:1 THz Chamber z ",
@@ -196,6 +199,7 @@ THC_CONFIG_FALLBACK = {
             "home_direction": "forward",
         },
         "ry": {
+            # model: SR-5014-S-UHV (sensor MCS1 2 / MCS2 312)
             # "id": "SARES23-USR:MOT_11",
             "id": "SARES20-MCS2:MOT_14",
             "pv_descr": "Module5:2 THz Chamber Ry",
@@ -205,6 +209,7 @@ THC_CONFIG_FALLBACK = {
             "home_direction": "back",
         },
         "rz": {
+            # model: SGO-60.5-S-HV (sensor MCS1 48 / MCS2 325)
             # "id": "SARES23-USR:MOT_12",
             "id": "SARES20-MCS2:MOT_15",
             "pv_descr": "Module5:3 THz Chamber Rz",
