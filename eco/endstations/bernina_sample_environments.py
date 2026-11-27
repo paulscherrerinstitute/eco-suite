@@ -158,7 +158,7 @@ THC_CONFIG_FALLBACK = {
     },
     "motors": {
         "inline_mirror": {
-            "id": "SARES23-USR:MOT_1",
+            "id": "SARES20-MCS2:MOT_1",
             "pv_descr": "THz Chamber Inline_Mirror",
             "direction": 1,
             "sensor": 1,
@@ -169,7 +169,7 @@ THC_CONFIG_FALLBACK = {
         },
         "rx": {
             # "id": "SARES23-USR:MOT_13",
-            "id": "SARES23-USR:MOT_16",
+            "id": "SARES20-MCS2:MOT_16",
             "pv_descr": "Module6:1 THz Chamber Rx",
             "direction": 1,
             "sensor": 47,
@@ -179,7 +179,7 @@ THC_CONFIG_FALLBACK = {
         },
         "x": {
             # "id": "SARES23-USR:MOT_14",
-            "id": "SARES23-USR:MOT_17",
+            "id": "SARES20-MCS2:MOT_17",
             "pv_descr": "Module6:2 THz Chamber x ",
             "direction": 1,
             "sensor": 1,
@@ -188,7 +188,7 @@ THC_CONFIG_FALLBACK = {
         },
         "z": {
             # "id": "SARES23-USR:MOT_10",
-            "id": "SARES23-USR:MOT_13",
+            "id": "SARES20-MCS2:MOT_13",
             "pv_descr": "Module5:1 THz Chamber z ",
             "direction": 0,
             "sensor": 1,
@@ -197,7 +197,7 @@ THC_CONFIG_FALLBACK = {
         },
         "ry": {
             # "id": "SARES23-USR:MOT_11",
-            "id": "SARES23-USR:MOT_14",
+            "id": "SARES20-MCS2:MOT_14",
             "pv_descr": "Module5:2 THz Chamber Ry",
             "direction": 0,
             "sensor": 2,
@@ -206,7 +206,7 @@ THC_CONFIG_FALLBACK = {
         },
         "rz": {
             # "id": "SARES23-USR:MOT_12",
-            "id": "SARES23-USR:MOT_15",
+            "id": "SARES20-MCS2:MOT_15",
             "pv_descr": "Module5:3 THz Chamber Rz",
             "direction": 0,
             "sensor": 48,
@@ -217,7 +217,7 @@ THC_CONFIG_FALLBACK = {
 
     "motors_cube": {
         "inc_rz": {
-            "id": "SARES23-USR:MOT_11",
+            "id": "SARES20-MCS2:MOT_11",
             "pv_descr": "Module2:2 THz Inc Cube Rz",
             "direction": 1,
             "sensor": 53,
@@ -226,7 +226,7 @@ THC_CONFIG_FALLBACK = {
             "kwargs": {"accuracy": 0.01},
         },
         "inc_z": {
-            "id": "SARES23-USR:MOT_10",
+            "id": "SARES20-MCS2:MOT_10",
             "pv_descr": "Module2:1 THz Inc Cube z ",
             "direction": 1,
             "sensor": 42,
@@ -234,7 +234,7 @@ THC_CONFIG_FALLBACK = {
             "home_direction": "back",
         },
         "inc_x": {
-            "id": "SARES23-USR:MOT_12",
+            "id": "SARES20-MCS2:MOT_12",
             "pv_descr": "Module2:3 THz Inc Cube x ",
             "direction": 1,
             "sensor": 42,
@@ -242,7 +242,7 @@ THC_CONFIG_FALLBACK = {
             "home_direction": "forward",
         },
         "inc_ry": {
-            "id": "SARES23-USR:MOT_18",
+            "id": "SARES20-MCS2:MOT_18",
             "pv_descr": "Module6:3 THz Inc Cube Ry ",
             "direction": 0,
             "sensor": 2,
@@ -253,7 +253,7 @@ THC_CONFIG_FALLBACK = {
 
     "motors_ocb": {
         "inc_x": {
-            "id": "SARES23-USR:MOT_6",
+            "id": "SARES20-MCS2:MOT_6",
             "pv_descr": "Module2:3 THz Inc Cube x ",
             "direction": 1,
             "sensor": 42,
