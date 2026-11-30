@@ -853,12 +853,20 @@ class StaeubliRobot:
     def wait_task_finished(self, poll_interval=0.05, timeout=None):
         """Block until the current task ends. Cancellable; returns its code."""
         start = time.time()
+        last_self_update = 0.0
         while self.get_task() is not None:
             self.cancellation.raise_if_cancelled()
             if timeout is not None and (time.time() - start) > timeout:
                 raise RobotError(
                     f"task {self.current_task} did not finish within {timeout} s"
                 )
+            # As in wait_ready: only a poll ends the task, so poll ourselves
+            # when no poller can.
+            if not self._polling_active() or self.link.transaction_depth:
+                now = time.time()
+                if now - last_self_update >= self.polling_interval:
+                    last_self_update = now
+                    self.update()
             time.sleep(poll_interval)
         return self.get_task_ret()
 
@@ -969,6 +977,7 @@ class StaeubliRobot:
     def update_env(self):
         """Modes, power, speed, task, frame/tool -- the slow poll."""
         current_task = self.current_task
+        requested = time.time()
         sts = self.link.execute("get_status_env", current_task)
         # The event first: a jog_reset must be known before the mode change
         # it caused, so the fallback in on_change_status stands down.
@@ -982,12 +991,12 @@ class StaeubliRobot:
         self.empty = sts[4].strip() == "1"
         self.settled = sts[5].strip() == "1"
 
-        if current_task is not None:
-            if self.simulated:
-                if time.time() - self.current_task_timestamp > 3.0:
-                    ret = -1 if self.current_task_timestamp > 0 else None
-                    self._finish_task(current_task, ret)
-            elif int(sts[6].strip()) < 0:
+        # The simulator reports task status and tcp_ret like the controller.
+        # A reply older than the current task (it ended on an event and was
+        # started again meanwhile) must not end the new one.
+        if (current_task is not None and current_task == self.current_task
+                and self.current_task_timestamp < requested):
+            if int(sts[6].strip()) < 0:
                 try:
                     ret = int(sts[7].strip())
                 except ValueError:

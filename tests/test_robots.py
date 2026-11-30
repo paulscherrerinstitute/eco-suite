@@ -16,6 +16,7 @@ import pytest
 from eco.robots import (
     BerninaRobot,
     MemoryValue,
+    RobotError,
     SimulatedController,
     Val3Error,
     Val3Link,
@@ -201,7 +202,7 @@ class TestDriver:
         assert set(robot.joint_pos) == {"j1", "j2", "j3", "j4", "j5", "j6"}
         assert set(robot.cartesian_pos) == {"x", "y", "z", "rx", "ry", "rz"}
         assert set(robot.spherical_pos) == {"r", "gamma", "delta"}
-        assert set(robot.linear_axis_pos) == {"z_lin"}
+        assert set(robot.linear_axis_pos) == {"z_lin", "z_lin_fix"}
 
     def test_working_mode_decoding(self, robot):
         robot._update_working_mode(1, 6)
@@ -271,7 +272,7 @@ class TestDriver:
     def test_setup_enables_all_motor_groups(self, robot):
         assert sorted(robot.motors) == sorted(
             ["x", "y", "z", "rx", "ry", "rz", "r", "gamma", "delta",
-             "j1", "j2", "j3", "j4", "j5", "j6", "z_lin"])
+             "j1", "j2", "j3", "j4", "j5", "j6", "z_lin", "z_lin_fix"])
 
     def test_disabling_a_group_clears_its_destination(self, robot):
         robot.set_motors_enabled(False, ["cartesian"])
@@ -313,11 +314,150 @@ class TestLinearAxis:
         with pytest.raises(Val3Error, match=reason):
             robot.motors["z_lin"].move(value)
 
+    def test_stored_arm_motions_are_discarded_first(self, robot):
+        sim = robot.link.transport
+        sim.powered = True
+        robot.move_joint(j1=robot.joint_pos["j1"] + 1)
+        assert not sim.empty
+        robot.motors["z_lin"].move(1200)
+        assert sim.empty
+
+    def test_the_tool_rides_along_in_the_lab_frame(self, robot):
+        # The base rides on the rail, the frames below f_linearAxis do not:
+        # in f_4mRad (nearly parallel to the rail) the tool moves by ~+delta.
+        robot.link.transport.powered = True
+        before = dict(robot.cartesian_pos)
+        robot.motors["z_lin"].move(robot.linear_axis_pos["z_lin"] + 100)
+        robot.update_fast()
+        assert robot.cartesian_pos["z"] - before["z"] == pytest.approx(100, abs=0.1)
+        assert robot.cartesian_pos["x"] - before["x"] == pytest.approx(0, abs=1)
+        # The next single-axis move keeps the other axes where the tool is now,
+        # not at the setpoints from before the rail move.
+        robot.motors["x"].move(before["x"] + 5)
+        assert robot.cartesian_destination["z"] == \
+            pytest.approx(robot.cartesian_pos["z"])
+
     def test_stop_uses_the_lin_stop_command(self, robot):
         sim = robot.link.transport
         sim.log.clear()
         robot.motors["z_lin"].stop()
         assert sim.log == [("lin_stop", [])]
+
+
+class TestZFix:
+    # Z-Fix: the VAL3 task ZFix moves the rail while the arm keeps the tool
+    # at its lab pose; started by comTcp zfix_move, reported in tcp_ret.
+
+    @pytest.fixture
+    def sim(self, robot):
+        sim = robot.link.transport
+        sim.powered = True
+        sim.zfix_rail_speed = 400.0
+        return sim
+
+    def test_move_keeps_the_tool_in_the_lab(self, robot, sim):
+        # The frames below f_linearAxis are fixed in the lab: the tool's pose
+        # in them stays, only the rail (and the arm's joints) move.
+        robot.update()
+        before = dict(robot.cartesian_pos)
+        z0 = robot.linear_axis_pos["z_lin"]
+        sim.log.clear()
+        assert robot.zfix_move(z0 + 40) == 1
+        assert sim.log[0] == ("zfix_move", [f"{z0 + 40!r}"])
+        robot.update()
+        assert robot.linear_axis_pos["z_lin"] == pytest.approx(z0 + 40)
+        assert robot.linear_axis_pos["z_lin_fix"] == pytest.approx(z0 + 40)
+        assert robot.cartesian_pos == pytest.approx(before)
+        assert robot.current_task is None
+        robot.update_env()
+        assert robot.is_ready()
+
+    def test_motor_waits_for_the_task(self, robot, sim):
+        z0 = robot.linear_axis_pos["z_lin"]
+        robot.motors["z_lin_fix"].moveAsync(z0 - 30)
+        assert robot.current_task is None and robot.current_task_ret == 1
+        assert robot.linear_axis_pos["z_lin"] == pytest.approx(z0 - 30)
+
+    @pytest.mark.parametrize("value, powered, reason", [
+        (1200, False, "not powered"),
+        (4.0, True, "out of range"),
+    ])
+    def test_the_controller_refuses(self, robot, value, powered, reason):
+        robot.link.transport.powered = powered
+        with pytest.raises(Val3Error, match=reason):
+            robot.zfix_move(value)
+        assert robot.current_task is None
+
+    def test_stored_motions_are_discarded_first(self, robot, sim):
+        # As on the controller: zFixMove resets the queue before it starts.
+        robot.move_joint(j1=robot.joint_pos["j1"] + 1)
+        assert not sim.empty
+        assert robot.zfix_move(robot.linear_axis_pos["z_lin"] + 10) == 1
+        assert sim.empty
+
+    def test_arm_motions_are_refused_while_it_runs(self, robot, sim):
+        sim.zfix_rail_speed = 5.0
+        robot.zfix_move(robot.linear_axis_pos["z_lin"] + 100, sync=False)
+        for move in (lambda: robot.motors["x"].move(0),
+                     lambda: robot.general_motion(j1=0),
+                     lambda: robot.move_spherical(gamma=10),
+                     lambda: robot.motors["z_lin"].move(1000)):
+            with pytest.raises(RobotError, match="Z-Fix is running"):
+                move()
+        robot.zfix_stop()
+
+    def test_soft_stop(self, robot, sim):
+        sim.zfix_rail_speed = 50.0
+        z0 = robot.linear_axis_pos["z_lin"]
+        robot.zfix_move(z0 + 100, sync=False)
+        time.sleep(0.2)
+        robot.motors["z_lin_fix"].stop()
+        with pytest.raises(RobotError, match=r"stopped on request.*\(-2\)"):
+            robot.wait_zfix(timeout=5)
+        robot.update()
+        assert z0 < robot.linear_axis_pos["z_lin"] < z0 + 100
+        robot.update_env()
+        assert robot.is_ready()
+
+    def test_stop_move_aborts_it(self, robot, sim):
+        sim.zfix_rail_speed = 50.0
+        robot.zfix_move(robot.linear_axis_pos["z_lin"] + 100, sync=False)
+        robot.stop()
+        with pytest.raises(RobotError, match=r"\(-12\)"):
+            robot.wait_zfix(timeout=5)
+
+    def test_stop_task_stops_it_softly_instead_of_killing_it(self, robot, sim):
+        sim.zfix_rail_speed = 50.0
+        robot.zfix_move(robot.linear_axis_pos["z_lin"] + 100, sync=False)
+        sim.log.clear()
+        robot.stop_task()
+        assert [c for c, a in sim.log] == ["zfix_stop"]
+
+    def test_the_event_ends_it_before_the_environment_poll(self, robot, sim):
+        robot.zfix_move(robot.linear_axis_pos["z_lin"] + 4, sync=False)
+        time.sleep(0.05)
+        robot.update_fast()          # pops zfix_done
+        assert robot.current_task is None and robot.current_task_ret == 1
+
+    def test_a_pendant_zfix_is_reported(self, robot, sim):
+        seen = []
+        robot.add_listener(lambda kind, payload: seen.append((kind, payload)))
+        sim.events.append("zfix_stopped -9")
+        robot.update_fast()
+        assert ("motion", "Z-Fix tool deviation above n_zFixMaxDev (-9)") in seen
+
+    def test_resync_without_anchor_is_refused(self, robot, sim):
+        with pytest.raises(RobotError, match=r"\(-10\)"):
+            robot.zfix_sync()
+        robot.zfix_move(robot.linear_axis_pos["z_lin"] + 4)
+        assert robot.zfix_sync() == 1
+
+    def test_power_loss_aborts_it(self, robot, sim):
+        sim.zfix_rail_speed = 50.0
+        robot.zfix_move(robot.linear_axis_pos["z_lin"] + 100, sync=False)
+        sim.powered = False
+        with pytest.raises(RobotError, match=r"\(-1\)"):
+            robot.wait_zfix(timeout=5)
 
 
 class TestReachability:

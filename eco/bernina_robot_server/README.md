@@ -172,7 +172,7 @@ No eval, plain JSON:
 | `GET /api/tree` | The frame/tool tree, with symbols missing on the controller |
 | `POST /api/tree/reload` | Re-read `tree_file`, re-check it, re-broadcast `tree` |
 | `POST /api/move` | `{"gamma": 20, "delta": 3, "wait": true}` |
-| `POST /api/stop` | Abort + stop + reset queue + resume |
+| `POST /api/stop` | Abort + stop + reset queue + resume (a running Z-Fix gets its soft stop first) |
 | `GET /api/subscribers`, `/api/commands` | Introspection |
 
 ### 3.6 The frame/tool tree

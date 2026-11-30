@@ -613,24 +613,29 @@ class PshellMotor(Assembly):
         name_pshell=None,
         unit=None,
         elog=None,
+        limits_name=None,
     ):
+        """limits_name: share another motor's soft-limit files (e.g. the
+        robot's z_lin_fix uses those of z_lin, the same rail)."""
         super().__init__(name=name)
         if not name_pshell:
             name_pshell = name
+        if not limits_name:
+            limits_name = name
         self.name_pshell = name_pshell
         self.robot = robot
         self.pc = self.robot.pc
         self.status_collection.append(self, selection="settings", recursive=False)
         self._append(
             AdjustableFS,
-            f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/robot_{name}_limit_high.json",
+            f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/robot_{limits_name}_limit_high.json",
             default_value=0,
             name="limit_high",
             is_setting=True,
         )
         self._append(
             AdjustableFS,
-            f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/robot_{name}_limit_low.json",
+            f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/robot_{limits_name}_limit_low.json",
             default_value=0,
             name="limit_low",
             is_setting=True,

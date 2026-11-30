@@ -66,13 +66,14 @@ def _choose_numbered(tr, kind, active, missing, choices):
 class RobotMotors(Assembly):
     def __init__(self, name=None, robot=None, motors=[]):
         super().__init__(name=name)
-        for [name, name_pshell, unit] in motors:
+        for [name, name_pshell, unit, *limits_name] in motors:
             self._append(
                 PshellMotor,
                 robot=robot,
                 name=name,
                 name_pshell=name_pshell,
                 unit=unit,
+                limits_name=limits_name[0] if limits_name else None,
                 is_setting=True,
                 is_display=True,
             )
@@ -140,6 +141,8 @@ class StaeubliTx200(Assembly):
         # appending pshell motors
         motors_cart = [
             ["z_lin", "z_lin", "mm"],
+            # Z-Fix: the same rail, the arm keeps the tool in place in the lab
+            ["z_lin_fix", "z_lin_fix", "mm", "z_lin"],
             ["x", "x", "mm"],
             ["y", "y", "mm"],
             ["z", "z", "mm"],

@@ -28,6 +28,28 @@ logger = logging.getLogger(__name__)
 #: How long a simulated move stays "unsettled".
 MOVE_DURATION = 0.6
 
+#: Simulated Z-Fix rail speed [mm/s]: the controller caps the rail at 25 %,
+#: 0.288 mm/s per % for 20 mm moves (measured 24 Nov 2026).
+ZFIX_RAIL_SPEED = 7.2
+ZFIX_TASK = "ZFix"
+
+
+def _rail_axis_in_frame(frame_trsf):
+    """Unit vector of the rail (z of f_ESBWorld) in a frame on f_linearAxis.
+
+    VAL3's ``world`` is the robot base, which rides on the rail, and so does
+    f_ESBWorld; f_linearAxis (z = -n_actPosLinAx) cancels the rail travel and
+    is fixed in the lab, like every frame below it. A tool carried along by
+    the rail therefore moves by +delta z_lin along this vector in the frame.
+
+    VAL3 trsf rotations: R = Rx(rx) Ry(ry) Rz(rz); the rail axis in the
+    frame is R^T e_z, i.e. the third row of R.
+    """
+    a, b, c = (math.radians(v) for v in frame_trsf[3:6])
+    return [math.sin(a) * math.sin(c) - math.cos(a) * math.sin(b) * math.cos(c),
+            math.sin(a) * math.cos(c) + math.cos(a) * math.sin(b) * math.sin(c),
+            math.cos(a) * math.cos(b)]
+
 
 class SimulatedController(BaseTransport):
     """In-process stand-in for the VAL3 TCP dispatcher."""
@@ -70,6 +92,11 @@ class SimulatedController(BaseTransport):
         self.task_ret = 0
         #: The VAL3 ``tcp_events`` FIFO; both status replies pop one entry.
         self.events = []
+        #: Z-Fix: rail speed, and the running move (None when idle).
+        self.zfix_rail_speed = ZFIX_RAIL_SPEED
+        self._zfix = None
+        #: Rail position at which the tool's lab pose was anchored.
+        self._zfix_anchor = None
 
         #: VAL3 scratch variables, including the ``tcp_p_spherical[i]`` points.
         self.variables = {"n_actPosLinAx": self.z_lin, "n_moveAbsPos": self.z_lin}
@@ -110,7 +137,7 @@ class SimulatedController(BaseTransport):
 
     @property
     def settled(self) -> bool:
-        return time.time() >= self._move_ends_at
+        return time.time() >= self._move_ends_at and self._zfix is None
 
     @property
     def empty(self) -> bool:
@@ -125,6 +152,8 @@ class SimulatedController(BaseTransport):
     # queued; restartMove() resumes it, resetMotion() discards it.
 
     def _stop_move(self):
+        # The ZFix guard sees the arm halted while the rail moves.
+        self._zfix_end(-12, "zfix_abort")
         remaining = self._move_ends_at - time.time()
         if remaining > 0:
             self._paused_remaining = remaining
@@ -136,11 +165,15 @@ class SimulatedController(BaseTransport):
             self._paused_remaining = None
 
     def _reset_motion(self):
+        self._zfix_end(-12, "zfix_abort")
         self._move_ends_at = 0.0
         self._paused_remaining = None
 
     def _finish_due_tasks(self):
+        self._zfix_advance()
         for name, (code, started) in list(self.tasks.items()):
+            if name == ZFIX_TASK:
+                continue
             if code >= 0 and time.time() - started > MOVE_DURATION:
                 del self.tasks[name]
                 self.task_ret = 0
@@ -194,11 +227,115 @@ class SimulatedController(BaseTransport):
                 f"Linear axis position out of range [5, 3912]: {args[0]}")
         if not self.powered:
             raise Val3Error("Robot not powered: the linear axis cannot move")
+        # comTcp discards the stored arm motions before the rail starts.
+        self._reset_motion()
         self.variables["n_moveAbsPos"] = value
-        self.z_lin = value
+        # The arm rides along: the tool moves in the lab-fixed frame.
+        self._set_rail(value)
         return ""
 
+    def _set_rail(self, position):
+        delta = position - self.z_lin
+        axis = _rail_axis_in_frame(self.frame_trsf)
+        self.cartesian = ([p + delta * u for p, u in zip(self.cartesian, axis)]
+                          + self.cartesian[3:])
+        self.z_lin = position
+        self.variables["n_actPosLinAx"] = position
+
     def _cmd_lin_stop(self, args):
+        # comTcp also sets b_zFixStop: a soft stop of a running Z-Fix.
+        self._zfix_end(-2, "zfix_stopped")
+        return ""
+
+    # --- Z-Fix ----------------------------------------------------------
+    # The rail runs at zfix_rail_speed and the arm compensates exactly: the
+    # tool keeps its lab pose, i.e. its pose in the frames below
+    # f_linearAxis. No ramps, no following error, no final correction; the
+    # joints are not recomputed (no IK), so the URDF view shows the arm
+    # unchanged while it should contract or relax.
+
+    def _cmd_zfix_move(self, args):
+        return self._zfix_command(args, True)
+
+    def _cmd_zfix_sync(self, args):
+        return self._zfix_command(args, False)
+
+    def _zfix_command(self, args, is_move):
+        """comTcp ``zfix_move``/``zfix_sync``: the same refusals, then the
+        task ``ZFix`` with its tcp_ret codes."""
+        if is_move:
+            try:
+                target = float(args[0])
+            except (IndexError, ValueError):
+                raise Val3Error(f"Invalid linear axis position: {args[:1]}")
+            if not 5 <= target <= 3912:
+                raise Val3Error(
+                    f"Linear axis position out of range [5, 3912]: {args[0]}")
+        if not self.powered:
+            raise Val3Error("Robot not powered")
+        if self._zfix is not None:
+            raise Val3Error("Z-Fix already running")
+        now = time.time()
+        self.tasks[ZFIX_TASK] = (1, now)
+        self.task_ret = -100
+        if not is_move:
+            # zFixResync: the simulated tool never leaves its anchor.
+            if self._zfix_anchor is None:
+                self._zfix_finish(-10)
+            else:
+                self._zfix_finish(1, "zfix_done")
+            return ""
+        # zFixMove discards stored motions (resetMotion) before it starts.
+        self._reset_motion()
+        self._zfix_anchor = self.z_lin
+        if abs(target - self.z_lin) < 0.1:
+            self._zfix_finish(1)
+            return ""
+        self._zfix = {"start": self.z_lin, "target": target, "t0": now}
+        return ""
+
+    def _zfix_set_rail(self, position):
+        # The cartesian pose stays: the arm compensates the rail exactly.
+        self.z_lin = position
+        self.variables["n_actPosLinAx"] = position
+
+    def _zfix_advance(self):
+        move = self._zfix
+        if move is None:
+            return
+        if not self.powered:
+            self._zfix = None
+            self._zfix_finish(-1, "zfix_abort")
+            return
+        span = move["target"] - move["start"]
+        travelled = self.zfix_rail_speed * (time.time() - move["t0"])
+        if travelled >= abs(span):
+            self._zfix_set_rail(move["target"])
+            self._zfix = None
+            self._zfix_finish(1, "zfix_done")
+        else:
+            self._zfix_set_rail(move["start"] + math.copysign(travelled, span))
+
+    def _zfix_end(self, code, event):
+        """Stop a running Z-Fix where the rail is now."""
+        if self._zfix is None:
+            return
+        self._zfix_advance()
+        if self._zfix is None:          # arrived meanwhile
+            return
+        self._zfix = None
+        self._zfix_finish(code, event)
+
+    def _zfix_finish(self, code, event=None):
+        self.tasks.pop(ZFIX_TASK, None)
+        self.task_ret = code
+        if event == "zfix_done":
+            self.events.append("zfix_done")
+        elif event:
+            self.events.append(f"{event} {code}")
+
+    def _cmd_zfix_stop(self, args):
+        self._zfix_end(-2, "zfix_stopped")
         return ""
 
     # --- pendant ------------------------------------------------------
@@ -406,6 +543,9 @@ class SimulatedController(BaseTransport):
         return self._fmt([self.tasks.get(n, (-1, 0))[0] for n in args])
 
     def _cmd_kill(self, args):
+        if args and args[0] == ZFIX_TASK:
+            # The real rail would run on to its target; stop it here.
+            self._zfix = None
         self.tasks.pop(args[0], None)
         return "0"
 

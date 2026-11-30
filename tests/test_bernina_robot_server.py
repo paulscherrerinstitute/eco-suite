@@ -217,6 +217,43 @@ class TestStop:
         assert submit(client, f"robot.general_motion(j1={j1 - 5})")["status"] \
             == "completed"
 
+    def test_stops_a_zfix_softly_first(self, app, client):
+        sim = app.robot.link.transport
+        sim.powered, sim.zfix_rail_speed = True, 20.0
+        try:
+            z0 = app.robot.linear_axis_pos["z_lin"]
+            # What eco's PshellMotor sends for rob.cartesian.z_lin_fix.
+            command_id = int(client.get(
+                f"/evalAsync/z_lin_fix.moveAsync({z0 + 100})&").data)
+            time.sleep(0.3)
+            assert app.robot.zfix_running()
+            sim.log.clear()
+            body = client.post("/api/stop").get_json()
+            sent = [c if c != "eval" else a[0] for c, a in list(sim.log)]
+            # The soft stop goes out before stopMove(), which would abort it.
+            assert sent.index("zfix_stop") < sent.index("stopMove()")
+            assert body["stopped"] and body["ready"], body
+            assert not app.robot.zfix_running()
+            assert app.robot.current_task_ret == -2
+            assert z0 < app.robot.linear_axis_pos["z_lin"] < z0 + 100
+            result = client.get(f"/result/{command_id}").get_json()
+            assert result["status"] in ("failed", "aborted")
+        finally:
+            sim.powered = False
+
+    def test_zfix_motor_completes_through_eval(self, app, client):
+        sim = app.robot.link.transport
+        sim.powered, sim.zfix_rail_speed = True, 400.0
+        try:
+            z0 = app.robot.linear_axis_pos["z_lin"]
+            result = submit(client, f"z_lin_fix.moveAsync({z0 - 20})&")
+            assert result["status"] == "completed", result
+            time.sleep(0.2)
+            assert app.robot.linear_axis_pos["z_lin_fix"] == \
+                pytest.approx(z0 - 20)
+        finally:
+            sim.powered = False
+
     def test_works_when_nothing_is_running(self, client):
         body = client.post("/api/stop").get_json()
         assert body["stopped"] and body["aborted"] == []
@@ -349,7 +386,7 @@ class TestStructuredApi:
     def test_status(self, client):
         status = client.get("/api/status").get_json()
         assert status["robot"]["simulated"] is True
-        assert len(status["motors"]) == 16
+        assert len(status["motors"]) == 17
 
     def test_health(self, client):
         assert client.get("/api/health").get_json()["healthy"] is True

@@ -143,6 +143,9 @@ class PseudoMotor:
                 f"{self.group} motors are not enabled; "
                 f"call robot.set_motors_enabled(True, ['{self.group}']) first"
             )
+        # Before anything that could send resetMotion(): it would abort a
+        # running Z-Fix while the rail keeps moving.
+        self.robot.assert_no_zfix()
         value = float(value)
         self.setpoint = value
         positions = self._positions
@@ -239,11 +242,20 @@ class LinearAxisMotor(PseudoMotor):
     calling VAL3 programs (setEcAo/setEcDo) through ``$exec`` is version
     dependent, and the PLC only starts a move on the MoveAbs edge, which the
     controller now pulses itself. The controller refuses a position outside
-    [5, 3912] mm and an unpowered robot.
+    [5, 3912] mm and an unpowered robot, and discards the stored arm motions
+    (``resetMotion()``) before the rail starts: arm and rail never move
+    together.
+
+    With ``keep_tool`` (axis ``z_lin_fix``) a move is a Z-Fix: the VAL3 task
+    ``ZFix`` moves the rail while the arm keeps the tool at its lab pose.
     """
 
     group = "linear_axis"
     default_unit = "mm"
+
+    def __init__(self, robot, name, unit=None, keep_tool=False):
+        super().__init__(robot, name, unit=unit)
+        self.keep_tool = keep_tool
 
     def move(self, value, sync=False):
         if self._destination is None:
@@ -252,19 +264,39 @@ class LinearAxisMotor(PseudoMotor):
                 "robot.set_motors_enabled(True, ['linear']) first"
             )
         value = float(value)
-        # Setpoint, then the MoveAbs edge (~0.2 s on the controller).
-        self.robot.link.execute("lin_move", value, timeout=2.0)
+        if self.keep_tool:
+            self.robot.zfix_move(value, sync=False)
+        else:
+            # A second MoveAbs would retarget the rail under the follower.
+            self.robot.assert_no_zfix()
+            # Setpoint, then the MoveAbs edge (~0.2 s on the controller).
+            self.robot.link.execute("lin_move", value, timeout=2.0)
         self.setpoint = value
         self.robot.linear_axis_destination[self.name] = value
         self.robot.last_remote_motion = self.group
+        if self.keep_tool and sync:
+            self.robot.wait_zfix()
         return value
+
+    def moveAsync(self, value):
+        """For Z-Fix this waits for the ZFix task and raises on failure: eco
+        runs it in the background and needs the result code. A plain rail
+        move returns at once, as before."""
+        return self.move(value, sync=self.keep_tool)
 
     def _issue_move(self, target, sync=False):  # pragma: no cover - unused
         raise NotImplementedError
 
     def stop(self):
-        """Pulse the drive's stop input; it is edge- not level-triggered."""
-        self.robot.link.execute("lin_stop", timeout=2.0)
+        """Pulse the drive's stop input; it is edge- not level-triggered.
+
+        On the controller ``lin_stop`` also requests a Z-Fix soft stop;
+        ``zfix_stop`` sends only that.
+        """
+        if self.keep_tool:
+            self.robot.zfix_stop()
+        else:
+            self.robot.link.execute("lin_stop", timeout=2.0)
 
 
 MOTOR_CLASSES = {

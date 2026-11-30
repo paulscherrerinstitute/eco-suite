@@ -59,6 +59,9 @@ REPLAYED_EVENTS = ("polling", "state", "robot_state", "tree")
 
 #: How long stop_all() waits for the arm to settle after stopMove() (s).
 STOP_SETTLE_TIMEOUT = 5.0
+#: Soft stop: rail ramp (~0.5 s), end detection (up to ~1 s) and the final
+#: correction at 20 mm/s x speed setting (10 mm at 10 % takes 5 s).
+ZFIX_STOP_TIMEOUT = 15.0
 
 #: A running poller with no successful poll for this long means every
 #: readback clients see is frozen (s).
@@ -296,12 +299,23 @@ class RobotServerApp:
             self.robot.start_polling()
         return "restarted"
 
+    def _stop_zfix(self, reason):
+        robot = self.robot
+        robot.emit("stop", f"Stopping Z-Fix: {reason}")
+        robot.zfix_stop()
+        robot.wait_task_finished(timeout=ZFIX_STOP_TIMEOUT)
+
     def stop_all(self, reason="stop requested"):
         """Stop every motion and leave the robot ready for new commands.
 
         Behind ``/api/stop``, i.e. ``rob.stop()`` and Ctrl-C in eco. It never
         queues behind a busy server and acts on every session's commands:
 
+        0. a running Z-Fix gets a soft stop first and is waited for (up to
+           ``ZFIX_STOP_TIMEOUT``): the arm follows the decelerating rail and
+           the tool ends at its start pose. ``stopMove()`` instead would halt
+           the arm while the rail coasts on. If it does not end in time the
+           steps below run anyway; on the controller they abort it (-12).
         1. ``stopMove()`` -- halt the arm at once, before anything else;
         2. stop the linear axis;
         3. abort every running command, foreground and background;
@@ -328,6 +342,8 @@ class RobotServerApp:
             # stopMove() must not be refused for it. abort_all() below cancels
             # any command that is still running.
             robot.cancellation.reset()
+            if getattr(robot, "zfix_running", lambda: False)():
+                attempt("stop Z-Fix", lambda: self._stop_zfix(reason))
             attempt("stop arm", lambda: robot.stop(reason))
             linear = robot.motors.get("z_lin")
             if linear is not None:

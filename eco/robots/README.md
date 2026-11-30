@@ -95,7 +95,7 @@ Four, all live at once; each is a set of pseudo-motors over the same arm.
 | `joint` | `j1`…`j6` | Raw joint angles [deg]. |
 | `cartesian` | `x y z rx ry rz` | Pose in the active **frame** [mm, deg]. |
 | `spherical` | `r gamma delta` | Detector distance and scattering angles. eco calls `r` → `t_det`. |
-| `linear_axis` | `z_lin` | The rail the arm hangs from [mm]. A real servo, not a pseudo-motor. |
+| `linear_axis` | `z_lin`, `z_lin_fix` | The rail the arm hangs from [mm]. A real servo, not a pseudo-motor. `z_lin_fix` is a Z-Fix move: the tool keeps its lab pose. |
 
 **Spherical is the physics one.** The detector must keep pointing at the
 sample, so orientation is a *function* of direction:
@@ -114,6 +114,43 @@ distance; a straight line would cut a chord through the sample. If the arm is
 not currently sitting on a spherical pose (a previous cartesian move left it
 pointing elsewhere), the whole thing degrades to one cartesian move, because
 arcing from an off-sphere start is meaningless.
+
+## Z-Fix: moving the rail with the tool kept in place
+
+`robot.zfix_move(z_lin)` (or the motor `z_lin_fix`) sends `zfix_move <pos>`.
+The controller runs the VAL3 task `ZFix`: the arm follows the measured rail
+position, and a final `movel` puts the tool exactly back at its lab pose.
+
+VAL3's `world` is the robot base, which rides on the rail, and so does
+`f_ESBWorld`. `f_linearAxis` (`z = -n_actPosLinAx`) cancels the rail travel
+and is fixed in the lab, as are all frames below it (`f_4mRad`, ...). Relative
+to the sample, therefore:
+
+| Move | Tool | cartesian/spherical readback |
+|---|---|---|
+| `z_lin` | moves with the rail | shifts by Δz_lin along the rail axis |
+| `x`, `y`, `z`, ... | moves | changes |
+| `z_lin_fix` | stays; the arm contracts or relaxes | stays |
+
+* The result is `tcp_ret` of the task (`ZFIX_RET` in `bernina.py`: 1 done,
+  -2 stopped on request, -12 arm halted, ...). `zfix_move(sync=True)` and
+  `z_lin_fix.moveAsync()` wait for it and raise `RobotError` unless it is 1.
+  The events `zfix_done`/`zfix_stopped`/`zfix_abort` end the wait early; the
+  environment poll is the fallback (the early refusals send no event).
+* While `ZFix` runs every arm motion is refused (`assert_no_zfix`): a queued
+  move would mix into the follower, and `resetMotion()` would abort it while
+  the rail keeps going. `stop_task()` sends the soft stop instead of killing it.
+* `zfix_stop()` / `z_lin_fix.stop()`: soft stop (rail decelerates, the arm
+  follows, tool ends at its start pose, -2). `/api/stop` does this first and
+  waits up to 15 s before its usual `stopMove()`/`resetMotion()`.
+* `zfix_sync()`: after an abort, move back to the anchor pose.
+
+The simulator runs the rail at `zfix_rail_speed` (7.2 mm/s, the 25 % cap)
+and keeps the cartesian pose; a plain `lin_move` shifts it along the rail
+axis of the active frame. It models the refusals and the soft stop, -12 on
+`stopMove`/`resetMotion`/jog, -1 on power loss and `zfix_sync`; not the
+ramps, the following error, or the joint angles (no inverse kinematics, so
+the URDF view of a simulated Z-Fix shows the arm riding along unchanged).
 
 ## Pseudo-motor semantics
 

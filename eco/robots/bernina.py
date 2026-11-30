@@ -18,6 +18,7 @@ detector. On top of the generic driver this module adds:
 from __future__ import annotations
 
 import logging
+import time
 
 import numpy as np
 
@@ -50,7 +51,35 @@ DEFAULT_ROBOT_POLLING = 0.2      # s; pshell said 200 ms
 DEFAULT_SPEED = 100
 
 SPHERICAL_AXES = ["r", "gamma", "delta"]
-LINEAR_AXES = ["z_lin"]
+#: ``z_lin_fix`` is the same rail as ``z_lin``, moved by Z-Fix: the arm
+#: compensates so that the tool keeps its pose in the lab.
+LINEAR_AXES = ["z_lin", "z_lin_fix"]
+ZFIX_AXES = ["z_lin_fix"]
+
+#: VAL3 task of a Z-Fix move (comTcp ``zfix_move``/``zfix_sync``).
+ZFIX_TASK = "ZFix"
+#: ``tcp_ret`` of the ZFix task (VAL3 ``zFixMove``/``zFixResync``).
+ZFIX_RET = {
+    1: "done",
+    -1: "robot not powered",
+    -2: "stopped on request (tool back at its start pose)",
+    -3: "target outside [5, 3912] mm",
+    -4: "speed setting not taken over by the linear axis PLC",
+    # Since VAL3 zFixMove resets the queue itself; before, -5 meant the
+    # queue was not empty.
+    -5: "arm not at rest 2 s after discarding the stored motions",
+    -6: "target not reachable",
+    -7: "rail stalled",
+    -8: "linear axis error",
+    -9: "tool deviation above n_zFixMaxDev",
+    -10: "resync refused (no anchor, other tool, or anchor too far away)",
+    -11: "ZFix task stopped with a runtime error",
+    -12: "arm halted (Move key released or jog mode); use zfix_sync()",
+}
+
+
+def zfix_message(ret):
+    return f"Z-Fix {ZFIX_RET.get(ret, 'ended with unknown code')} ({ret})"
 
 #: Dotted parent chains, used to present a frame/tool as a path. A bare symbol
 #: that appears in one of these expands to everything up to and including it.
@@ -254,12 +283,18 @@ class BerninaRobot(StaeubliRobot):
 
     def get_linear_axis_pos(self, return_dict=True):
         value = self.link.get_float("n_actPosLinAx")
-        return {"z_lin": value} if return_dict else value
+        if not return_dict:
+            return value
+        return {name: value for name in LINEAR_AXES}
 
     def get_spherical_destination(self, tool=None, frame=None):
         return self.get_spherical_pos(frame=frame)
 
     def on_positions_updated(self):
+        # z_lin_fix is the same rail; clients read it from the position dict.
+        if "z_lin" in self.linear_axis_pos:
+            for name in ZFIX_AXES:
+                self.linear_axis_pos[name] = self.linear_axis_pos["z_lin"]
         self.update_spherical_pos()
 
     def on_environment_updated(self):
@@ -447,6 +482,7 @@ class BerninaRobot(StaeubliRobot):
 
     def general_motion(self, **kwargs):
         """Move in whichever coordinate system the keywords name, and wait."""
+        self.assert_no_zfix()
         self.reset_motion()
         name, move = self._dispatch_motion(kwargs)
         if move is None:
@@ -465,6 +501,8 @@ class BerninaRobot(StaeubliRobot):
         ``simulate=True`` returns 11 interpolated poses (in ``coordinates``,
         "joint" or "cartesian") from the controller instead of moving.
         """
+        if not simulate:
+            self.assert_no_zfix()
         frame = self.frame() if frame is None else frame
         tool = self.tool() if tool is None else tool
         desc = self.default_desc if desc is None else desc
@@ -514,6 +552,8 @@ class BerninaRobot(StaeubliRobot):
         to the equivalent pose, since arcing from an off-sphere start is
         meaningless.
         """
+        if not simulate:
+            self.assert_no_zfix()
         frame = self.frame() if frame is None else frame
         tool = self.tool() if tool is None else tool
         desc = self.default_desc if desc is None else desc
@@ -633,6 +673,8 @@ class BerninaRobot(StaeubliRobot):
                    tool=None, desc=None, sync=False, simulate=False,
                    coordinates="joint"):
         """Direct joint-space motion. Simulation is a plain linear ramp."""
+        if not simulate:
+            self.assert_no_zfix()
         desc = self.default_desc if desc is None else desc
         tool = self.tool() if tool is None else tool
         current = self.get_joint_pos(return_dict=True)
@@ -741,6 +783,107 @@ class BerninaRobot(StaeubliRobot):
     def set_local(self):
         self.set_profile("default")
 
+    # -------------------------------------------------------------- Z-Fix
+
+    def zfix_move(self, z_lin, sync=True, timeout=None):
+        """Move the linear axis while the tool keeps its pose in the lab.
+
+        Runs the VAL3 task ``ZFix``: the arm follows the measured rail
+        position and ends exactly at the start pose (see
+        ``ROBOT_IMPLEMENTATION.md`` §2.7). The frames below f_linearAxis are
+        fixed in the lab, so the cartesian and spherical readbacks stay put
+        while the arm contracts or relaxes. With ``sync`` this waits for the
+        task and raises :class:`RobotError` unless it returns 1 (done).
+        Arm motions are refused while it runs; :meth:`zfix_stop` stops it.
+        """
+        return self._zfix_start("zfix_move", float(z_lin), sync=sync,
+                                timeout=timeout)
+
+    def zfix_sync(self, sync=True, timeout=None):
+        """After an abort, move the tool back to its Z-Fix start pose."""
+        return self._zfix_start("zfix_sync", sync=sync, timeout=timeout)
+
+    def zfix_stop(self):
+        """Soft stop: the rail decelerates, the arm follows it to rest and
+        the tool ends at its start pose (``tcp_ret`` -2). A second stop
+        during the soft stop stops rail and arm at once (-12)."""
+        self.link.execute("zfix_stop", timeout=2.0)
+
+    def zfix_running(self) -> bool:
+        return self.current_task == ZFIX_TASK
+
+    def assert_no_zfix(self):
+        """Arm motions would mix into the follower's queue, and any
+        ``resetMotion()`` aborts it while the rail keeps moving."""
+        if self.zfix_running():
+            raise RobotError("Z-Fix is running; wait for it or stop it "
+                             "(zfix_stop / rob.stop()) first")
+
+    def _zfix_start(self, cmd, *args, sync=True, timeout=None):
+        if self.current_task is not None:
+            raise RobotError(f"ongoing task: {self.current_task}")
+        # comTcp refuses a bad target, no power, a speed mismatch and a
+        # running ZFix with an error reply; all else is reported in tcp_ret.
+        self.link.execute(cmd, *args, timeout=2.0)
+        self.current_task, self.current_task_ret = ZFIX_TASK, None
+        self.current_task_timestamp = time.time()
+        self.last_remote_motion = "linear_axis"
+        self.set_state(RobotState.BUSY)
+        if sync:
+            return self.wait_zfix(timeout)
+        return None
+
+    def wait_zfix(self, timeout=None):
+        """Wait for the ZFix task; raise unless it returned 1."""
+        ret = self.wait_task_finished(timeout=timeout)
+        if ret != 1:
+            raise RobotError(zfix_message(ret))
+        return ret
+
+    def check_task(self):
+        """Also adopt a running ZFix, e.g. after a server restart. It is not
+        a high-level task: stop_task() must not kill it (the rail would go
+        on without the arm)."""
+        task = super().check_task()
+        if task is None and self.get_task_status(ZFIX_TASK)[0] >= 0:
+            self.current_task, self.current_task_ret = ZFIX_TASK, None
+            logger.info("adopted running task: %s", ZFIX_TASK)
+        return self.current_task
+
+    def stop_task(self):
+        if self.zfix_running():
+            self.zfix_stop()
+            return
+        super().stop_task()
+
+    def on_event(self, event):
+        super().on_event(event)
+        name, _, arg = event.partition(" ")
+        if name not in ("zfix_done", "zfix_stopped", "zfix_abort"):
+            return
+        try:
+            ret = 1 if name == "zfix_done" else int(arg)
+        except ValueError:
+            ret = None
+        if self.zfix_running():
+            # Faster than the environment poll, which remains the fallback
+            # (the early refusals end the task without an event).
+            self._finish_task(ZFIX_TASK, ret)
+        else:
+            # Started from the pendant's Z-Fix page.
+            self.emit("motion", zfix_message(ret))
+
+    def on_task_finished(self, task, ret):
+        super().on_task_finished(task, ret)
+        if task != ZFIX_TASK:
+            return
+        msg = zfix_message(ret)
+        if ret == 1:
+            logger.info(msg)
+        else:
+            logger.warning(msg)
+        self.emit("motion", msg)
+
     # -------------------------------------------------------------- motors
 
     def set_motors_enabled(self, value, pseudos=("cartesian", "spherical",
@@ -767,6 +910,12 @@ class BerninaRobot(StaeubliRobot):
         "linear_axis": (LINEAR_AXES, LinearAxisMotor, "linear_axis_destination"),
     }
 
+    @staticmethod
+    def _make_motor(cls, robot, axis):
+        if cls is LinearAxisMotor:
+            return cls(robot, axis, keep_tool=axis in ZFIX_AXES)
+        return cls(robot, axis)
+
     def _read_destination(self, group):
         return {
             "cartesian": lambda: self.get_cartesian_pos(return_dict=True),
@@ -787,7 +936,8 @@ class BerninaRobot(StaeubliRobot):
             return
         self.motors_enabled[group] = value
         if value:
-            self.motor_groups[group] = {a: cls(self, a) for a in axes}
+            self.motor_groups[group] = {a: self._make_motor(cls, self, a)
+                                        for a in axes}
             destination = self._read_destination(group)
             setattr(self, destination_attr, destination)
             if group in ("cartesian", "spherical", "linear_axis"):
