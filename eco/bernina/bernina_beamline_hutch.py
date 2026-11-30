@@ -349,9 +349,9 @@ namespace.append_obj(
     },
     illumination_mpod=[
         {
-            "pvbase": "SARES21-PS7071",
+            "pvbase": "SARES20-MPD1",
             "channel_number": 5,
-            "module_string": "LV_OMPV_1",
+            "module_string": "1",
             "name": "illumination",
         }
     ],
@@ -406,9 +406,9 @@ namespace.append_obj(
     },
     illumination_mpod=[
         {
-            "pvbase": "SARES21-PS7071",
+            "pvbase": "SARES20-MPD1",
             "channel_number": 5,
-            "module_string": "LV_OMPV_1",
+            "module_string": "1",
             "name": "illumination",
         }
     ],

@@ -1,6 +1,6 @@
 from eco.xoptics.attenuator_safety_bernina import AttenuatorSafetyBernina
 from scipy import constants
-from eco.devices_general.powersockets import MpodChannel, NEW_MpodChannel
+from eco.devices_general.powersockets import NEW_MpodChannel
 from eco.devices_general.vacuum import VacuumGauge
 from eco.devices_general.wago import AnalogOutput
 from eco.devices_general.cameras_swissfel import CameraBasler
@@ -464,7 +464,7 @@ class High_field_thz_chamber(Assembly):
         if illumination_mpod:
             for illu in illumination_mpod:
                 self._append(
-                    MpodChannel,
+                    NEW_MpodChannel,
                     illu["pvbase"],
                     illu["channel_number"],
                     module_string=illu["module_string"],

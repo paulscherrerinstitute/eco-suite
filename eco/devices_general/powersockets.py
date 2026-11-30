@@ -365,6 +365,7 @@ class NEW_MpodFlags(Assembly):
         return int("{0:015b}".format(int(value))[-1 * (index + 1)]) == 1
 
 
+@spec_convenience
 class NEW_MpodChannel(Assembly):
     def __init__(self, pvbase, channel_number, module_string, name=None):
         super().__init__(name=name)
