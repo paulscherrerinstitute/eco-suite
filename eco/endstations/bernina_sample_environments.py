@@ -158,7 +158,7 @@ THC_CONFIG_FALLBACK = {
     },
     "motors": {
         "inline_mirror": {
-            "id": "SARES20-MCS2:MOT_1",
+            "id": "SARES20-MCS2:MOT_9",
             "pv_descr": "THz Chamber Inline_Mirror",
             "direction": 1,
             "sensor": 1,
