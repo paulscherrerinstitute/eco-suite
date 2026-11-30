@@ -393,8 +393,10 @@ class High_field_thz_chamber(Assembly):
                 )
 
             def home_smaract_stages_cube():
-                return self.home_smaract_stages(
-                    motor_configuration=self.motor_configuration_cube
+                # through the class: on the instance, home_smaract_stages is
+                # the "Home Smaract Stages" trigger, which drops arguments
+                return High_field_thz_chamber.home_smaract_stages(
+                    self, motor_configuration=self.motor_configuration_cube
                 )
 
             def set_stage_config_cube():
