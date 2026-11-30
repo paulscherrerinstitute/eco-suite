@@ -32,6 +32,7 @@ import os
 import getpass
 import subprocess
 import tempfile
+import shutil
 import html as _html
 from rich.progress import track
 from eco import Adjustable, Detector
@@ -286,28 +287,6 @@ def _patch_prelude(
     loaded, bound = _bound_and_loaded_names(tree)
     need(loaded - bound, max(len(history) - 1, 0))
     return imports, sorted(cells.items()), notes
-
-
-_HTML_PAGE_CSS = """
-:root { color-scheme: light dark; }
-body { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
-       font-size: 13px; margin: 8px; }
-table { border-collapse: collapse; }
-th, td { padding: 2px 8px; text-align: left; vertical-align: top;
-         border-bottom: 1px solid rgba(128, 128, 128, 0.3); }
-th { position: sticky; top: 0; background: Canvas; }
-"""
-
-
-def _html_page(body, title=""):
-    """`body` (an HTML fragment, e.g. a display table) as a page of its own,
-    for a logbook attachment."""
-    return (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        f"<title>{_html.escape(title)}</title><style>{_HTML_PAGE_CSS}</style>"
-        f"</head><body>{body}</body></html>"
-    )
 
 
 class IncompleteInitialisationError(Exception):
@@ -1354,6 +1333,9 @@ class Assembly:
         attach_status_file=True,
         pgroup=None,
         display_filename=None,
+        figures=None,
+        figure_stem="plot",
+        interactive_figures=True,
     ):
         """Post this assembly's status to the logbook: `text` (markdown, or
         html with text_encoding="html"), its display table and, with
@@ -1361,9 +1343,17 @@ class Assembly:
 
         attach_display: True puts the table into the message itself;
         "file" attaches it instead as an HTML page (`display_filename`,
-        default "status_<name>.html"), so the message stays short -- the
-        scilog viewer shows it as a bar that opens it on click, SciLog as a
-        link; False leaves it out."""
+        default "status_<name>.html") with the table and the full status as
+        a tree that opens on click -- the message stays short; the scilog
+        viewer shows the page as a bar that opens it on click, SciLog as a
+        link. False leaves the table out.
+
+        figures: matplotlib figures to add, each as a PNG shown in the post
+        ('<figure_stem>.png', numbered if several) and, with
+        interactive_figures, as an interactive plot to open on click (the
+        same name, .html; see eco.utilities.elog_html)."""
+        from eco.utilities import elog_html
+
         if elog is None:
             elog = self._get_elog()
         message = ""
@@ -1376,11 +1366,25 @@ class Assembly:
                 message += markdown(text)
             else:
                 message += text
-        if files is None:
-            files = []
-        else:
-            files = list(files)  # the caller's list stays as it was
-        temporary = []
+        files = [] if files is None else list(files)  # the caller's list stays as it was
+        tmpdir = None
+
+        def temporary(name):
+            nonlocal tmpdir
+            if tmpdir is None:
+                tmpdir = Path(tempfile.mkdtemp(prefix="eco_elog_"))
+            return tmpdir / name
+
+        name = self.alias.get_full_name()
+        for i, fig in enumerate(figures or []):
+            stem = figure_stem if len(figures) == 1 else f"{figure_stem}{i + 1}"
+            try:
+                files += elog_html.plot_files(
+                    fig, stem, temporary(""), html=interactive_figures
+                )
+            except Exception as exc:
+                print(f"status_to_elog: figure {stem} left out ({type(exc).__name__}: {exc})")
+        stat = None
         if attach_display:
             # show_triggers=True: unlike the terminal repr, a status
             # snapshot going into the logbook is documenting what the
@@ -1390,23 +1394,27 @@ class Assembly:
             # the terminal case
             table = self.get_display_str(tablefmt="html", show_triggers=True)
             if attach_display == "file":
-                name = self.alias.get_full_name()
-                filepath = Path(tempfile.mkdtemp(prefix="eco_elog_")) / (
-                    display_filename or f"status_{name}.html"
+                stat = self.get_status()
+                filepath = temporary(display_filename or f"status_{name}.html")
+                plain = json.loads(json.dumps(stat, cls=NumpyEncoder, default=str))
+                body = (
+                    f"<h3>{_html.escape(filepath.stem)}</h3>{table}"
+                    "<h3>Full status</h3>"
+                    + elog_html.dict_tree_html(plain, key=name, open_levels=1)
                 )
-                filepath.write_text(_html_page(table, title=filepath.stem), encoding="utf-8")
+                filepath.write_text(
+                    elog_html.html_page(body, title=filepath.stem), encoding="utf-8"
+                )
                 files.append(filepath)
-                temporary.append(filepath)
             else:
                 message += table
         if attach_status_file:
-            stat = self.get_status()
-            tmppath = Path("/tmp")
-            filepath = tmppath / Path(
-                f"status_{self.alias.get_full_name()}_{datetime.now().isoformat()}.json"
+            if stat is None:
+                stat = self.get_status()
+            filepath = Path("/tmp") / Path(
+                f"status_{name}_{datetime.now().isoformat()}.json"
             )
             with open(filepath, "w") as f:
-                # json.dump(stat, f, cls=NumpyEncoder, indent=4)
                 json.dump(stat, f, indent=4, cls=NumpyEncoder)
             files.append(filepath)
 
@@ -1424,12 +1432,8 @@ class Assembly:
                 **post_kwargs,
             )
         finally:
-            for filepath in temporary:
-                filepath.unlink(missing_ok=True)
-                try:
-                    filepath.parent.rmdir()
-                except OSError:
-                    pass
+            if tmpdir is not None:
+                shutil.rmtree(tmpdir, ignore_errors=True)
         # tags=[],
 
     def get_failed_components(self):

@@ -191,6 +191,7 @@ scientific Python libraries.
    alarm_phones
    run_history
    scilog_viewer
+   elog_run_posts
    storage
    shared_files
 

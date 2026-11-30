@@ -339,6 +339,15 @@ class EpicsDaq:
                 plotfilename.as_posix(),
             )
             files.append(plotfilename)
+            # the same plot to zoom and read values from, opened on click
+            from eco.utilities.elog_html import interactive_plot_html
+
+            htmlfilename = plotfilename.with_suffix(".html")
+            htmlfilename.write_text(
+                interactive_plot_html(scan.fig, title=scan.description() or None),
+                encoding="utf-8",
+            )
+            files.append(htmlfilename)
             # print(plotfilename, plotfilename.as_posix())
 
         except Exception:

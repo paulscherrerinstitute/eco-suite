@@ -3,7 +3,7 @@ from markdown import markdown
 from scilog import SciLog, LogbookMessage
 from getpass import getuser as _getuser
 from getpass import getpass as _getpass
-import os, datetime, subprocess, html, uuid
+import os, datetime, subprocess
 import urllib3
 from pathlib import Path
 
@@ -13,53 +13,9 @@ from eco.utilities.secrets_gopass import get_gopass_password
 urllib3.disable_warnings()
 
 
-_DICT_TREE_CSS = """
-body { font-family: -apple-system, Helvetica, Arial, sans-serif; font-size: 13px; margin: 8px; }
-details { margin-left: 14px; }
-summary { cursor: pointer; font-weight: 600; }
-summary:hover { color: #0366d6; }
-.leaf { margin-left: 14px; font-family: Menlo, Consolas, monospace; }
-.leaf .key { font-weight: 600; }
-.leaf .val { color: #22863a; }
-"""
-
-
-def _render_dict_node(obj, key=None):
-    """Recursively render a value as nested <details>/<summary> HTML (no JS)."""
-    if isinstance(obj, dict):
-        label = html.escape(str(key)) if key is not None else "{ }"
-        inner = "".join(_render_dict_node(v, k) for k, v in obj.items()) or "<div class='leaf'><em>empty</em></div>"
-        return f"<details open><summary>{label}</summary>{inner}</details>"
-    elif isinstance(obj, (list, tuple)):
-        label = f"{html.escape(str(key))} [{len(obj)}]" if key is not None else f"[{len(obj)}]"
-        inner = "".join(_render_dict_node(v, i) for i, v in enumerate(obj)) or "<div class='leaf'><em>empty</em></div>"
-        return f"<details><summary>{label}</summary>{inner}</details>"
-    else:
-        keytxt = f"<span class='key'>{html.escape(str(key))}:</span> " if key is not None else ""
-        return f"<div class='leaf'>{keytxt}<span class='val'>{html.escape(repr(obj))}</span></div>"
-
-
-def dict_to_html(data, title="data"):
-    """Render a nested dict/list structure as a self-contained, collapsible HTML
-    page (plain HTML5 <details>/<summary>, no JavaScript dependency)."""
-    body = _render_dict_node(data, key=title)
-    return (
-        f"<!doctype html><html><head><meta charset='utf-8'><title>{html.escape(title)}"
-        f"</title><style>{_DICT_TREE_CSS}</style></head><body>{body}</body></html>"
-    )
-
-
-def write_dict_html(data, filepath=None, title="data", directory=""):
-    """Write dict_to_html(data) to disk and return the Path to it.
-
-    If filepath is not given, a file named '<title>_<uuid>.html' is created in
-    `directory` (or the current directory)."""
-    if filepath is None:
-        fname = f"{title}_{uuid.uuid4().hex[:8]}.html"
-        filepath = Path(directory) / fname if directory else Path(fname)
-    filepath = Path(filepath)
-    filepath.write_text(dict_to_html(data, title=title))
-    return filepath
+# the collapsible dict pages moved to eco.utilities.elog_html (no scilog
+# import needed there); the names stay importable from here
+from eco.utilities.elog_html import dict_to_html, write_dict_html  # noqa: E402,F401
 
 
 def _again_if_expired(log, call, *args, **kwargs):

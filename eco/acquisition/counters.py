@@ -8,6 +8,7 @@ from eco.acquisition import peak_analysis as _peak
 from eco.elements.protocols import Detector, MonitorableValueUpdate, resolve_lazy
 from eco.utilities.datafiles import ensure_dir, ensure_group_writable
 from eco.utilities import mainthread
+from eco.utilities.elog_html import interactive_plot_html
 from collections import namedtuple
 from types import SimpleNamespace
 from escape import ArrayTimestamps
@@ -593,6 +594,15 @@ class CounterValue:
                 mainthread.on_main(self._state(scan).fig.savefig)(plotfilename.as_posix())
                 ensure_group_writable(plotfilename)  # savefig also uses the umask
                 files.append(plotfilename)
+                # the same plot to zoom and read values from, opened on click
+                # in the logbook (eco.utilities.elog_html)
+                htmlfilename = plotfilename.with_suffix(".html")
+                page = mainthread.on_main(interactive_plot_html)(
+                    self._state(scan).fig, title=scan.description() or None
+                )
+                htmlfilename.write_text(page, encoding="utf-8")
+                ensure_group_writable(htmlfilename)
+                files.append(htmlfilename)
             # print(plotfilename, plotfilename.as_posix())
 
         except Exception as exc:

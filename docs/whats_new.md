@@ -50,7 +50,13 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
   `eco.acquisition.scan_title`. The status table is attached as
   `run1234_status.html`, which the SciLog viewer opens on click and SciLog
   shows as a link; the status JSON is attached as before.
-  `status_to_elog(attach_display="file")` does the same for any assembly.
+  `status_to_elog(attach_display="file")` does the same for any assembly;
+  the attached page also has the full status as a tree that opens on click.
+- **Plots in the logbook can be zoomed**: a counter's end-of-scan post has
+  its plot as PNG and as an interactive page (`<name>.html`, next to the data
+  file), opened on click in the SciLog viewer. Any figure:
+  `status_to_elog(figures=[fig])` or `eco.utilities.elog_html`. See
+  {doc}`elog_run_posts`.
 
 *Diffraction (`recspace`)*
 
