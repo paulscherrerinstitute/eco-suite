@@ -344,8 +344,6 @@ namespace.append_obj(
     fina_hex_angle_offset="/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/hex_pi_angle_offset.json",
     xp=NamespaceComponent(namespace, "xp"),
     helium_control_valve={
-        "pvbase": "SARES21-PS7071",
-        "channel_number": 4,
         "name": "helium_control_valve",
         "pvname": "SARES20-CWAG-GPS01:DAC04",
     },
@@ -403,8 +401,6 @@ namespace.append_obj(
     fina_hex_angle_offset="/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/hex_pi_angle_offset.json",
     xp=NamespaceComponent(namespace, "xp"),
     helium_control_valve={
-        "pvbase": "SARES21-PS7071",
-        "channel_number": 4,
         "name": "helium_control_valve",
         "pvname": "SARES20-CWAG-GPS01:DAC04",
     },
