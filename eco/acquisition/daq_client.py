@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import pickle
@@ -3088,35 +3089,24 @@ class Daq(Assembly):
         return job
 
     def scan_message_to_elog(self, scan=None, pgroup=None, **kwargs):
-        # def _create_metadata_structure_start_scan(
-        # scan, run_table=run_table, elog=elog, append_status_info=True, **kwargs
-        # ):
+        """The run's logbook post: one heading, "Run <n>: <description> —
+        <scan title>" (see run_elog_heading), the scan's status table as an
+        HTML attachment (opened on click, not filling the message) and the
+        full status as JSON."""
         if pgroup is None:
             pgroup = self.pgroup
         runno = scan.daq_run_number.get_current_value()
-        message_string = f"#### DAQ run {runno}"
-        if scan.description():
-            message_string += f": {scan.description()}\n"
-        else:
-            message_string += f"\n"
+        heading = run_elog_heading(runno, scan.description(), _scan_title_or_none(scan))
         try:
             elog_ids = scan.status_to_elog(
-                text=message_string, auto_title=False, pgroup=pgroup
+                text=f"<h4>{html.escape(heading)}</h4>",
+                text_encoding="html",
+                auto_title=False,
+                attach_display="file",
+                display_filename=f"run{runno:04d}_status.html",
+                pgroup=pgroup,
             )
             scan.counter_scratch(self.name)["elog_id"] = elog_ids[1]
-
-        # message_string += "`" + metadata["scan_info_file"] + "`\n"
-        # try:
-        #     elog_ids = self.elog.post(
-        #         message_string,
-        #         Title=f'Run {runno}: {scan.description()}',
-        #         text_encoding="markdown",
-        #     )
-
-        #     metadata.update({"elog_message_id": scan._elog_id})
-        #     metadata.update(
-        #         {"elog_post_link": scan._elog.elogs[1]._log._url + str(scan._elog_id)}
-        #     )
         except:
             print("Elog posting failed with:")
             traceback.print_exc()
@@ -3308,6 +3298,29 @@ class Daq(Assembly):
     # except:
     #     print("WARNING: issue adding data to run table")
     # print(f"RT appending: {time.time()-t_start_rt:.3f} s")
+
+
+def _scan_title_or_none(scan):
+    """The scan's one-line title (eco.acquisition.scan_title), None if it
+    cannot be made -- the logbook post goes out regardless."""
+    try:
+        from .scan_title import eco_scan_title
+
+        return eco_scan_title(scan)
+    except Exception:
+        return None
+
+
+def run_elog_heading(runno, description="", scan_title=None):
+    """'Run 12: <description> — <scan title>', either part left out when
+    there is none."""
+    head = f"Run {runno}"
+    description = (description or "").strip()
+    if description:
+        head += f": {description}"
+    if scan_title:
+        head += (" — " if description else ": ") + scan_title
+    return head
 
 
 def validate_response(resp):

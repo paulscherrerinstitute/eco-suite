@@ -115,3 +115,68 @@ def test_real_meshscan(sim):
     )
     title = eco_scan_title(s.scan_info)
     assert title == "2D grid scan: sim.peak2d.x 0→1 mm (2 pts) × sim.peak2d.y 0→1 mm (2 pts), 4 steps"
+
+
+def test_real_acquire(sim):
+    from eco.acquisition.scan import Scans
+
+    s = Scans().acquire(0.02, counters=[sim.peak.signal])
+    assert eco_scan_title(s.scan_info) == "acquisition"
+
+
+# the DAQ client's run post: heading in the message, table attached
+
+
+def test_run_elog_heading():
+    from eco.acquisition.daq_client import run_elog_heading
+
+    t = "1D scan: x 0→1 mm (3 pts)"
+    assert run_elog_heading(7, "sample A", t) == "Run 7: sample A — 1D scan: x 0→1 mm (3 pts)"
+    assert run_elog_heading(7, "", t) == "Run 7: 1D scan: x 0→1 mm (3 pts)"
+    assert run_elog_heading(7, "  sample A ", None) == "Run 7: sample A"
+    assert run_elog_heading(7) == "Run 7"
+
+
+class _FakeElog:
+    def post(self, *args, text_encoding="markdown", pgroup=None):
+        from pathlib import Path
+
+        self.text_encoding, self.pgroup = text_encoding, pgroup
+        self.message = args[0]
+        self.files = {a.name: a.read_text() for a in args[1:] if isinstance(a, Path)}
+        self.paths = [a for a in args[1:] if isinstance(a, Path)]
+        return [None, "message-id"]
+
+
+def test_daq_scan_message_to_elog(sim):
+    import types
+
+    from eco.acquisition.daq_client import Daq
+    from eco.acquisition.scan import Scans
+
+    s = Scans().ascan(
+        sim.peak.x, 0, 1, 2, 0.02, counters=[sim.peak.signal],
+        return_at_end=False, description="sample <A>",
+    )
+    elog = s._elog = _FakeElog()
+    s.daq_run_number = types.SimpleNamespace(get_current_value=lambda: 12)
+    Daq.scan_message_to_elog(types.SimpleNamespace(pgroup="p12345", name="daq"), scan=s)
+
+    assert elog.text_encoding == "html"
+    assert elog.message.startswith("<h4>Run 12: sample &lt;A&gt; — ")
+    assert elog.message.endswith("sim.peak.x 0→1 mm (3 pts)</h4>")
+    assert "<table" not in elog.message  # the table is attached, not inline
+    page = elog.files["run0012_status.html"]
+    assert page.startswith("<!doctype html>") and "<table" in page
+    assert any(name.endswith(".json") for name in elog.files)
+    assert not elog.paths[0].exists()  # the temporary page is gone after posting
+    assert s.counter_scratch("daq")["elog_id"] == "message-id"
+
+
+def test_status_to_elog_inline_table_unchanged(sim):
+    from eco.acquisition.scan import Scans
+
+    s = Scans().ascan(sim.peak.x, 0, 1, 2, 0.02, counters=[sim.peak.signal], return_at_end=False)
+    elog = _FakeElog()
+    s.status_to_elog(text="hello", elog=elog, attach_status_file=False)
+    assert "<table" in elog.message and elog.files == {}

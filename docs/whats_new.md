@@ -45,6 +45,12 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
   and stores separately.
 - **Scan info gains `mesh_specs`** in `scan_parameters` and `mesh_index` in
   every step's info, next to `grid_specs`, which is unchanged.
+- **The DAQ's logbook post of a run is one line**: `Run 1234: <your
+  description> — ascan: xrd.x 0→1 mm (11 pts)`, the scan's title made by
+  `eco.acquisition.scan_title`. The status table is attached as
+  `run1234_status.html`, which the SciLog viewer opens on click and SciLog
+  shows as a link; the status JSON is attached as before.
+  `status_to_elog(attach_display="file")` does the same for any assembly.
 
 *Diffraction (`recspace`)*
 

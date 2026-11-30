@@ -230,10 +230,18 @@ def eco_scan_dict(scan) -> dict:
     return out
 
 
+#: the name of the stand-in adjustable of a plain acquisition (Scans.acquire)
+NO_ADJUSTABLE = "no_adjustable"
+
+
 def eco_scan_title(scan) -> str:
     """Short one-line title of an eco scan: a StepScan, its ``scan_info``
     dict, or the path of a ``scan_info`` JSON file."""
-    return scan_title(eco_scan_dict(scan))
+    d = eco_scan_dict(scan)
+    if d.get("variable") == NO_ADJUSTABLE:  # nothing scanned: Scans.acquire
+        n = len(d.get("values") or [])
+        return "acquisition" + (f" ({n} steps)" if n > 1 else "")
+    return scan_title(d)
 
 
 def _is_eco_scan_info(data):
