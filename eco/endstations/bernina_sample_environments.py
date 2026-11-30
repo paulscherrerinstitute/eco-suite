@@ -20,6 +20,7 @@ from ..epics_utils.adjustable import AdjustablePv
 import numpy as np
 from epics import PV
 from ..aliases import Alias, append_object_to_object
+import time
 from time import sleep
 import escape.parse.swissfel as sf
 import pylab as plt
@@ -557,43 +558,55 @@ class High_field_thz_chamber(Assembly):
             sleep(0.5)
             mot.calibrate_sensor()
 
-    def home_smaract_stages(self, motor_configuration=None):
-        if motor_configuration == None:
+    def home_smaract_stages(self, motor_configuration=None, timeout=120):
+        """Home the stages one after another in their configured
+        `home_direction`; a stage not referenced afterwards is tried once in
+        the other direction. Each attempt waits at most `timeout` seconds;
+        a stage that is still moving then is stopped. Stages that end up not
+        referenced are listed in a RuntimeError at the end, after all others
+        were tried."""
+        if motor_configuration is None:
             motor_configuration = self.motor_configuration
-        stages = motor_configuration.keys()
         print("#### Positions before homing ####")
         print(self.__repr__())
-        for name in stages:
-            config = motor_configuration[name]
+        failed = {}
+        for name, config in motor_configuration.items():
             mot = self.__dict__[name]
-            print(
-                "#### Homing {} in {} direction ####".format(
-                    name, config["home_direction"]
-                )
+            first = config["home_direction"]
+            other = "forward" if first == "back" else "back"
+            reasons = []
+            for direction in (first, other):
+                if direction != first:
+                    print(f"Homing failed, try homing {name} in {direction} direction")
+                print(f"#### Homing {name} in {direction} direction ####")
+                problem = self._home_one(mot, direction, timeout)
+                if problem is None and mot.flags.is_homed():
+                    break
+                reasons.append(f"{direction}: {problem or 'not referenced'}")
+            else:
+                failed[name] = ", ".join(reasons)
+        if failed:
+            raise RuntimeError(
+                "thc homing failed for: "
+                + "; ".join(f"{n} ({why})" for n, why in failed.items())
             )
+
+    @staticmethod
+    def _home_one(mot, direction, timeout):
+        """One homing attempt; returns None, or why it did not finish."""
+        sleep(1)
+        if direction == "back":
+            mot.home_reverse(1)
+        else:
+            mot.home_forward(1)
+        sleep(0.5)
+        t0 = time.time()
+        while not mot.flags.motion_complete():
+            if time.time() - t0 > timeout:
+                mot.stop()
+                return f"still moving after {timeout} s, stopped ({mot.pvname})"
             sleep(1)
-            if config["home_direction"] == "back":
-                mot.home_reverse(1)
-                sleep(0.5)
-                while not mot.flags.motion_complete():
-                    sleep(1)
-                if not mot.flags.is_homed():
-                    print(
-                        "Homing failed, try homing {} in forward direction".format(name)
-                    )
-                    mot.home_forward(1)
-            elif config["home_direction"] == "forward":
-                mot.home_forward(1)
-                sleep(0.5)
-                while not mot.flags.motion_complete():
-                    sleep(1)
-                if not mot.flags.is_homed():
-                    print(
-                        "Homing failed, try homing {} in backward direction".format(
-                            name
-                        )
-                    )
-                    mot.home_reverse(1)
+        return None
 
     def calc_otti(
         self, otti_nu=None, otti_del=None, otti_det=None, plotit=True, **kwargs
