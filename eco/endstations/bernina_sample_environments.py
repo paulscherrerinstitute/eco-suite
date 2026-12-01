@@ -153,7 +153,7 @@ THC_CONFIG_FALLBACK = {
             "serial_number": 23067644,
         },
         "sideview_45": {
-            "pvname": "SARES20-CAMS142-M3",
+            "pvname": "SARES20-CAMS142-M1",
             "serial_number": 23075971,
         },
     },
@@ -220,7 +220,6 @@ THC_CONFIG_FALLBACK = {
             "home_direction": "back",
         },
     },
-
     "motors_cube": {
         "inc_rz": {
             "id": "SARES20-MCS2:MOT_11",
@@ -256,7 +255,6 @@ THC_CONFIG_FALLBACK = {
             "home_direction": "forward",
         },
     },
-
     "motors_ocb": {
         "inc_x": {
             "id": "SARES20-MCS2:MOT_6",
@@ -298,7 +296,7 @@ class High_field_thz_chamber(Assembly):
         ### Cameras ###
         self._append(
             THz_cameras,
-            name="camera",
+            name="samplecam",
             camera_config=self.camera_configuration,
         )
 
@@ -516,7 +514,9 @@ class High_field_thz_chamber(Assembly):
             name="home_smaract_stages",
             button_label="Home Smaract Stages",
         )
-        self._append(AdjustableTrigger, self.movein, name="movein", button_label="Move In")
+        self._append(
+            AdjustableTrigger, self.movein, name="movein", button_label="Move In"
+        )
         # moveout() is deliberately NOT wired in as a trigger -- it prompts
         # interactively via input() first, which would silently hang if
         # fired from a widget button's background thread (no terminal
@@ -1185,6 +1185,7 @@ class THzVirtualStages_In_Air(Assembly):
         self.offset_foc_z.mv(self._mz())
         self.offset_par_z.mv(self._pz())
 
+
 class TiaCameras(Assembly):
     def __init__(self, name=None, camera_config={}):
         super().__init__(name=name)
@@ -1200,12 +1201,13 @@ class TiaCameras(Assembly):
             self.__dict__[name].serial_no.mv(cfg["serial_number"])
 
 
-
 class Terahertz_In_Air(Assembly):
-    def __init__(self, delay_offset_detector=None, x_adjustable=None, name=None,mx=None,mz=None):
+    def __init__(
+        self, delay_offset_detector=None, x_adjustable=None, name=None, mx=None, mz=None
+    ):
         super().__init__(name=name)
-        self.delay_offset_detector = None,#delay_offset_detector
-        self._x_adjustable = None,#x_adjustable
+        self.delay_offset_detector = (None,)  # delay_offset_detector
+        self._x_adjustable = (None,)  # x_adjustable
         self._append(MotorRecord, "SARES20-MF1:MOT_12", name="foc_x", is_setting=True)
         self._append(MotorRecord, "SARES20-MF1:MOT_13", name="foc_y", is_setting=True)
         self._append(MotorRecord, "SARES20-MF1:MOT_14", name="foc_z", is_setting=True)
@@ -1454,13 +1456,13 @@ class Terahertz_In_Air(Assembly):
                 "pvname": "SARES20-CAMS142-M1",
                 "serial_number": 22937745,
             },
-         }
+        }
 
         self._append(
             TiaCameras,
             name="samplecam",
             camera_config=self.camera_configuration,
-            )
+        )
 
     def _thz_pol_set(self, val):
         return 1.0 * val, 1.0 / 2 * val
@@ -1578,8 +1580,6 @@ class Terahertz_In_Air(Assembly):
     #             pos = item.get_current_value()
     #             ostr += "  " + tkey.ljust(17) + " : % 14g\n" % pos
     #     return ostr
-
-
 
 
 class LiNbO3_crystal_breadboard:
@@ -2456,7 +2456,9 @@ GIC_CONFIG_FALLBACK = {
 
 
 class GrazingIncidenceLowTemperatureChamber(Assembly):
-    def __init__(self, xp=None, helium_control_valve=None, configuration=None, name=None):
+    def __init__(
+        self, xp=None, helium_control_valve=None, configuration=None, name=None
+    ):
         super().__init__(name=name)
         self.name = name
 
@@ -2538,7 +2540,6 @@ class GrazingIncidenceLowTemperatureChamber(Assembly):
             name="interferometer_value",
         )
 
-    
         self._append(
             AttenuatorSafetyBernina,
             xp=xp,

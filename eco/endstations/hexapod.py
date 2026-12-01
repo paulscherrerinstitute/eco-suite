@@ -1,6 +1,6 @@
 import time
-from epics import PV
-from ..elements.adjustable import AdjustableFS, AdjustableVirtual
+from epics import PV, caput
+from ..elements.adjustable import AdjustableFS, AdjustableTrigger, AdjustableVirtual
 from ..epics_utils.adjustable import AdjustablePv, AdjustablePvEnum
 from ..epics_utils.detector import DetectorPvData
 from time import sleep
@@ -164,6 +164,18 @@ class HexapodPI(Assembly):
                 name="z",
                 is_setting=False,
             )
+        # button in the widgets, absent from the terminal display; replaces
+        # the method below with a trigger wrapping it, so .restart_ioc() works too
+        self._append(
+            AdjustableTrigger,
+            self.restart_ioc,
+            name="restart_ioc",
+            button_label="Restart IOC",
+        )
+
+    def restart_ioc(self):
+        """Restart the hexapod controller's IOC (writes 0 to <pvname>:RESTART)."""
+        caput(self.pvname + ":RESTART", 0)
 
     @property
     def rotation(self):
