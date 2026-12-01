@@ -76,22 +76,39 @@ _status_messages = {
 }
 
 
+def _limit_switch_toward(motor, target, rbv=None):
+    """Name of the active limit switch ("high"/"low") lying in the direction
+    of `target`, or None. HLS/LLS are in user coordinates (the motor record
+    swaps the raw switches according to DIR and the sign of MRES), so a set
+    HLS only blocks a move to a larger user value. A switch on the other side
+    does not matter: the motor moves off it."""
+    if rbv is None:
+        rbv = motor.get("RBV")
+    if rbv is None:
+        return None
+    if target > rbv and 1 == motor.get("HLS"):
+        return "high"
+    if target < rbv and 1 == motor.get("LLS"):
+        return "low"
+    return None
+
+
 def _wait_for_motion(motor, target, stall_timeout=10.0, poll_interval=0.1):
     """Wait for an in-progress ``epics.motor.Motor`` move to finish.
 
     Instead of enforcing a fixed maximum move duration, this only aborts when
     the readback (``.RBV``) stops progressing for ``stall_timeout`` seconds
-    while the motor record still reports the move as unfinished
-    (``.DMOV == 0``). This lets arbitrarily long -- but progressing -- moves
-    complete, while still catching a motor that is stuck or not responding.
+    while the motor has not arrived. This lets arbitrarily long -- but
+    progressing -- moves complete, while still catching a motor that is stuck
+    or not responding.
 
     The move must already have been started (e.g. with ``motor.move(...,
     wait=False)``). Returns a status code compatible with
     ``epics.motor.Motor.move`` / ``_status_messages``:
         0   move finished OK
-       -3   finished, hard limit violation seen
+       -3   stopped by a hard limit switch (at once, not after the stall time)
        -4   finished, soft limit violation seen
-       -7   stalled, but the record now reports done
+       -7   stalled, but the record now reports done (short of the target)
        -8   stalled while the record still reports the move unfinished
     """
     # distinguish real motion from readback noise using the motor resolution;
@@ -107,15 +124,23 @@ def _wait_for_motion(motor, target, stall_timeout=10.0, poll_interval=0.1):
         time.sleep(poll_interval)
         rbv = motor.get("RBV")
         dmov = motor.get("DMOV")
-        # the move is finished only when the record reports done AND the
-        # readback is at the target. The second condition guards against a
-        # stale DMOV == 1 seen before the move has actually started.
-        if dmov == 1 and rbv is not None and abs(rbv - target) <= done_threshold:
-            if 1 == motor.get("LVIO"):
-                return -4
-            if 1 == motor.get("HLS") or 1 == motor.get("LLS"):
+        if dmov == 1:
+            # the move is finished only when the record reports done AND the
+            # readback is at the target. The second condition guards against
+            # a stale DMOV == 1 seen before the move has actually started.
+            if rbv is not None and abs(rbv - target) <= done_threshold:
+                if 1 == motor.get("LVIO"):
+                    return -4
+                if 1 == motor.get("HLS") or 1 == motor.get("LLS"):
+                    return -3
+                return 0
+            # done short of the target with the switch on the target's side
+            # set: the switch stopped it. Report that now instead of waiting
+            # out the stall timer and calling it a time-out. (A stale DMOV
+            # with a switch set *behind* the motor does not count: it is
+            # about to move off it.)
+            if _limit_switch_toward(motor, target, rbv):
                 return -3
-            return 0
         # readback is progressing -> reset the inactivity timer.
         if (
             rbv is not None
@@ -130,6 +155,87 @@ def _wait_for_motion(motor, target, stall_timeout=10.0, poll_interval=0.1):
             if motor.get("DMOV") == 1:
                 return -7
             return -8
+
+
+def _describe_move_failure(motor, status, target, name, stall_timeout):
+    """One readable sentence for a failed move: what happened, where the
+    motor is, and which switch/limit is involved."""
+    try:
+        rbv = motor.get("RBV")
+    except Exception:
+        rbv = None
+    where = "" if rbv is None else f" at {rbv:.6g}"
+    to = f"move to {target:.6g}" if isinstance(target, (int, float)) else "move"
+    if status in (-3, 3):
+        switch = _limit_switch_toward(motor, target, rbv)
+        if switch is None:
+            switch = (
+                "high" if 1 == motor.get("HLS")
+                else "low" if 1 == motor.get("LLS") else "a"
+            )
+        return (
+            f"{name}: {to} stopped by the {switch} limit switch{where} "
+            f"(hardware limit switch active, inside the soft limits "
+            f"{motor.get('LLM')}..{motor.get('HLM')}). Check the stage/switch; "
+            f"moving away from it works."
+        )
+    if status in (-4, 4, -12):
+        return (
+            f"{name}: {to} refused, outside the soft limits "
+            f"{motor.get('LLM')}..{motor.get('HLM')} (motor{where})."
+        )
+    if status == -7:
+        switches = [n for n, f in (("high", "HLS"), ("low", "LLS")) if 1 == motor.get(f)]
+        cause = (
+            f"the {' and '.join(switches)} limit switch is set"
+            if switches
+            else "no limit switch set: retries exhausted, encoder/servo "
+            "problem or an obstruction"
+        )
+        return (
+            f"{name}: {to} stopped short{where} -- the record reports the move "
+            f"done but the readback did not reach the target and did not change "
+            f"for {stall_timeout:g} s ({cause})."
+        )
+    if status == -8:
+        return (
+            f"{name}: {to} stalled{where} -- readback unchanged for "
+            f"{stall_timeout:g} s while the record still reported the move "
+            f"running; the motor was stopped."
+        )
+    return f"{name}: {_status_messages.get(status, f'status {status}')}{where}"
+
+
+def _move_and_wait(motor, value, check=True, stall_timeout=10.0, name=None):
+    """Start an ``epics.motor.Motor`` move and wait for it with the stall
+    check of `_wait_for_motion`. Returns the (non-negative) status code;
+    raises AdjustableError with a readable message (status code in
+    ``.status``) when the move is refused, blocked or does not arrive."""
+    if name is None:
+        name = getattr(motor, "_prefix", "motor")
+    status = motor.move(value, ignore_limits=(not check), wait=False)
+    if status == 3 and not _limit_switch_toward(motor, value):
+        # pyepics reports 3 whenever a limit switch is set and MOVN is not
+        # yet 1 right after the put -- also when the move goes *away* from
+        # that switch. The put went out; wait for it like any other move.
+        status = 1
+    if status < 0 or status in (3, 4):
+        # move refused or blocked by a switch before it started.
+        if status == 3:
+            motor.stop()
+        err = AdjustableError(
+            _describe_move_failure(motor, status, value, name, stall_timeout)
+        )
+        err.status = status
+        raise err
+    status = _wait_for_motion(motor, value, stall_timeout=stall_timeout)
+    if status < 0:
+        err = AdjustableError(
+            _describe_move_failure(motor, status, value, name, stall_timeout)
+        )
+        err.status = status
+        raise err
+    return status
 
 
 def _keywordChecker(kw_key_list_tups):
@@ -1636,27 +1742,27 @@ class MotorRecord(Assembly):
             # kick off the move without blocking, so we can watch the readback
             # ourselves and time out on inactivity rather than on a fixed
             # maximum move duration.
-            self._status = self._motor.move(
-                value, ignore_limits=(not check), wait=False
-            )
-            if self._status < 0 or self._status in (3, 4):
-                # move refused or a limit was hit before it started: nothing to
-                # wait for.
-                self._status_message = _status_messages[self._status]
-                raise AdjustableError(self._status_message)
-            # wait for completion, timing out only if the readback stalls.
-            self._status = _wait_for_motion(
-                self._motor, value, stall_timeout=self._motion_stall_timeout
-            )
+            name = f"{self.alias.get_full_name()} ({self.pvname})"
+            try:
+                self._status = _move_and_wait(
+                    self._motor,
+                    value,
+                    check=check,
+                    stall_timeout=self._motion_stall_timeout,
+                    name=name,
+                )
+            except AdjustableError as e:
+                self._status = getattr(e, "status", -5)
+                self._status_message = str(e)
+                raise
+            # (a failed move has raised above: its explicit reason -- limit
+            # switch, stalled short, ... -- beats the generic status flag.)
             self._status_message = _status_messages[self._status]
             statflag_end = self.status_flag.get_current_value()
             if not statflag_end.value == 0:
                 raise AdjustableError(
-                    f"Motor {self.alias.get_full_name()}({self.pvname}) cannot finish move with status flag {statflag_end.name} ."
+                    f"Motor {name} cannot finish move with status flag {statflag_end.name} ."
                 )
-
-            if self._status < 0:
-                raise AdjustableError(self._status_message)
             elif self._status > 0:
                 print("\n")
                 print(self._status_message)
@@ -2444,19 +2550,21 @@ class SmaractRecord(Assembly):
         def changer(value):
             # kick off the move without blocking, then watch the readback and
             # time out on inactivity rather than on a fixed maximum duration.
-            self._status = self._motor.move(
-                value, ignore_limits=(not check), wait=False
-            )
-            if self._status < 0 or self._status in (3, 4):
-                self._status_message = _status_messages[self._status]
-                raise AdjustableError(self._status_message)
-            self._status = _wait_for_motion(
-                self._motor, value, stall_timeout=self._motion_stall_timeout
-            )
+            name = f"{self.alias.get_full_name()} ({self.pvname})"
+            try:
+                self._status = _move_and_wait(
+                    self._motor,
+                    value,
+                    check=check,
+                    stall_timeout=self._motion_stall_timeout,
+                    name=name,
+                )
+            except AdjustableError as e:
+                self._status = getattr(e, "status", -5)
+                self._status_message = str(e)
+                raise
             self._status_message = _status_messages[self._status]
-            if self._status < 0:
-                raise AdjustableError(self._status_message)
-            elif self._status > 0:
+            if self._status > 0:
                 print("\n")
                 print(self._status_message)
 
@@ -2849,19 +2957,21 @@ class SmaractRecord_old(Assembly):
         def changer(value):
             # kick off the move without blocking, then watch the readback and
             # time out on inactivity rather than on a fixed maximum duration.
-            self._status = self._motor.move(
-                value, ignore_limits=(not check), wait=False
-            )
-            if self._status < 0 or self._status in (3, 4):
-                self._status_message = _status_messages[self._status]
-                raise AdjustableError(self._status_message)
-            self._status = _wait_for_motion(
-                self._motor, value, stall_timeout=self._motion_stall_timeout
-            )
+            name = f"{self.alias.get_full_name()} ({self.pvname})"
+            try:
+                self._status = _move_and_wait(
+                    self._motor,
+                    value,
+                    check=check,
+                    stall_timeout=self._motion_stall_timeout,
+                    name=name,
+                )
+            except AdjustableError as e:
+                self._status = getattr(e, "status", -5)
+                self._status_message = str(e)
+                raise
             self._status_message = _status_messages[self._status]
-            if self._status < 0:
-                raise AdjustableError(self._status_message)
-            elif self._status > 0:
+            if self._status > 0:
                 print("\n")
                 print(self._status_message)
 
