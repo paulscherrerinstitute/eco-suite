@@ -667,6 +667,11 @@ class PshellMotor(Assembly):
             raise AdjustableError(
                 "The server is busy with a recording motion. To abort it, type: rob.abort_record()"
             )
+        if not self._server_has_axis():
+            raise AdjustableError(
+                f"The robot server does not report '{self.name_pshell}' -- it "
+                "probably runs an older version without this axis."
+            )
         if not self.robot.config.powered():
             if self.robot.info.mode() == "remote":
                 print(
@@ -731,8 +736,17 @@ class PshellMotor(Assembly):
             stopper=self.stop,
         )
 
+    def _server_has_axis(self):
+        """False only when the server's position list is known and lacks this
+        axis (e.g. z_lin_fix on a robot server older than the Z-Fix)."""
+        pos = self.robot._cache.get("pos")
+        return pos is None or self.name_pshell in pos
+
     def get_current_value(self):
-        return self.robot._cache["pos"][self.name_pshell]
+        # None, not a KeyError, for an axis the server does not report: one
+        # missing axis must not take down the display of the whole robot
+        # (also before the first poll has arrived)
+        return (self.robot._cache.get("pos") or {}).get(self.name_pshell)
 
     def add_value_callback(self, cb):
         self._cb = cb

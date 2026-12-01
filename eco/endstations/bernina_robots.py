@@ -14,9 +14,9 @@ import os
 from eco.detector.jungfrau import Jungfrau
 from eco.robots import tree
 from eco.utilities import user_input
-#os.sys.path.insert(0, "/sf/bernina/code/gac-bernina/swift/")
-#os.sys.path.insert(0, "/sf/bernina/code/gac-bernina/robotics-toolbox-python/")
-os.sys.path.insert(0, "/sf/bernina/config/src/python/bernina_urdf/")
+#: Visual robot/GPS models (Swift). Imported only when a visualization is
+#: actually requested (StaeubliTx200._get_urdf), never at import or init.
+BERNINA_URDF_PATH = "/sf/bernina/config/src/python/bernina_urdf/"
 
 import requests
 from requests import HTTPError
@@ -24,6 +24,53 @@ from requests import HTTPError
 
 class RobotError(Exception):
     pass
+
+
+_URDF_FILES = {
+    "Tx200_Ceiling": "tx200_ceiling.urdf",
+    "Tx200_Ceiling_16M": "tx200_ceiling_16M.urdf",
+    "Tx200_Floor": "tx200_floor.urdf",
+    "GPS": "gps_phi_stage_hex.urdf",
+}
+
+
+def _build_urdf_robot(model, jf_id=""):
+    """A bernina_urdf visual model (``Tx200_Ceiling``, ``GPS``, ``Tx200_Floor``)
+    for any roboticstoolbox version.
+
+    Up to roboticstoolbox 1.4 the package's own classes are used. 1.5 moved
+    ``Robot.URDF_read`` to ``roboticstoolbox.models.URDF.URDFRobot`` (three
+    return values instead of four) and ``Robot()`` no longer accepts
+    ``urdf_string``/``urdf_filepath``, so bernina_urdf's classes fail with
+    "'Tx200_Ceiling' object has no attribute 'URDF_read'". The same model is
+    then built here from the package's URDF files and helpers.
+    """
+    if BERNINA_URDF_PATH not in os.sys.path:
+        os.sys.path.insert(0, BERNINA_URDF_PATH)
+    from roboticstoolbox import Robot
+    import bernina_urdf.models as models
+
+    if hasattr(Robot, "URDF_read"):
+        if model == "Tx200_Ceiling":
+            return models.Tx200_Ceiling(jf_id=jf_id or "")
+        return getattr(models, model)()
+
+    from roboticstoolbox.models.URDF.URDFRobot import URDF_read
+    from bernina_urdf.utilities import Motion_Visualization, conversions
+
+    key = "Tx200_Ceiling_16M" if model == "Tx200_Ceiling" and "07" in (jf_id or "") else model
+    links, name, _ = URDF_read(models.basepath.joinpath(_URDF_FILES[key]))
+    cls = conversions(type(model, (Robot,), {}))
+    robot = cls(links, name=name, manufacturer="Huber" if model == "GPS" else "Staeubli")
+    if model == "Tx200_Floor":
+        robot.sim = Motion_Visualization(robot=robot)
+    else:
+        robot.sim = Motion_Visualization(
+            robot=robot,
+            camera_views=[[[-3.000, 0, 1.500], [0, 0, 1.500]]],
+            links=robot.links,
+        )
+    return robot
 
 
 def _navigate_tree(tr, kind, active, missing, choices):
@@ -187,32 +234,19 @@ class StaeubliTx200(Assembly):
             is_display="recursive",
             is_setting=True,
         )
+        # The visual model (bernina_urdf + roboticstoolbox + Swift) is built on
+        # first use by show()/simulate(), see _get_urdf: a broken or slow
+        # visualization stack must never affect loading the robot itself.
         self._urdf = None
-        try:
-            import bernina_urdf
-            self._urdf = bernina_urdf.models.Tx200_Ceiling(jf_id=robot_config.jf_id())
-            if robot_config.vis_gps():
-                try:
-                    self._urdf.__dict__['gps'] = bernina_urdf.models.GPS()
-                    from epics import PV
-                    self._gps_motors = [PV(f'SARES22-GPS:MOT_{m}.RBV') for m in ['TX', 'TY', 'RX', 'NY_RY2TH', 'MY_RYTH', 'HEX_TX', 'HEX_RX']]
-                except Exception as e:
-                    print(f"Adding visual model of GPS failed with {e}")
-            self._append(
-                AdjustableFS,
-                f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/robot_auto_update_simulation.json",
-                default_value=True,
-                name="auto_update_simulation",
-                is_setting=False,
-                is_display=False,
-            )
-            self._auto_update_simulation_thread = Thread(
-                target=self._auto_updater_simulation, daemon=True
-            )
-            self._auto_update_simulation_thread.start()
-        except Exception as e:
-            print("Loading bernina URDF robot model failed with:")
-            print(e)
+        self._urdf_error = None
+        self._append(
+            AdjustableFS,
+            f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/robot_auto_update_simulation.json",
+            default_value=True,
+            name="auto_update_simulation",
+            is_setting=False,
+            is_display=False,
+        )
         ### adding JF ###
         if robot_config is not None:
             if robot_config.jf_id():
@@ -583,7 +617,7 @@ class StaeubliTx200(Assembly):
         lin = np.array([self.cartesian.z_lin()] * len(sim))
         sim = np.vstack([lin, sim.T]).T
         if plot:
-            if self._urdf is not None:
+            if self._get_urdf() is not None:
                 self.auto_update_simulation(False)
                 self._urdf.sim.move_trajectory(sim)
                 if resume_realtime == "question":
@@ -628,7 +662,7 @@ class StaeubliTx200(Assembly):
         lin = np.array([self.cartesian.z_lin()] * len(sim))
         sim = np.vstack([lin, sim.T]).T
         if plot:
-            if self._urdf is not None:
+            if self._get_urdf() is not None:
                 self.auto_update_simulation(False)
                 self._urdf.sim.move_trajectory(sim)
                 if resume_realtime == "question":
@@ -666,7 +700,7 @@ class StaeubliTx200(Assembly):
         lin = np.array([self.cartesian.z_lin()] * 11)
         sim = np.vstack([lin, sim.T]).T
         if plot:
-            if self._urdf is not None:
+            if self._get_urdf() is not None:
                 self.auto_update_simulation(False)
                 self._urdf.sim.move_trajectory(sim)
                 if resume_realtime == "question":
@@ -711,7 +745,7 @@ class StaeubliTx200(Assembly):
         lin = np.array([self.cartesian.z_lin()] * 11)
         sim = np.vstack([lin, sim.T]).T
         if plot:
-            if self._urdf is not None:
+            if self._get_urdf() is not None:
                 self.auto_update_simulation(False)
                 self._urdf.sim.move_trajectory(sim)
                 if resume_realtime == "question":
@@ -738,14 +772,54 @@ class StaeubliTx200(Assembly):
             raise RobotError(
                 "Some of the joint positions are None, check if the connection between server and robot is lost"
             )
+        self._require_urdf()
         self._urdf.sim.pos = js
         self._urdf.sim._ensure_vis_running()
         self._urdf.sim.vis.step(0)
 
     def show(self):
+        self._require_urdf()
         self._urdf.sim.show()
         if 'gps' in self._urdf.__dict__.keys():
             self._urdf.sim.vis.add(self._urdf.__dict__['gps'])
+
+    ######## Visual model (lazy) ##########
+    def _get_urdf(self):
+        """The Swift visual model, built on first use; None if unavailable.
+
+        A failure is remembered (``_urdf_error``) and not retried, so a broken
+        visualization stack costs one message, not one per call."""
+        if self._urdf is None and self._urdf_error is None:
+            try:
+                self._urdf = _build_urdf_robot(
+                    "Tx200_Ceiling", jf_id=self.rc.jf_id() if self.rc else ""
+                )
+                if self.rc is not None and self.rc.vis_gps():
+                    try:
+                        self._urdf.__dict__["gps"] = _build_urdf_robot("GPS")
+                        from epics import PV
+
+                        self._gps_motors = [
+                            PV(f"SARES22-GPS:MOT_{m}.RBV")
+                            for m in ["TX", "TY", "RX", "NY_RY2TH", "MY_RYTH", "HEX_TX", "HEX_RX"]
+                        ]
+                    except Exception as e:
+                        print(f"Adding visual model of GPS failed with {e}")
+                self._auto_update_simulation_thread = Thread(
+                    target=self._auto_updater_simulation, daemon=True
+                )
+                self._auto_update_simulation_thread.start()
+            except Exception as e:
+                self._urdf = None
+                self._urdf_error = e
+                print(f"Loading bernina URDF robot model failed with: {type(e).__name__}: {e}")
+        return self._urdf
+
+    def _require_urdf(self):
+        if self._get_urdf() is None:
+            raise RobotError(
+                f"The visual robot model is not available ({self._urdf_error})."
+            )
 
     ######## Helper functions ##########
     def _auto_updater_simulation(self):  #
