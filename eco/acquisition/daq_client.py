@@ -3140,7 +3140,7 @@ class Daq(Assembly):
         if hasattr(scan, "daq_run_number"):
             runno = scan.daq_run_number.get_current_value()
         else:
-            runno = self.daq.get_last_run_number()
+            runno = self.get_last_run_number()
         if pgroup is None:
             pgroup = self.pgroup
 
@@ -3229,7 +3229,7 @@ class Daq(Assembly):
         if hasattr(scan, "daq_run_number"):
             runno = scan.daq_run_number.get_current_value()
         else:
-            runno = self.daq.get_last_run_number()
+            runno = self.get_last_run_number()
         try:
             recording_id, result = self.status_server.start_monitoring(
                 pgroup, runno, names=names, mode=mode, min_interval=min_interval,
@@ -3288,7 +3288,7 @@ class Daq(Assembly):
         if hasattr(scan, "daq_run_number"):
             runno = scan.daq_run_number.get_current_value()
         else:
-            runno = self.daq.get_last_run_number()
+            runno = self.get_last_run_number()
         if self.use_client_write():
             job = self._relay_recording(recording_id, runno, pgroup,
                                         upload=upload)
