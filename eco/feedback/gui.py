@@ -181,6 +181,11 @@ class LoopPlot:
         self.output.value = _png(fig)
 
 
+def _first(v):
+    """A per-detector list shown as its first value (the panel edits one number)."""
+    return float(v[0]) if isinstance(v, (list, tuple)) and v else float(v)
+
+
 class MatrixLoopTab:
     """One closed-loop matrix corrector: enable, gain, rcond, per-detector
     weight, reference/error readback, save-reference button."""
@@ -194,6 +199,34 @@ class MatrixLoopTab:
                                  layout=w.Layout(width="160px"))
         self.save_ref_btn = w.Button(description="Save reference")
         self.save_ref_btn.on_click(self._on_save_reference)
+        # correction options, simple to involved (eco.feedback.controllers)
+        small = w.Layout(width="190px")
+        self.algorithm = w.Dropdown(
+            description="algorithm", options=[("SVD, one gain", "svd"),
+                                              ("SVD, per mode", "modal"),
+                                              ("constrained", "constrained")],
+            value=status.get("algorithm", "svd"), layout=w.Layout(width="260px"))
+        self.tikhonov = w.FloatText(description="tikhonov", value=status.get("tikhonov", 0.0),
+                                    layout=small)
+        self.max_step = w.FloatText(description="max step", layout=small,
+                                    value=status["max_step"] if isinstance(
+                                        status.get("max_step"), (int, float)) else 0.0)
+        self.filter = w.Dropdown(description="filter", options=[("none", "none"),
+                                                                ("average", "average"),
+                                                                ("Kalman", "kalman")],
+                                 value=status.get("filter") or "none",
+                                 layout=w.Layout(width="200px"))
+        self.filter_alpha = w.FloatText(description="alpha", layout=small,
+                                        value=status.get("filter_alpha", 0.3))
+        self.kalman_noise = w.FloatText(description="noise", layout=small,
+                                        value=_first(status.get("kalman_noise", 0.01)))
+        self.kalman_drift = w.FloatText(description="drift/√s", layout=small,
+                                        value=_first(status.get("kalman_drift", 0.01)))
+        self.adapt = w.Checkbox(description="adapt matrix",
+                                value=status.get("adapt_matrix", False))
+        self.reset_matrix_btn = w.Button(description="Reset matrix")
+        self.reset_matrix_btn.on_click(self._on_reset_matrix)
+        self.options_info = w.HTML()
         self.readback = w.HTML()
         self.weight_boxes = {
             n: w.FloatText(description=n, value=status["weights"].get(n, 1.0),
@@ -204,12 +237,24 @@ class MatrixLoopTab:
         self.enabled.observe(lambda c: self._send(enabled=c.new), "value")
         self.gain.observe(lambda c: self._send(gain=c.new), "value")
         self.rcond.observe(lambda c: self._send(rcond=c.new), "value")
+        self.algorithm.observe(lambda c: self._send(algorithm=c.new), "value")
+        self.tikhonov.observe(lambda c: self._send(tikhonov=c.new), "value")
+        self.max_step.observe(lambda c: self._send(max_step=c.new if c.new > 0 else "none"),
+                              "value")
+        self.filter.observe(lambda c: self._send(filter=c.new), "value")
+        self.filter_alpha.observe(lambda c: self._send(filter_alpha=c.new), "value")
+        self.kalman_noise.observe(lambda c: self._send(kalman_noise=c.new), "value")
+        self.kalman_drift.observe(lambda c: self._send(kalman_drift=c.new), "value")
+        self.adapt.observe(lambda c: self._send(adapt_matrix=c.new), "value")
         for det_name, box in self.weight_boxes.items():
             box.observe(lambda c, det_name=det_name: self._send(weights={det_name: c.new}), "value")
 
         self.widget = w.VBox([
             w.HBox([self.enabled, self.readback]),
             w.HBox([self.gain, self.rcond, self.save_ref_btn]),
+            w.HBox([self.algorithm, self.tikhonov, self.max_step]),
+            w.HBox([self.filter, self.filter_alpha, self.kalman_noise, self.kalman_drift]),
+            w.HBox([self.adapt, self.reset_matrix_btn, self.options_info]),
             w.HTML("<i>per-detector weight (0 masks it out):</i>"),
             w.HBox(list(self.weight_boxes.values())),
         ])
@@ -223,6 +268,12 @@ class MatrixLoopTab:
     def _on_save_reference(self, _btn):
         try:
             self.client.save_reference(self.name)
+        except Exception:
+            pass
+
+    def _on_reset_matrix(self, _btn):
+        try:
+            self.client.reset_matrix(self.name)
         except Exception:
             pass
 
@@ -245,6 +296,13 @@ class MatrixLoopTab:
             self.readback.value = f"&nbsp; error: {errors}{flag_str}"
         else:
             self.readback.value = f"&nbsp; no data{flag_str}"
+        sv = s.get("singular_values") or []
+        info = "singular values: " + ", ".join(f"{v:.3g}" for v in sv)
+        if s.get("adapt_matrix") or s.get("matrix_change"):
+            info += f" &nbsp; matrix changed by {100 * s.get('matrix_change', 0):.1f}%"
+        if s.get("feedforward"):
+            info += " &nbsp; feedforward on"
+        self.options_info.value = f"<small>{info}</small>"
 
 
 class MatrixPanel:

@@ -16,6 +16,7 @@ import numpy as np
 import yaml
 
 from .core import FeedbackManager, ResponseMatrix
+from .service import MATRIX_LOOP_OPTIONS
 
 
 class PersistentStore:
@@ -136,6 +137,7 @@ def save_config(manager: FeedbackManager, path):
                 "matrix_name": ml.matrix_name, "enabled": ml.enabled,
                 "gain": ml.gain, "rcond": ml.rcond, "rate_hz": ml.rate_hz,
                 "reference": ml.reference, "weights": ml.weights,
+                **{key: getattr(ml, key) for key in MATRIX_LOOP_OPTIONS},
             }
             for name, ml in manager.matrix_loops.items()
         },
@@ -205,6 +207,9 @@ def load_config(manager: FeedbackManager, path):
                 rcond=cfg.get("rcond", 1e-3), rate_hz=cfg.get("rate_hz", 10.0))
         ml.gain = cfg.get("gain", ml.gain)
         ml.rcond = cfg.get("rcond", ml.rcond)
+        for key in MATRIX_LOOP_OPTIONS:  # configs saved before these existed keep the defaults
+            if key in cfg:
+                setattr(ml, key, cfg[key])
         ml.reference.update(cfg.get("reference", {}))
         ml.weights.update(cfg.get("weights", {}))
         ml.enable() if cfg.get("enabled") else ml.disable()

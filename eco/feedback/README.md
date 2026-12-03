@@ -60,6 +60,15 @@ the Swagger UI at `<url>/docs`. Needs `fastapi` and `uvicorn`
 Full references: [docs/API.md](docs/API.md) (HTTP routes),
 [docs/GUI.md](docs/GUI.md) (panel and demos).
 
+## Correction options
+
+A matrix loop (N detectors, M actuators, measured response matrix) can
+correct in several ways, from simple to involved: PID per axis, SVD
+pseudo-inverse (default), modal/Tikhonov, averaging or Kalman filter on the
+readings, constrained (actuator limits inside the solution), feedforward,
+adaptive matrix. Table and advice: [docs/API.md](docs/API.md#correction-options-simple-to-involved);
+the algorithms: `controllers.py`; tests: `tests/test_feedback_controllers.py`.
+
 ## Semantics worth knowing
 
 - **The PID output is a correction rate.** Each cycle writes

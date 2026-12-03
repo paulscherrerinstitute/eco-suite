@@ -81,6 +81,16 @@ class MatrixLoopCreate(BaseModel):
     alarm_after_s: float = 5.0
     auto_disable_on_alarm: bool = False
     interlocks: list[str] = []
+    algorithm: str = "svd"
+    tikhonov: float = 0.0
+    mode_gains: list[float] | None = None
+    max_step: float | dict[str, float] | None = None
+    filter: str | None = None
+    filter_alpha: float = 0.3
+    kalman_noise: float | list[float] = 0.01
+    kalman_drift: float | list[float] = 0.01
+    adapt_matrix: bool = False
+    adapt_rate: float = 0.02
 
 
 class MatrixLoopSettings(BaseModel):
@@ -89,6 +99,17 @@ class MatrixLoopSettings(BaseModel):
     enabled: bool | None = None
     reference: dict[str, float] | None = None
     weights: dict[str, float] | None = None
+    # correction options; "none" switches filter / max_step off, [] mode_gains
+    algorithm: str | None = None
+    tikhonov: float | None = None
+    mode_gains: list[float] | None = None
+    max_step: float | dict[str, float] | str | None = None
+    filter: str | None = None
+    filter_alpha: float | None = None
+    kalman_noise: float | list[float] | None = None
+    kalman_drift: float | list[float] | None = None
+    adapt_matrix: bool | None = None
+    adapt_rate: float | None = None
 
 
 class ForceRequest(BaseModel):
@@ -264,6 +285,15 @@ def make_app(manager: FeedbackManager, api_key: str | None = None) -> FastAPI:
               summary="Capture current detector readings as the new reference")
     def save_reference(name: str):
         return svc.save_reference(name)
+
+    @app.post("/matrix-loops/{name}/reset-matrix", dependencies=auth,
+              summary="Back to the measured response matrix (after adapt_matrix)")
+    def reset_matrix(name: str):
+        return svc.reset_matrix(name)
+
+    @app.get("/algorithms", summary="The correction options, simple to involved")
+    def algorithms():
+        return svc.algorithms()
 
     # -- interlocks --------------------------------------------------------
     @app.get("/interlocks", summary="List all interlocks and their permit state")

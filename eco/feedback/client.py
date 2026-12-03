@@ -110,6 +110,12 @@ class FeedbackClient:
     def save_reference(self, name) -> dict:
         return self._request("POST", f"/matrix-loops/{name}/save-reference")
 
+    def reset_matrix(self, name) -> dict:
+        return self._request("POST", f"/matrix-loops/{name}/reset-matrix")
+
+    def algorithms(self) -> list:
+        return self._get("/algorithms")
+
     # -- interlocks ----------------------------------------------------------
     def interlocks(self) -> dict:
         return self._get("/interlocks")

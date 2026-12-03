@@ -178,6 +178,39 @@ curl -s -X PATCH http://127.0.0.1:8001/matrix-loops/steering \
      -H 'content-type: application/json' -H 'X-API-Key: demo-key' -d '{"enabled": true}'
 ```
 
+### Correction options, simple to involved
+
+`GET /algorithms` lists them in this order (the same list as the panels).
+Try them top to bottom and stop at the first one that is good enough;
+`eco/feedback/controllers.py` explains each in detail.
+
+| # | Option | Settings | Use it when | Costs |
+|---|---|---|---|---|
+| 1 | PID loop (`/loops`) | `kp`, `ki`, `kd` | one detector, one actuator, axes independent | ignores coupling |
+| 2 | `algorithm: "svd"` (default) | `gain`, `rcond` | coupled axes, clean matrix | weak modes cut off hard, noise there amplified |
+| 3 | `algorithm: "modal"` | `tikhonov`, `mode_gains` | some directions weak or noisy | more to tune |
+| 4 | `filter: "average"` | `filter_alpha` | noisy readings, slow drift | lags behind the loop's own moves |
+| 5 | `filter: "kalman"` | `kalman_noise`, `kalman_drift` | noisy readings, faster drift | needs noise/drift estimates |
+| 6 | `algorithm: "constrained"` | `out_min`/`out_max`, `max_step` | actuators reach their limits | slower per cycle (bounded least squares) |
+| 7 | feedforward | Python only: `feedforward=f()` | a known cause (energy, gap) shifts the beam | needs the calibration f |
+| 8 | `adapt_matrix: true` | `adapt_rate` (<= 0.05) | the response changes slowly (energy, focus) | needs moves above the noise; guarded |
+
+All are settable on `POST`/`PATCH /matrix-loops/{name}` and are saved with
+the config. `max_step` also scales the svd/modal step (direction kept);
+`filter` combines with any algorithm. Status adds `algorithm`, `filter`,
+`singular_values` (of the weighted matrix), `estimate` (filtered readings),
+`matrix_change` (relative distance of the adapted from the measured matrix)
+and `feedforward`.
+
+`POST /matrix-loops/{name}/reset-matrix` goes back to the measured matrix.
+The adaptation learns only from moves well above `kalman_noise`, ignores
+jumps the move does not explain (a disturbance), stays within 50 % of the
+measured matrix and refuses updates that make it much harder to invert;
+if the measured error keeps growing for 4 cycles it resets the matrix and
+switches adaptation off (logged as an error). In the simulation (4×4,
+strongly coupled, two columns 40 % off) the matrix error falls to 1–5 % at
+noise 0.001–0.01 and to ~20 % at noise 0.03 with `adapt_rate` 0.02.
+
 ## Interlocks
 
 A named permit condition a loop can subscribe to (`interlocks=["name"]` on

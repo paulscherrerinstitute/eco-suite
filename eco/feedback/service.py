@@ -18,10 +18,14 @@ from dataclasses import asdict
 
 LOOP_SETTINGS = ("setpoint", "rate_hz", "kp", "ki", "kd", "enabled",
                  "alarm_after_s", "auto_disable_on_alarm")
-MATRIX_LOOP_SETTINGS = ("gain", "rcond", "enabled", "reference", "weights")
+#: correction options of a matrix loop, see eco.feedback.controllers
+MATRIX_LOOP_OPTIONS = ("algorithm", "tikhonov", "mode_gains", "max_step", "filter",
+                       "filter_alpha", "kalman_noise", "kalman_drift",
+                       "adapt_matrix", "adapt_rate")
+MATRIX_LOOP_SETTINGS = ("gain", "rcond", "enabled", "reference", "weights") + MATRIX_LOOP_OPTIONS
 MEASUREMENT_SETTINGS = ("step", "settle_s", "repeats", "bidirectional")
 MATRIX_LOOP_CREATE = ("gain", "rcond", "rate_hz", "out_min", "out_max",
-                      "alarm_after_s", "auto_disable_on_alarm", "interlocks")
+                      "alarm_after_s", "auto_disable_on_alarm", "interlocks") + MATRIX_LOOP_OPTIONS
 
 
 class FeedbackError(Exception):
@@ -49,6 +53,30 @@ def _check_keys(settings, allowed, what):
 
 def _drop_none(settings):
     return {k: v for k, v in settings.items() if v is not None}
+
+
+def _matrix_options(settings):
+    """Check and normalise a matrix loop's correction options in place:
+    "none" (or "") switches the filter or max_step off, [] the mode gains."""
+    from .controllers import FILTERS, MATRIX_ALGORITHMS
+
+    if "algorithm" in settings and settings["algorithm"] not in MATRIX_ALGORITHMS:
+        raise BadRequest(f"algorithm must be one of {list(MATRIX_ALGORITHMS)}")
+    for key in ("filter", "max_step"):
+        if settings.get(key) in ("none", ""):
+            settings[key] = None
+    if settings.get("mode_gains") == []:
+        settings["mode_gains"] = None
+    if "filter" in settings and settings["filter"] not in FILTERS:
+        raise BadRequest(f"filter must be one of {list(FILTERS)} (or 'none')")
+    for key in ("tikhonov", "filter_alpha", "adapt_rate", "gain", "rcond"):
+        if key in settings and settings[key] is not None and float(settings[key]) < 0:
+            raise BadRequest(f"{key} must not be negative")
+    if settings.get("adapt_rate") is not None and float(settings["adapt_rate"]) > 0.05:
+        raise BadRequest("adapt_rate must be at most 0.05 (faster forgetting fits noise and destabilises)")
+    if settings.get("filter_alpha") is not None and not 0 < float(settings["filter_alpha"]) <= 1:
+        raise BadRequest("filter_alpha must be in (0, 1]")
+    return settings
 
 
 class FeedbackService:
@@ -197,6 +225,7 @@ class FeedbackService:
 
     def create_matrix_loop(self, name, matrix_name, **settings) -> dict:
         _check_keys(settings, MATRIX_LOOP_CREATE, "matrix loop")
+        _matrix_options(settings)
         if name in self.manager.matrix_loops:
             raise Conflict(f"matrix loop {name!r} already exists")
         if matrix_name not in self.manager.matrices:
@@ -215,11 +244,15 @@ class FeedbackService:
         """``reference``/``weights`` are merged per key, not replaced."""
         settings = _drop_none(settings)
         _check_keys(settings, MATRIX_LOOP_SETTINGS, "matrix loop")
+        _matrix_options(settings)
         loop = self._matrix_loop(name)
         if "gain" in settings:
             loop.gain = float(settings["gain"])
         if "rcond" in settings:
             loop.rcond = float(settings["rcond"])
+        for key in MATRIX_LOOP_OPTIONS:
+            if key in settings:
+                setattr(loop, key, settings[key])
         if settings.get("reference"):
             loop.reference.update(settings["reference"])
         if settings.get("weights"):
@@ -247,6 +280,18 @@ class FeedbackService:
         loop = self._matrix_loop(name)
         loop.save_reference()
         return asdict(loop.status())
+
+    def reset_matrix(self, name) -> dict:
+        """Back to the measured response matrix (after ``adapt_matrix``)."""
+        loop = self._matrix_loop(name)
+        loop.reset_matrix()
+        return asdict(loop.status())
+
+    def algorithms(self) -> list:
+        """The correction options, simple to involved (name, title, description)."""
+        from .controllers import algorithms
+
+        return algorithms()
 
     # -- interlocks ----------------------------------------------------------
     def interlocks(self) -> dict:

@@ -326,7 +326,11 @@ class FeedbackPanelQt:
             self.table.setRowCount(len(rows))
         for r, (name, s, is_matrix) in enumerate(rows):
             if is_matrix:
-                cells = [name, f"matrix {s.get('matrix_name', '')}", _state(s),
+                how = ", ".join(x for x in (s.get("algorithm"), s.get("filter"),
+                                            "adaptive" if s.get("adapt_matrix") else None,
+                                            "feedforward" if s.get("feedforward") else None)
+                                if x)
+                cells = [name, f"matrix {s.get('matrix_name', '')} ({how or 'svd'})", _state(s),
                          "", "", "", _fmt(s.get("actual_rate_hz"), ".1f"),
                          _fmt(s.get("gain")), "", ""]
             else:

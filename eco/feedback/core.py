@@ -34,6 +34,19 @@ import numpy as np
 #: Default time a write may take before the cycle is counted as failed.
 WRITE_TIMEOUT_S = 30.0
 
+#: An adapting matrix loop ignores a cycle whose detector change differs from
+#: the predicted one by more than this fraction of the prediction: that is a
+#: disturbance, not a wrong matrix.
+ADAPT_OUTLIER = 0.6
+#: ... and keeps the adapted matrix within this relative distance of the
+#: measured one, and its condition number within this factor of the measured
+ADAPT_MAX_CHANGE = 0.5
+ADAPT_MAX_COND_RATIO = 10.0
+#: cycles of growing error after which adaptation is undone and switched off
+ADAPT_WATCH_CYCLES = 4  # the first of them is the jump a disturbance makes
+#: largest adapt_rate (forgetting); faster forgetting fits noise
+ADAPT_MAX_RATE = 0.05
+
 _MANAGERS = weakref.WeakSet()
 
 
@@ -627,32 +640,65 @@ class MatrixLoopStatus:
     alarmed: bool
     condition_number: float
     error: str | None = None
+    # correction options, see eco.feedback.controllers
+    algorithm: str = "svd"
+    tikhonov: float = 0.0
+    mode_gains: list | None = None
+    max_step: float | dict | None = None
+    filter: str | None = None
+    filter_alpha: float = 0.3
+    kalman_noise: float | list = 0.01
+    kalman_drift: float | list = 0.01
+    adapt_matrix: bool = False
+    adapt_rate: float = 0.02
+    feedforward: bool = False
+    singular_values: list | None = None
+    estimate: list | None = None
+    matrix_change: float = 0.0
 
 
 class MatrixFeedbackLoop:
-    """N detectors -> gain * pinv(response_matrix, rcond) @ error -> M
+    """N detectors -> correction through the response matrix -> M
     actuators, continuously, in its own thread (same shape as
-    :class:`FeedbackLoop`). A single scalar proportional gain applied every
-    cycle is the standard SVD orbit-feedback scheme; it converges over
-    repeated cycles the same way :class:`FeedbackLoop`'s rate-based output
-    does (``current + correction * dt``).
+    :class:`FeedbackLoop`). Each cycle adds a step ``du`` to the actuators,
+    so it converges over repeated cycles like :class:`FeedbackLoop`'s
+    rate-based output.
+
+    How ``du`` is found is chosen with ``algorithm`` ("svd": ``gain *
+    pinv(R, rcond) @ error``, the standard SVD orbit-feedback scheme and the
+    default; "modal"; "constrained"), optionally on filtered readings
+    (``filter``: "average", "kalman"), with ``feedforward`` and an
+    adapting matrix (``adapt_matrix``). The options, simple to involved,
+    are described in :mod:`eco.feedback.controllers`.
 
     ``weights`` row-scales the matrix/error before pseudo-inversion, so
     setting a detector's weight to 0 masks it out of the correction without
     re-measuring. ``reference`` is the target detector vector (the "golden"
     values to correct toward), capturable live via :meth:`save_reference`.
+    ``max_step`` (one number or per actuator) limits each cycle's move; for
+    "svd"/"modal" the whole step is scaled down so its direction stays.
+    ``feedforward`` is a function returning ``{actuator: offset}``; while
+    the loop is enabled, the change of these offsets since the last cycle
+    is added to the actuators.
     """
 
     def __init__(self, name, matrix_name, response_matrix: ResponseMatrix,
                  detectors, adjustables, gain=0.3, rcond=1e-3, rate_hz=10.0,
                  out_min=None, out_max=None, history=1000, event_log=None,
                  store=None, interlocks=(), alarm_after_s=5.0,
-                 auto_disable_on_alarm=False, write_timeout=WRITE_TIMEOUT_S):
+                 auto_disable_on_alarm=False, write_timeout=WRITE_TIMEOUT_S,
+                 algorithm="svd", tikhonov=0.0, mode_gains=None, max_step=None,
+                 filter=None, filter_alpha=0.3, kalman_noise=0.01,
+                 kalman_drift=0.01, adapt_matrix=False, adapt_rate=0.02,
+                 feedforward=None):
+        from . import controllers
+
         self.name = name
         self.matrix_name = matrix_name
         self.write_timeout = write_timeout
         self._errors = _CycleErrors(self._log)
         self.response_matrix = response_matrix
+        self.matrix = np.array(response_matrix.matrix, dtype=float)  # adapted copy
         self.detector_names = list(response_matrix.detector_names)
         self.adjustable_names = list(response_matrix.adjustable_names)
         self.detectors = dict(zip(self.detector_names, detectors))
@@ -661,6 +707,28 @@ class MatrixFeedbackLoop:
         self.rcond = rcond
         self.rate_hz = rate_hz
         self.out_min, self.out_max = out_min, out_max
+        if algorithm not in controllers.MATRIX_ALGORITHMS:
+            raise ValueError(f"algorithm must be one of {controllers.MATRIX_ALGORITHMS}")
+        if filter not in controllers.FILTERS:
+            raise ValueError(f"filter must be one of {controllers.FILTERS}")
+        self.algorithm = algorithm
+        self.tikhonov = tikhonov
+        self.mode_gains = mode_gains
+        self.max_step = max_step
+        self.filter = filter
+        self.filter_alpha = filter_alpha
+        self.kalman_noise = kalman_noise
+        self.kalman_drift = kalman_drift
+        self.adapt_matrix = adapt_matrix
+        self.adapt_rate = adapt_rate
+        self.feedforward = feedforward
+        self._filter = None
+        self._estimate = None
+        self._expected_change = None
+        self._adapt_prev = None
+        self._estimator = None
+        self._ff_prev = None
+        self._t_prev = None
         self.reference = {n: 0.0 for n in self.detector_names}
         self.weights = {n: 1.0 for n in self.detector_names}
         self.history = deque(maxlen=history)  # (t, values, outputs)
@@ -702,7 +770,63 @@ class MatrixFeedbackLoop:
             self.reference[name] = _read_scalar(det)
         self._log("info", "reference saved from live detector values")
 
+    def reset_matrix(self):
+        """Back to the measured response matrix (after ``adapt_matrix``)."""
+        self.matrix = np.array(self.response_matrix.matrix, dtype=float)
+        self._estimator = None
+        self._log("info", "matrix reset to the measured one")
+
+    def _watch_adaptation(self, error):
+        """With a right matrix the measured error shrinks every cycle; a
+        disturbance makes it jump once. Growing for ADAPT_WATCH_CYCLES cycles in a row
+        while the matrix adapts means the learned matrix made the loop
+        unstable: back to the measured matrix, adaptation off."""
+        size = float(np.linalg.norm(error))
+        noise = float(np.linalg.norm(np.broadcast_to(
+            np.asarray(self.kalman_noise, dtype=float), error.shape)))
+        prev, self._error_size = getattr(self, "_error_size", None), size
+        if not self.adapt_matrix or prev is None:
+            self._growing = 0
+            return
+        self._growing = self._growing + 1 if size > 1.2 * prev and size > 5 * noise else 0
+        if self._growing >= ADAPT_WATCH_CYCLES:
+            self.matrix = np.array(self.response_matrix.matrix, dtype=float)
+            self._estimator = None
+            self.adapt_matrix = False
+            self._growing = 0
+            self._log("error", "error grew while the matrix adapted: back to the "
+                               "measured matrix, adaptation switched off")
+
+    def _guarded(self, candidate):
+        """An adapted matrix within bounds: at most ADAPT_MAX_CHANGE away from
+        the measured one (scaled back otherwise), and not much harder to
+        invert than it (else the update is refused) -- a learning matrix in
+        a closed loop can otherwise drive the loop unstable."""
+        r0 = np.asarray(self.response_matrix.matrix, dtype=float)
+        n0 = np.linalg.norm(r0)
+        change = np.linalg.norm(candidate - r0) / n0 if n0 else 0.0
+        if change > ADAPT_MAX_CHANGE:
+            candidate = r0 + (candidate - r0) * (ADAPT_MAX_CHANGE / change)
+        if np.linalg.cond(candidate) > ADAPT_MAX_COND_RATIO * max(np.linalg.cond(r0), 1.0):
+            if not getattr(self, "_refused_logged", False):
+                self._log("warning", "matrix update refused: it would be nearly singular")
+                self._refused_logged = True
+            return self.matrix
+        self._refused_logged = False
+        return candidate
+
+    def matrix_change(self) -> float:
+        """How far the adapted matrix moved from the measured one (relative norm)."""
+        r0 = np.asarray(self.response_matrix.matrix, dtype=float)
+        n0 = np.linalg.norm(r0)
+        return float(np.linalg.norm(self.matrix - r0) / n0) if n0 else 0.0
+
     def status(self) -> MatrixLoopStatus:
+        weights = np.array([self.weights[n] for n in self.detector_names])
+        try:
+            sv = np.linalg.svd(self.matrix * weights[:, None], compute_uv=False).tolist()
+        except Exception:
+            sv = None
         return MatrixLoopStatus(
             name=self.name, matrix_name=self.matrix_name, enabled=self.enabled,
             detector_names=self.detector_names, adjustable_names=self.adjustable_names,
@@ -710,8 +834,16 @@ class MatrixFeedbackLoop:
             gain=self.gain, rcond=self.rcond, rate_hz=self.rate_hz,
             last_values=self._last_values, last_outputs=self._last_outputs,
             actual_rate_hz=self._actual_rate, held=self._held, alarmed=self.alarmed,
-            condition_number=self.response_matrix.condition_number(),
+            condition_number=float(np.linalg.cond(self.matrix)),
             error=self._errors.message,
+            algorithm=self.algorithm, tikhonov=self.tikhonov,
+            mode_gains=None if self.mode_gains is None else list(self.mode_gains),
+            max_step=self.max_step, filter=self.filter, filter_alpha=self.filter_alpha,
+            kalman_noise=self.kalman_noise, kalman_drift=self.kalman_drift,
+            adapt_matrix=self.adapt_matrix, adapt_rate=self.adapt_rate,
+            feedforward=self.feedforward is not None, singular_values=sv,
+            estimate=None if self._estimate is None else [float(v) for v in self._estimate],
+            matrix_change=self.matrix_change(),
         )
 
     def _log(self, level, message):
@@ -743,36 +875,146 @@ class MatrixFeedbackLoop:
             self._last_cycle_ts = time.time()
             self._stop.wait(max(0.0, period - elapsed))
 
-    def _cycle(self):
+    def _per_actuator(self, value, adj_name):
+        return value.get(adj_name) if isinstance(value, dict) else value
+
+    def _current_filter(self):
+        """The reading filter matching the current settings (rebuilt when
+        the kind changes; its parameters follow the loop's)."""
+        from . import controllers
+
+        if self.filter is None:
+            self._filter = None
+            return None
+        if self._filter is None or self._filter.kind != self.filter:
+            self._filter = controllers.make_filter(
+                self.filter, self.filter_alpha, self.kalman_noise, self.kalman_drift)
+        if self.filter == "average":
+            self._filter.alpha = self.filter_alpha
+        else:
+            self._filter.noise, self._filter.drift = self.kalman_noise, self.kalman_drift
+        return self._filter
+
+    def _step(self, error, current):
+        """The feedback step du and which actuators sit at a limit."""
+        from . import controllers
+
+        weights = np.array([self.weights[n] for n in self.detector_names], dtype=float)
+        names = self.adjustable_names
+        max_step = [self._per_actuator(self.max_step, n) for n in names]
+        if self.algorithm == "constrained":
+            lo = [self._per_actuator(self.out_min, n) for n in names]
+            hi = [self._per_actuator(self.out_max, n) for n in names]
+            return controllers.constrained_step(
+                self.matrix, error, weights, self.gain, self.tikhonov, current,
+                lo, hi, max_step)
+        if self.algorithm == "modal":
+            du = controllers.modal_step(self.matrix, error, weights, self.gain,
+                                        self.rcond, self.tikhonov, self.mode_gains)
+        else:
+            du = controllers.svd_step(self.matrix, error, weights, self.gain, self.rcond)
+        # a too large step is scaled down as a whole: its direction stays
+        scale = 1.0
+        for j, ms in enumerate(max_step):
+            if ms is not None and abs(du[j]) > abs(ms):
+                scale = min(scale, abs(ms) / abs(du[j]))
+        return du * scale, [False] * len(names)
+
+    def _feedforward_step(self):
+        """The change of the feedforward offsets since the last cycle."""
+        if self.feedforward is None:
+            self._ff_prev = None
+            return None
+        offsets = self.feedforward()
+        if isinstance(offsets, dict):
+            offsets = [float(offsets.get(n, 0.0)) for n in self.adjustable_names]
+        offsets = np.asarray(offsets, dtype=float)
+        prev, self._ff_prev = self._ff_prev, offsets
+        return None if prev is None else offsets - prev
+
+    def _cycle(self, dt=None):
+        """One cycle; ``dt`` (s since the last one) is measured unless given
+        (tests drive cycles directly)."""
+        from . import controllers
+
+        now = time.perf_counter()
+        if dt is None:
+            dt = 0.0 if self._t_prev is None else now - self._t_prev
+        self._t_prev = now
         values = {n: _read_scalar(d) for n, d in self.detectors.items()}
         self._last_values = [values[n] for n in self.detector_names]
+        readings = np.array(self._last_values, dtype=float)
+
+        filt = self._current_filter()
+        if filt is not None:
+            expected = self._expected_change
+            filt.predict(np.zeros_like(readings) if expected is None else expected, dt)
+            estimate = filt.update(readings, dt)
+        else:
+            estimate = readings
+        self._estimate = estimate
+        self._expected_change = None
 
         permitted = all(il.ok() for il in self.interlocks)
         if self.enabled and not permitted:
             if not self._held:
                 self._held = True
                 self._log("warning", "held by interlock")
+            self._adapt_prev = self._ff_prev = None
             self._record_history(time.time(), self._last_values, None)
         elif self.enabled:
             if self._held:
                 self._held = False
                 self._log("info", "interlock cleared, resuming")
 
-            weight_vec = np.array([self.weights[n] for n in self.detector_names])
-            error = np.array([self.reference[n] - values[n] for n in self.detector_names])
-            r_weighted = self.response_matrix.matrix * weight_vec[:, None]
-            pinv = np.linalg.pinv(r_weighted, rcond=self.rcond)
-            corrections = self.gain * (pinv @ (error * weight_vec))
+            if self.adapt_matrix and self._adapt_prev is not None:
+                du_prev, y_prev = self._adapt_prev
+                noise = np.linalg.norm(np.broadcast_to(
+                    np.asarray(self.kalman_noise, dtype=float), readings.shape))
+                expected = self.matrix @ du_prev
+                surprise = (readings - y_prev) - expected
+                # only moves that stand out of the noise teach anything, and a
+                # change far beyond what the move explains is a disturbance
+                # (a beam jump), not a sign of a wrong matrix
+                if (np.linalg.norm(expected) > 3 * noise and np.linalg.norm(surprise)
+                        < ADAPT_OUTLIER * np.linalg.norm(expected) + 3 * noise):
+                    if self._estimator is None:
+                        self._estimator = controllers.MatrixEstimator(self.adapt_rate)
+                    self._estimator.rate = self.adapt_rate
+                    self.matrix = self._guarded(self._estimator.update(
+                        self.matrix, du_prev, readings - y_prev))
+            self._adapt_prev = None
 
-            outputs, saturated = [], False
-            for adj_name, correction in zip(self.adjustable_names, corrections):
+            reference = np.array([self.reference[n] for n in self.detector_names])
+            error = reference - estimate
+            # the raw readings, not the estimate: a filter catching up with a
+            # beam jump makes the estimated error grow for a few cycles too
+            self._watch_adaptation(reference - readings)
+            current = np.array([_read_scalar(self.adjustables[n], "adjustable")
+                                for n in self.adjustable_names])
+            du_ff = self._feedforward_step()
+            if du_ff is not None:
+                # the feedforward move is about to remove part of the error:
+                # the feedback must not correct that part again
+                error = error - self.matrix @ du_ff
+            du_fb, at_limit = self._step(error, current)
+            du = du_fb if du_ff is None else du_fb + du_ff
+
+            outputs, saturated = [], any(at_limit)
+            for j, adj_name in enumerate(self.adjustable_names):
                 adj = self.adjustables[adj_name]
-                target = _read_scalar(adj, "adjustable") + float(correction)
-                target, clamped = self._clamp(adj_name, target)
+                target, clamped = self._clamp(adj_name, current[j] + float(du[j]))
                 _write(adj, target, self.write_timeout)
                 outputs.append(target)
                 saturated = saturated or clamped
             self._last_outputs = outputs
+            applied = np.array(outputs) - current
+            moved_by_feedback = applied if du_ff is None else applied - du_ff
+            self._expected_change = self.matrix @ moved_by_feedback
+            # a feedforward move compensates a disturbance the matrix does
+            # not see: no matrix update from that cycle
+            if du_ff is None or not np.any(du_ff):
+                self._adapt_prev = (applied, readings)
             self._record_history(time.time(), self._last_values, outputs)
 
             now = time.time()
@@ -792,6 +1034,7 @@ class MatrixFeedbackLoop:
                     self._log("info", "alarm cleared")
         else:
             self._held = False
+            self._adapt_prev = self._ff_prev = None
             self._record_history(time.time(), self._last_values, None)
 
     def _record_history(self, t, values, outputs):
