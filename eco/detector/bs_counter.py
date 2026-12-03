@@ -367,6 +367,9 @@ def pulse_id_now(ew):
 
 # a channel at least this late (s) is not waited for in a pipelined scan
 LATE_S = 0.5
+# how long a scan's first step waits for a first shot to know the pulse id
+# (a Jungfrau ROI alone arrives ~12 s after its pulse)
+FIRST_PULSE_WAIT_S = 30.0
 
 
 def _newest_delivered(bins, name):
@@ -1223,6 +1226,29 @@ class BsStreamCounter:
             _expected_delay(bins) >= LATE_S
         )
 
+    def _wait_for_first_pulse(self, ew, step_index):
+        """The pulse id of now, once the first shot is in. Up to
+        FIRST_PULSE_WAIT_S: with a prompt channel (I0) a fraction of a second,
+        with only a Jungfrau ROI about its delay (~12 s). Polled: while the
+        step is not binning yet nothing signals new data. None (and the step
+        is binned by arrival, as before pulse-id windows) if nothing came."""
+        start = _time()
+        told = False
+        while True:
+            now = pulse_id_now(ew)
+            if now is not None:
+                return now
+            waited = _time() - start
+            if waited > FIRST_PULSE_WAIT_S:
+                print(f"{self.name}: no shot in {FIRST_PULSE_WAIT_S:.0f} s, step {step_index} "
+                      "is binned by arrival time (not by pulse id) -- is the stream live?")
+                return None
+            if waited > 1.0 and not told:
+                print(f"{self.name}: waiting for the first shot to know the pulse id "
+                      f"(step {step_index})")
+                told = True
+            threading.Event().wait(0.02)
+
     def _wait_for_pulse_clock(self, bins, last):
         """Until the pulse id of now is past *last*."""
         ew = next(iter(bins.channels.values()))._source.eventWorker
@@ -1526,6 +1552,13 @@ class BsStreamCounter:
             bins.step_sources[0].value = float(step_index)
         ew = next(iter(bins.channels.values()))._source.eventWorker
         now = pulse_id_now(ew)
+        if now is None and scan is not None:
+            # The first step opens right after the counter subscribed, often
+            # before any shot came in (escape may also just be moving a late
+            # channel to a connection of its own). Without the pulse id of
+            # now the step gets no window and would take shots by arrival --
+            # those of the move to the start position among them.
+            now = self._wait_for_first_pulse(ew, step_index)
         # the pulse in progress may have started before the move ended
         first = None if now is None else now + 1
         if scan is not None and first is not None:

@@ -98,6 +98,35 @@ def test_step_scan_gets_the_shots_of_each_steps_own_pulses(sim, sources, delay):
         assert len(ids) == 10 and min(ids) >= first and max(ids) <= last
 
 
+def test_first_step_gets_a_window_when_no_shot_is_in_yet(sim, sources, monkeypatch):
+    """On the real dispatcher the first step can open before any shot
+    arrived: with no or a short move to the start position, and above all
+    with only a late channel (first shot ~12 s after subscribing). The
+    simulated source has a pulse clock of its own, so it is hidden here for
+    the first 1.5 s, longer than the 1 s move. The step must wait for a shot
+    and get a pulse-id window; it used to be binned by arrival and took in
+    shots of the move to the start position."""
+    from eco.detector import bs_counter
+
+    sim.peak.x.speed.set_target_value(5.0).wait()
+    sim.peak.x.set_target_value(3.0).wait()  # the scan starts with a move to -2
+    src = _source(sources, {"JF": sim.peak.signal}, delay={"JF": 0.8})
+    ctr = _counter(src.stream("JF"))
+    real, t0 = bs_counter.pulse_id_now, time.time()
+    monkeypatch.setattr(bs_counter, "pulse_id_now",
+                        lambda ew: None if time.time() - t0 < 1.5 else real(ew))
+    s = Scans().ascan(sim.peak.x, -2, 2, 4, exposure_def=10, counters=[ctr], return_at_end=False)
+    bins = ctr.scan_bins(s)
+    assert 0 in bins.windows and bins.windows[0][0] is not None
+    x = np.array([v[0] for v in s._values_done])
+    for i in range(len(x)):
+        ids = list(bins.eventids("JF", i))
+        first, last = bins.windows[i]
+        assert len(ids) == 10 and min(ids) >= first and max(ids) <= last
+    y = np.array([np.mean(list(bins.bin("JF", i))) for i in range(len(x))])
+    assert y == pytest.approx(sim.peak.signal.truth(x), abs=1e-9)
+
+
 def _adaptive(sim, ctr, **kwargs):
     kwargs = dict(dict(max_points=30, exposure_def=10, return_at_end=False, plot=False), **kwargs)
     return Scans().adaptive_scan([sim.peak.x, -2.0, 3.0, 0.02], feedback=ctr, **kwargs)

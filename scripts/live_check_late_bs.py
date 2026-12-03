@@ -97,20 +97,25 @@ scans.ascan(adj, 0, args.steps - 1, args.steps - 1, args.pulses, counters=[ctr],
 dt = time.time() - t0
 bins = ctr.scan_bins()
 delay = _expected_delay(bins)
+spans = [w[1] - w[0] + 1 for w in bins.windows.values() if None not in w]
+pulse_s = (float(np.median(spans)) if spans else args.pulses) / 100  # 100 Hz machine
 print(f"   measured delay of the slowest channel: {delay:.2f} s; scan took {dt:.1f} s "
-      f"({dt / args.steps:.1f} s per step, pulses alone {args.pulses / 100:.1f} s)")
+      f"({dt / args.steps:.1f} s per step, its pulses alone {pulse_s:.1f} s)")
 rows, ok_inside, ok_overlap = step_table(ctr, args.pulses)
+no_window = [s for s in range(args.steps) if s not in bins.windows]
 for s, first, last, counts in rows:
     span = None if first is None or last is None else last - first + 1
     print(f"   step {s}: window [{first}, {last}] ({span} pulses)  shots: "
           + ", ".join(f"{n.split(':')[-1]}={c}" for n, c in counts.items()))
 report("late channel is late (> 0.5 s)", delay > 0.5, f"{delay:.2f} s")
+report("every step has a pulse-id window (step 0 too)", not no_window,
+       f"without: steps {no_window}" if no_window else "")
 report("every shot inside its step's window", ok_inside)
 report("step windows do not overlap", ok_overlap)
 low = [(s, n, c) for s, _, _, cs in rows for n, c in cs.items() if c < 0.4 * args.pulses]
 report("each step has its shots (>= 40 % of pulses)", not low, f"short: {low}" if low else "")
 report("step time ~ pulses + delay (not more than 2x)",
-       dt / args.steps < 2 * (args.pulses / 100 + delay) + 2, f"{dt / args.steps:.1f} s per step")
+       dt / args.steps < 2 * (pulse_s + delay) + 2, f"{dt / args.steps:.1f} s per step")
 
 # ---- 3: adaptive, pipeline vs wait ----------------------------------------
 if not args.skip_adaptive:
