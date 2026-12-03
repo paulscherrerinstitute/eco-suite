@@ -79,18 +79,17 @@ client that wants the numbers rather than the file.
 
 ## 3. Turning it on
 
-Per session, from the shell:
-
-```bash
-ECO_STATUS_SERVER_WRITE_MODE=client scripts/eco-dev -s bernina
-```
-
-or live, at the prompt:
+At the prompt; the mode is a setting shared by every session
+(`daq.config`, kept in `eco_cnf_bernina/configuration/daq_config.json`):
 
 ```python
-bernina.daq.status_server_write_mode = "client"   # "server" to go back
-bernina.daq.status_server_relay_mode = "process"  # or "thread" / "inline"
+daq.config.status_server_write_mode.mv("client")   # "server" to go back
+daq.status_server_relay_mode = "process"           # this session: or "thread" / "inline"
 ```
+
+`ECO_STATUS_SERVER_WRITE_MODE=client` in the shell no longer decides (since
+December 2026): the shared setting wins and the session warns about the
+contradiction.
 
 `Daq.use_client_write()` is the gate every call site goes through. It
 requires all three of: the mode is `"client"`, a status server is in use at

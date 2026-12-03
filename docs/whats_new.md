@@ -105,6 +105,17 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
   feedback").
 - **Simulated late bs channels**: `sim.bs_source(delay=10)`, for testing
   without a beamline ({doc}`simulated_targets`).
+- **The DAQ's switches are shared settings, shown by `daq`.** Status server
+  use, scan monitoring, write mode, speaking the run number, sounds, the
+  parse-cache warmer, timeouts: `daq.config.<name>`, kept in
+  `eco_cnf_bernina/configuration/daq_config.json` and the same in every
+  session. `daq` also shows the pgroup, the last run number, the status
+  server and its health, and the detector rate. **Watch out:**
+  `daq.speak_run_number = True` (the old names still work) now changes it for
+  every session, and `ECO_STATUS_SERVER=off`, `ECO_SCAN_MONITORING` and
+  `ECO_STATUS_SERVER_WRITE_MODE` no longer decide; a session warns when they
+  disagree with the shared setting.
+
 ## 22 November 2026
 
 - **Camera viewers do their image work in a helper process.** Averaging,

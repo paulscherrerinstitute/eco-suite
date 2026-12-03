@@ -71,15 +71,15 @@ namespace.append_obj(
 # import time - it has to be set in the environment the eco session is
 # started from (before `eco-dev`/`eco` runs), not from inside an already
 # running IPython session, where setting it does nothing:
-#   ECO_STATUS_SERVER=off scripts/eco-dev -s bernina        # this session only
-#   export ECO_STATUS_SERVER=off                            # every session after
-# "" / "off" / "none" / "false" / "0" (case-insensitively) force the old,
-# always-local behaviour; anything else is used as the server URL instead of
-# the default below.
+#   ECO_STATUS_SERVER=http://saresb-vcons-03:8092 scripts/eco-dev -s bernina
+# is used as the server URL instead of the default below.
 #
-# An env var rather than a key in the shared bernina config JSON on purpose:
-# which host (if any) runs a status server is a per-session choice, and that
-# file is read by every session at the beamline.
+# Whether the server is used at all is NOT decided here any more (2026-12-03):
+# it is daq.config.use_running_status_server, a setting shared by every
+# session (see DAQ_SETTINGS in eco/acquisition/daq_client.py). So "" / "off" /
+# "none" / "false" / "0" in ECO_STATUS_SERVER no longer switch the server off;
+# the Daq prints a warning when they contradict the shared setting, and the
+# default URL is passed on instead.
 #
 # The default below is the *personal-checkout* status server used to develop
 # and test this feature (see eco/status_server/DESIGN.md) - it is not yet a
@@ -122,7 +122,11 @@ namespace.append_obj(
 namespace.append_obj(
     "Daq",
     instrument="bernina",
-    status_server=_status_server,
+    status_server=_status_server or _ECO_STATUS_SERVER_DEFAULT,
+    # every switch of the Daq (status server use, scan monitoring, speaking
+    # the run number, sounds, ...) is kept here and shared by all sessions;
+    # shown and changed as daq.config (see DAQ_SETTINGS in daq_client.py)
+    settings_file="/sf/bernina/code/gac-bernina/eco_cnf_bernina/configuration/daq_config.json",
     pgroup=NamespaceComponent(namespace, "config_bernina.pgroup"),
     channels_JF=NamespaceComponent(namespace, "channels_JF"),
     channels_BS=NamespaceComponent(namespace, "channels_BS"),
@@ -143,10 +147,10 @@ namespace.append_obj(
     # status.json and aliases.json are unaffected - those are snapshots, not
     # a recording, and still happen.
     #
-    # To record again: `bernina.daq.scan_monitoring = True` for one session,
-    # or remove this line. Note that this explicit value deliberately beats
-    # ECO_SCAN_MONITORING (see resolve_scan_monitoring), so the env var
-    # cannot silently switch it back on for bernina.
+    # This value only seeds the shared settings file the first time; after
+    # that daq.config.scan_monitoring decides for every session (and
+    # ECO_SCAN_MONITORING only warns). To record again:
+    # daq.config.scan_monitoring.mv(True).
     scan_monitoring=False,
     name="daq",
     namespace=namespace,

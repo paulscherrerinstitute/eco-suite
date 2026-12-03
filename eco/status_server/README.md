@@ -442,7 +442,7 @@ Recording numbers and the downthrottling analysis are in DESIGN.md §15.
   that one. [CLIENT_WRITE.md](CLIENT_WRITE.md) describes an optional,
   off-by-default mode in which the server writes nothing at all and the
   session collects and writes the files itself — try it with
-  `ECO_STATUS_SERVER_WRITE_MODE=client`.)
+  `daq.config.status_server_write_mode.mv("client")`.)
 - **Which account runs the server matters for the run tree.** Writes go
   through `eco.utilities.datafiles`, so every directory level comes out
   `2775` and every file `0664` — but a level some *other* account created at

@@ -54,8 +54,11 @@ _TRUTHY = ("1", "true", "yes", "on")
 
 def resolve_scan_monitoring(explicit=None):
     """Whether a scan records the whole namespace on the status server: the
-    constructor argument if given, else ``ECO_SCAN_MONITORING``, else True
-    (today's behaviour).
+    constructor argument if given, else ``ECO_SCAN_MONITORING``, else True.
+
+    Not what Daq uses since December 2026: daq.config.scan_monitoring, a
+    setting shared by every session, decides, and the env var only warns
+    (DAQ_SETTINGS). Kept for callers outside Daq.
 
     `self.scan_monitoring` has always been live-toggleable
     (``bernina.daq.scan_monitoring = False``), but that only lasts for the
@@ -105,7 +108,11 @@ def resolve_scan_monitoring(explicit=None):
 
 def resolve_write_mode(explicit=None):
     """Which side writes a run's status files: the constructor argument, else
-    ``ECO_STATUS_SERVER_WRITE_MODE``, else "server" (today's behaviour).
+    ``ECO_STATUS_SERVER_WRITE_MODE``, else "server".
+
+    Daq only uses it to check its seed value since December 2026:
+    daq.config.status_server_write_mode, shared by every session, decides,
+    and the env var only warns (DAQ_SETTINGS).
 
     The env var is what makes the alternative testable on a beamline console
     without editing eco/bernina/bernina_daq.py:
@@ -128,6 +135,102 @@ def resolve_write_mode(explicit=None):
         )
         return "server"
     return mode
+
+
+# ---------------------------------------------------------------------------
+# Daq settings kept in a shared file (daq.config)
+#
+# Every switch below is shared by all sessions of an instrument: bernina
+# passes settings_file=.../eco_cnf_bernina/configuration/daq_config.json, and
+# daq.config is an AdjustableObject over that file, so `daq` shows them and
+# daq.config.<name>.mv(...) changes them for everyone. The old attribute
+# names (daq.speak_run_number, daq.scan_monitoring = False, ...) read and
+# write the same file. A constructor argument only seeds a key that is not
+# in the file yet. Without a settings_file (or on a bare Daq.__new__ in the
+# tests) the values live in this object only, as before.
+#
+# Environment variables (ECO_SCAN_MONITORING, ECO_STATUS_SERVER_WRITE_MODE,
+# ECO_STATUS_SERVER=off) used to decide per session; they now lose against
+# the file, with a warning when they say something else (decided 2026-12-03).
+
+DAQ_SETTINGS = {
+    # name: (default, what it does)
+    "use_running_status_server": (True, "take the run status from the status server"),
+    "scan_monitoring": (True, "record the whole namespace during a scan (status server)"),
+    "status_server_write_mode": ("server", '"server": the server writes the aux files; "client": this session does'),
+    "status_server_async": (True, "the server snapshots/writes/uploads in the background"),
+    "status_server_strict": (False, "an unusable status server is an error, not a fallback"),
+    "status_server_stale_action": ("ask", 'too old a server: "ask", "restart", "local" or "use"'),
+    "status_server_max_age": (12 * 3600, "seconds the server's namespace may be old (None: no limit)"),
+    "speak_run_number": (False, "speak the run number at the end of a run"),
+    "sound_alerts": (False, "sounds when the checker goes unhappy and when it recovers"),
+    "live_parse_cache": (True, "warm escape's parse cache while a run is written"),
+    "live_parse_cache_python": (None, "python for the cache warmer (None: this one)"),
+    "live_parse_cache_poll_interval": (None, "cache warmer poll interval (None: escape's default)"),
+    "live_parse_cache_idle_polls": (None, "cache warmer idle polls (None: escape's default)"),
+    "live_parse_cache_max_polls": (None, "cache warmer max polls (None: escape's default)"),
+    "live_parse_cache_parse_version": (None, "cache warmer parse version (None: escape's default)"),
+    "live_parse_cache_log_dir": (None, "cache warmer log directory (None: escape's default)"),
+    "timeout": (2, "seconds per sf-daq broker request"),
+    "pulse_id_timeout": (5.0, "seconds to wait for a fresh pulse id"),
+}
+
+_STATUS_SERVER_OFF = ("", "off", "none", "false", "0")
+
+
+def _env_says(key):
+    """(variable, raw value, parsed value) for the environment variable that
+    used to decide setting `key`, or None if it is not set or not readable."""
+    if key == "scan_monitoring":
+        raw = os.environ.get(SCAN_MONITORING_ENV)
+        if raw is None:
+            return None
+        v = str(raw).strip().lower()
+        parsed = False if v in _FALSEY else True if v in _TRUTHY else None
+        return None if parsed is None else (SCAN_MONITORING_ENV, raw, parsed)
+    if key == "status_server_write_mode":
+        raw = os.environ.get("ECO_STATUS_SERVER_WRITE_MODE")
+        if raw is None or str(raw).strip().lower() not in WRITE_MODES:
+            return None
+        return ("ECO_STATUS_SERVER_WRITE_MODE", raw, str(raw).strip().lower())
+    if key == "use_running_status_server":
+        raw = os.environ.get("ECO_STATUS_SERVER")
+        if raw is None or str(raw).strip().lower() not in _STATUS_SERVER_OFF:
+            return None  # a URL is where the server is, not whether to use it
+        return ("ECO_STATUS_SERVER", raw, False)
+    return None
+
+
+def _setting_property(key, default, doc):
+    """daq.<key>: the value in daq.config (the shared file) if there is one,
+    else this object's own. The last value read is kept, so a moment the
+    file cannot be read falls back to it, not to the default."""
+
+    def fget(self):
+        local = self.__dict__.setdefault("_settings_local", {})
+        store = self.__dict__.get("_settings_store")
+        if store is not None:
+            try:
+                local[key] = store.get_field(key)
+            except Exception:
+                pass
+        value = local.get(key, default)
+        if key == "status_server_write_mode":
+            value = str(value).strip().lower()
+            value = value if value in WRITE_MODES else "server"
+        return value
+
+    def fset(self, value):
+        if key == "status_server_write_mode":
+            value = str(value).strip().lower()
+            if value not in WRITE_MODES:
+                raise ValueError(f"status_server_write_mode: one of {', '.join(WRITE_MODES)}")
+        store = self.__dict__.get("_settings_store")
+        if store is not None:
+            store.set_field(key, value)
+        self.__dict__.setdefault("_settings_local", {})[key] = value
+
+    return property(fget, fset, doc=f"{doc} (shared: daq.config.{key})")
 
 
 def _live_parse_cache_supported():
@@ -244,8 +347,8 @@ class Daq(Assembly):
     # tests build one (Daq.__init__ opens PVs and builds an Assembly, so
     # they drive the callbacks on a bare instance with only the attributes
     # under test set). A new switch must not turn into an AttributeError
-    # halfway through a scan callback.
-    status_server_write_mode = "server"
+    # halfway through a scan callback. (status_server_write_mode and the
+    # other shared switches are properties with defaults, see DAQ_SETTINGS.)
     status_server_relay_mode = "process"
     _handoff_supported = None
 
@@ -295,8 +398,14 @@ class Daq(Assembly):
         live_parse_cache_max_polls=None,
         live_parse_cache_parse_version=None,
         live_parse_cache_log_dir=None,
+        settings_file=None,
     ):
         super().__init__(name=name)
+        # Until daq.config exists (end of __init__), the switches assigned
+        # below land in _settings_local: they are the seeds for keys the
+        # shared file does not have yet, nothing more.
+        self._settings_local = {}
+        self._settings_store = None
         self.channels = {}
         self.path_alias = PathAlias()
         if channels_JF:
@@ -411,18 +520,16 @@ class Daq(Assembly):
         # property below for why). None until first accessed.
         self._status_server_component = None
         if self._status_server:
-            print(f"daq: taking run status from status server {self._status_server} "
-                  "(set ECO_STATUS_SERVER=off in the shell before starting this "
-                  "session to always use the local namespace instead)")
+            print(f"daq: status server {self._status_server} "
+                  "(used while daq.config.use_running_status_server is True, "
+                  "a setting shared by every session)")
         # Master on/off switch, independent of _status_server itself: unlike
         # setting _status_server = None, toggling this off and back on again
         # does not lose the configured URL/client - status_client (and so
         # every status-server-backed callback, all of which go through it)
         # just returns None while it is False, exactly as if none were
-        # configured. Live-toggleable (bernina.daq.use_running_status_server
-        # = False), not just a constructor default, for the same "switch it
-        # off mid-session without restarting the namespace" reason as
-        # scan_monitoring above.
+        # configured. A shared setting (daq.config.use_running_status_server,
+        # see DAQ_SETTINGS), switched for every session at once.
         self.use_running_status_server = use_running_status_server
         # Off by default: this is a per-instrument audible preference
         # (originated as bernina.py's _message_end_scan, which spoke the run
@@ -496,10 +603,10 @@ class Daq(Assembly):
         # costs one round trip. Falls back to "server" if the server has no
         # /handoff routes.
         #
-        # Settable per session with ECO_STATUS_SERVER_WRITE_MODE=client, and
-        # live-toggleable (bernina.daq.status_server_write_mode = "client")
-        # like the switches above.
-        self.status_server_write_mode = resolve_write_mode(status_server_write_mode)
+        # A shared setting (daq.config.status_server_write_mode, see
+        # DAQ_SETTINGS): this value only seeds the file, and
+        # ECO_STATUS_SERVER_WRITE_MODE only warns when it disagrees.
+        self.status_server_write_mode = resolve_write_mode(status_server_write_mode or "server")
         # How a relay job runs: "process" (detached child, the default and
         # the only one that survives the session), "thread" (in-process,
         # for tests) or "inline" (synchronous, for a standalone call).
@@ -513,11 +620,9 @@ class Daq(Assembly):
         self._handoff_supported = None
         # Whether callbacks_start_scan/_end_scan attempt the namespace-wide
         # recording at all (start_scan_monitoring/end_scan_monitoring) -
-        # live-toggleable (bernina.daq.scan_monitoring = False), not just a
-        # constructor default, since this is exactly the kind of thing you
-        # want to switch off mid-session without restarting the namespace -
-        # and, for every session rather than one, ECO_SCAN_MONITORING=0 (see
-        # resolve_scan_monitoring).
+        # a shared setting (daq.config.scan_monitoring, see DAQ_SETTINGS),
+        # switched for every session at once; ECO_SCAN_MONITORING only
+        # warns when it disagrees.
         # Currently a plain, synchronous, per-channel attach loop server-side
         # (RecordingSession.start(), no thread pool) against only a 10 s
         # client timeout (status_server_timeout, not the more generous
@@ -528,7 +633,8 @@ class Daq(Assembly):
         # /status/capture already is) rather than spamming "start monitoring
         # failed ... falling back to the local namespace mechanism" every
         # single scan.
-        self.scan_monitoring = resolve_scan_monitoring(scan_monitoring)
+        # (seed only)
+        self.scan_monitoring = True if scan_monitoring is None else bool(scan_monitoring)
         if not rate_multiplicator == "auto":
             print(
                 "warning: rate multiplicator automatically determined from event_master!"
@@ -577,6 +683,123 @@ class Daq(Assembly):
         self._debounce_timers = {}
         self._debounce_lock = Lock()
         self._scan_info_debounce_wait = 2.0
+        self._init_readouts()  # first: shown above the settings
+        self._init_settings(settings_file)
+
+    # -- shared settings and read-only state, as Assembly children ------------
+    def _init_settings(self, settings_file):
+        """daq.config: the DAQ_SETTINGS switches as adjustables, kept in
+        `settings_file` (shared by every session) or, without one, in memory.
+        Keys the file lacks are added from this object's constructor values."""
+        from eco.elements.adj_obj import AdjustableObject
+        from eco.elements.adjustable import AdjustableFS, AdjustableMemory
+
+        class DaqConfig(AdjustableObject):
+            """AdjustableObject without the whole dict as an extra entry:
+            `daq` shows each setting once."""
+
+            def __init__(self, adjustable_dict, is_setting_children=False, name=None):
+                Assembly.__init__(self, name=name)
+                self._append(adjustable_dict, name="_base_dict", is_setting=False,
+                             is_display=False, is_status=False)
+                self.init_object(is_setting_children=is_setting_children)
+
+        seeds = {k: self._settings_local.get(k, d) for k, (d, _) in DAQ_SETTINGS.items()}
+        if settings_file:
+            base = AdjustableFS(settings_file, name="daq_config_file", default_value=dict(seeds))
+        else:
+            base = AdjustableMemory(dict(seeds), name="daq_config_memory")
+        try:
+            stored = base.get_current_value() or {}
+            missing = {k: v for k, v in seeds.items() if k not in stored}
+            if missing:
+                base.set_target_value({**stored, **missing}).wait()
+        except Exception as exc:
+            print(f"daq: settings file {settings_file} not usable ({type(exc).__name__}: {exc}); "
+                  "keeping the settings in this session only")
+            base = AdjustableMemory(dict(seeds), name="daq_config_memory")
+        self._append(DaqConfig, base, is_setting_children=True, name="config",
+                     is_setting="recursive", is_display="recursive", is_status=True)
+        self._settings_store = self.config
+        self._settings_file = settings_file
+        self._warn_contradicting_env()
+
+    def _warn_contradicting_env(self):
+        for key in DAQ_SETTINGS:
+            said = _env_says(key)
+            if said is None:
+                continue
+            var, raw, value = said
+            current = getattr(self, key)
+            if key == "use_running_status_server" and not current:
+                continue  # "off" and the setting agree
+            if value != current:
+                print(colorama.Fore.YELLOW
+                      + f"daq: {var}={raw} is ignored -- the shared setting "
+                        f"daq.config.{key} is {current!r} and decides for every session "
+                        f"(change it there: daq.config.{key}.mv(...))"
+                      + colorama.Fore.RESET)
+
+    def _init_readouts(self):
+        """pgroup (the shared config_bernina value) and read-only state, so
+        that typing `daq` shows them. Network reads are cached and short:
+        repr and every status snapshot read them."""
+        from eco.elements.adjustable import AdjustableGetSet
+        from eco.elements.detector import DetectorGet
+
+        def set_pgroup(value):
+            self.pgroup = value
+
+        def quiet(read):
+            # None when the source is away: `daq` (repr) and every status
+            # snapshot read these, and must not fail because the broker or
+            # an event code is not there
+            def get():
+                try:
+                    return read()
+                except Exception:
+                    return None
+
+            return get
+
+        # self.__dict__["pgroup"]: the property `pgroup` (the value, a
+        # string) still answers daq.pgroup, as before
+        self._append(AdjustableGetSet(lambda: self.pgroup, set_pgroup, name="pgroup"),
+                     call_obj=False, name="pgroup", is_setting=False, is_status=True)
+        self._append(DetectorGet(quiet(self.get_last_run_number), cache_get_seconds=5,
+                                 name="last_run_number"),
+                     call_obj=False, name="last_run_number", is_setting=False, is_status=True)
+        self._append(DetectorGet(self._status_server_url, name="status_server_url"),
+                     call_obj=False, name="status_server_url", is_setting=False, is_status=True)
+        self._append(DetectorGet(self._status_server_health, cache_get_seconds=5,
+                                 name="status_server_health"),
+                     call_obj=False, name="status_server_health", is_setting=False, is_status=True)
+        self._append(DetectorGet(quiet(self.get_detector_code_frequency), name="detector_rate"),
+                     call_obj=False, name="detector_rate", is_setting=False, is_status=True)
+
+    def _status_server_url(self):
+        server = self._status_server
+        if server is None:
+            return None
+        return server if isinstance(server, str) else getattr(server, "base_url", repr(server))
+
+    def _status_server_health(self):
+        """'ready, namespace 2.1 h old', 'initializing (...)', 'unreachable',
+        'not used'."""
+        if not self.use_running_status_server or self._status_server is None:
+            return "not used"
+        try:
+            from eco.status_server.client import StatusServerClient
+
+            client = StatusServerClient(self._status_server_url(), timeout=2)
+            h = client.health()
+        except Exception as exc:
+            return f"unreachable ({type(exc).__name__})"
+        if not h.get("ready"):
+            return f"{h.get('state')} ({h.get('busy_reason') or ''})".replace(" ()", "")
+        built = h.get("last_init_finished")
+        age = "" if built is None else f", namespace {(time.time() - built) / 3600:.1f} h old"
+        return f"ready{age}"
 
     @property
     def rate_multiplicator(self):
@@ -3309,6 +3532,11 @@ def _scan_title_or_none(scan):
         return eco_scan_title(scan)
     except Exception:
         return None
+
+
+for _key, (_default, _doc) in DAQ_SETTINGS.items():
+    setattr(Daq, _key, _setting_property(_key, _default, _doc))
+del _key, _default, _doc
 
 
 def run_elog_heading(runno, description="", scan_title=None):

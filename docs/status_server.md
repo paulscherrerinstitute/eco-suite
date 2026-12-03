@@ -41,20 +41,24 @@ any account. `start` and `restart` refuse to create a second server on another
 host while a healthy one is already running (`start -f` overrides). Two
 servers would drift apart and disturb each other.
 
-## Switching it off from your session
+## Switching it off
 
-All of these can be changed live, without restarting the session:
+These are settings shared by every session at the beamline (kept in
+`eco_cnf_bernina/configuration/daq_config.json`, shown when you type `daq`),
+and take effect at once, without restarting anything:
 
 ```python
-daq.use_running_status_server = False   # master switch: back to local status/aliases
-daq.scan_monitoring = False             # keep the server, but skip the per-scan recording
+daq.config.use_running_status_server.mv(False)   # master switch: back to local status/aliases
+daq.config.scan_monitoring.mv(False)             # keep the server, but skip the per-scan recording
 ```
 
-To start a session without it at all, set `ECO_STATUS_SERVER=off` in the
-environment first.
+`daq.use_running_status_server = False` does the same. Since December 2026
+`ECO_STATUS_SERVER=off` in the environment no longer switches it off for one
+session: the shared setting decides, and the session prints a warning when the
+environment says otherwise. `ECO_STATUS_SERVER=<url>` still picks the server.
 
 The per-scan recording is new. If it slows down scan starts, or warns at
-every scan that monitoring failed, set `daq.scan_monitoring = False` and
+every scan that monitoring failed, switch `daq.config.scan_monitoring` off and
 report it.
 
 ## The per-scan recording: `namespace_monitor.ixp.h5`
