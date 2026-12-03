@@ -215,3 +215,14 @@ def test_motion_model_is_reported_only_when_it_changes(sim, capsys):
     s = _run([sim.peak.x, -2.0, 3.0, 0.02], feedback=sim.peak.signal, max_points=40)
     lines = [l for l in capsys.readouterr().out.splitlines() if "motion model for" in l]
     assert 1 <= len(lines) <= 3  # an ideal axis: once, not on every step
+
+
+def test_motion_model_change_is_judged_by_move_times():
+    Axis = adaptive.adaptive_scan_module().Axis
+    moves = [(0.0, 0.1, 0.005), (0.1, 0.2, 0.005), (0.2, 0.4, 0.005)]
+    differs = adaptive._MotionLearner._differs
+    # a fast axis: the fitted speed is noise, the move times are the same
+    assert not differs(Axis(speed=3000, overhead=0.005), Axis(speed=np.inf, overhead=0.005), moves)
+    # a slow axis: the same relative change in speed is a different move time
+    assert differs(Axis(speed=0.1, overhead=0.005), Axis(speed=0.2, overhead=0.005), moves)
+    assert differs(Axis(overhead=0.1), Axis(overhead=0.005), moves)

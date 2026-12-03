@@ -205,6 +205,20 @@ class _MotionLearner:
             return None
         return value if value > 0 else None
 
+    @staticmethod
+    def _differs(new, old, moves, rtol=0.25, atol=0.02):
+        """Whether two models predict noticeably different times for the
+        moves seen (25 % or 20 ms). Not their parameters: on a fast axis the
+        fitted speed is noise (thousands to inf) yet changes nothing."""
+        if not moves:
+            return not np.isclose(
+                [new.speed, new.overhead], [old.speed, old.overhead], rtol=rtol, atol=atol
+            ).all()
+        s, e, _ = (np.array(v, float) for v in zip(*moves))
+        t_new = [float(np.ravel(new.move_time(a, [b]))[0]) for a, b in zip(s, e)]
+        t_old = [float(np.ravel(old.move_time(a, [b]))[0]) for a, b in zip(s, e)]
+        return not np.isclose(t_new, t_old, rtol=rtol, atol=atol).all()
+
     def update(self):
         """Refit; returns the indices whose model changed noticeably."""
         ads = adaptive_scan_module()
@@ -240,9 +254,7 @@ class _MotionLearner:
                 )
         for i, (axis, source) in candidates.items():
             old = self.axes[i]
-            if old is None or not np.isclose(
-                [axis.speed, axis.overhead], [old.speed, old.overhead], rtol=0.25, atol=0.02
-            ).all():
+            if old is None or self._differs(axis, old, self.moves[i]):
                 changed.append(i)
                 self.axes[i] = axis
                 self.sources[i] = source
