@@ -77,7 +77,21 @@ varies per step -- so a pre-baked pulse-id schedule would silently
 misattribute shots during a slow step. Recording the *live* pulse_id at
 the moment each step actually starts (``self.step_pulse_ids``, mirroring
 ``Daq.start()``'s ``get_pulse_id(newer_than=...)``) is kept anyway, purely
-as a diagnostic/traceability record -- it does not drive the binning.
+as a diagnostic/traceability record.
+
+Late channels: the step of a shot is that of its pulse id
+-----------------------------------------------------------
+A Jungfrau ROI reaches the dispatcher ~10 s after its pulse (escape gives it
+a delay group of its own). Keyed on the step open when a shot *arrives*, a
+step of a scan without the DAQ got the shots of the steps before it. So in
+a scan each step records the pulse ids it covers (``_ScanBins.windows``:
+from the pulse after the step started, ``pulse_id_now``, to its last shot),
+and the step-index source keys each event by the window holding its pulse
+id; pulses outside every window (moves) are not binned. The step then waits
+until its late shots are in. In a pipelined scan (``pipeline``, used by
+adaptive scans) a step ends once its pulses have passed and its shots are
+binned whenever they arrive; ``step_complete``/``step_feedback(step=)``
+report them. Test with ``eco.devices_general.simulated_streams``.
 
 What changed testing against the real dispatcher (not the synthetic test
 stream): console noise, and a real teardown/rebuild bug
@@ -161,13 +175,26 @@ class _StepIndexSource:
     ``BsStreamCounter``'s ``live_plot``).
     """
 
-    def __init__(self, name="step_index"):
+    def __init__(self, name="step_index", dim=0):
         self.name = name
         self.unit = "step"
         self.value = 0.0
+        self.dim = dim
+        self.bins = None  # _ScanBins with pulse-id step windows, see there
 
     def _getEventData(self):
-        return self.value
+        """The bin key of the event being dispatched: the key of the step
+        whose pulse ids contain the event's (late data then land in the step
+        of their pulse, not in the one open when they arrive), None for a
+        pulse outside every step (a move: the event is not binned). Without
+        step windows (a standalone read), the key set last."""
+        bins = self.bins
+        if bins is None or not bins.windows:
+            return self.value
+        step = bins.step_of_event()
+        if step is None:
+            return None
+        return bins.step_keys[step][self.dim]
 
 
 _scan_in_scan_units_class = None
@@ -300,6 +327,74 @@ def _unsubscribe(stream, owner):
             ew.removeSource(channel)
 
 
+# SwissFEL's pulse rate: pulse ids count at it
+PULSES_PER_SECOND = 100.0
+# pulses skipped at a step's start when "now" is estimated from late data
+_NOW_MARGIN_PULSES = 20
+
+
+def pulse_id_now(ew):
+    """The pulse id of *now* on event worker *ew*, or None before any event.
+    A step collects the pulses after it. Not simply the last dispatched
+    event's: with a late channel (a Jungfrau ROI, ~10 s) that pulse is
+    ~1000 pulses old, and the step would take in the shots of the move
+    before it. So: the handler's own clock if it has one (the simulated
+    source), else the newest pulse of each delay group plus that group's
+    delay."""
+    handler = getattr(ew, "_eventHandler", None)
+    now = getattr(handler, "pulse_id_now", None)
+    if callable(now):
+        try:
+            return int(now())
+        except Exception:
+            pass
+    last = dict(getattr(ew, "_last_pulse", None) or {})
+    event = getattr(ew, "event", None)
+    pid = event.getEventId() if event is not None else None
+    if pid is not None:
+        group = getattr(event, "group", 0)
+        last[group] = max(last.get(group, pid), pid)
+    if not last:
+        return None
+    delays = list(getattr(handler, "_group_delays", None) or [])
+    estimates = []
+    for group, pid in last.items():
+        delay = delays[group] if 0 <= group < len(delays) and delays[group] else 0.0
+        margin = _NOW_MARGIN_PULSES if delay else 0
+        estimates.append(int(pid + delay * PULSES_PER_SECOND) + margin)
+    return max(estimates)
+
+
+# a channel at least this late (s) is not waited for in a pipelined scan
+LATE_S = 0.5
+
+
+def _newest_delivered(bins, name):
+    """Newest pulse id delivered so far in the delay group of channel *name*
+    (escape's EventWorker tracks it per group): every shot of a pulse up to
+    it has arrived. None if unknown."""
+    stream = bins.channels[name]
+    ew = stream._source.eventWorker
+    try:
+        group = stream._event_group()
+    except Exception:
+        group = 0
+    last = getattr(ew, "_last_pulse", None)
+    if isinstance(last, dict) and group in last:
+        return last[group]
+    return _last_pulse_id_of(bins, name)
+
+
+def _last_pulse_id_of(bins, name):
+    ids = [i for q in list(bins.channels[name]._dataManager._eventIds) for i in q if i is not None]
+    return max(ids) if ids else None
+
+
+def _last_pulse_id(bins, step_index):
+    ids = [i for name in bins.channels for i in bins.eventids(name, step_index) if i is not None]
+    return max(ids) if ids else None
+
+
 def _expected_delay(bins):
     """How late the data of *bins*' channels arrives (s), as escape measured
     it: a late channel (a Jungfrau ROI, ~12 s) has its own dispatcher
@@ -429,7 +524,7 @@ class _ScanBins:
                 self.step_sources[0].name = step_name
                 self.step_sources[0].unit = step_unit
         else:
-            self.step_sources = [_StepIndexSource(f"step_index_{d}") for d in range(ndim)]
+            self.step_sources = [_StepIndexSource(f"step_index_{d}", d) for d in range(ndim)]
         self.grid_specs = grid_specs
         # step index -> the scan's own value at that step (_scan_in_scan_units)
         self.step_values = {}
@@ -445,6 +540,17 @@ class _ScanBins:
             self.scan = escape_stream.Scan(parameters=list(self.step_sources))
         self.new_data = Event()
         self.step_pulse_ids = {}
+        # step index -> [first, last] pulse id of the step (last None while
+        # it collects) and -> its bin key per dimension. With these, a shot
+        # goes to the step of its pulse id, whenever it arrives -- a
+        # Jungfrau ROI comes ~10 s after its pulse, when the scan has long
+        # moved on -- and shots taken during a move go nowhere.
+        self.windows = {}
+        self.step_keys = {}
+        self._worker = None
+        # steps end once their pulses have passed, the late data come later
+        # (BsStreamCounter.pipeline, for adaptive scans)
+        self.pipelined = False
         self.pending = None  # (step_index, n0) between start() and stop()
         self.last_samples = None
         self.plot = None
@@ -457,6 +563,39 @@ class _ScanBins:
             self.channels[name] = escape_stream.Stream(
                 source=base._source, scan=self.scan, maxlen=MAX_SHOTS_PER_STEP
             )
+            self._worker = self._worker or base._source.eventWorker
+        for src in self.step_sources:
+            src.bins = self
+
+    # -- pulse-id step windows -------------------------------------------------
+    def open_window(self, step_index, keys, first):
+        """Step *step_index* (bin key *keys*) collects pulses from *first*
+        on; the step before it ends before *first* if it is still open."""
+        for window in self.windows.values():
+            if window[1] is None and first is not None:
+                window[1] = max(window[0], first - 1)
+        self.step_keys[step_index] = tuple(keys)
+        self.windows[step_index] = [first, None]
+
+    def close_window(self, step_index, last):
+        window = self.windows.get(step_index)
+        if window is not None and last is not None:
+            window[1] = last if window[1] is None else min(window[1], last)
+
+    def step_of(self, pulse_id):
+        """The step whose window holds *pulse_id*, newest steps first."""
+        for step in sorted(self.windows, reverse=True):
+            first, last = self.windows[step]
+            if first is not None and pulse_id >= first and (last is None or pulse_id <= last):
+                return step
+            if first is not None and pulse_id >= first:
+                return None  # after this (closed) step and before the next
+        return None
+
+    def step_of_event(self):
+        event = getattr(self._worker, "event", None)
+        pulse_id = event.getEventId() if event is not None else None
+        return None if pulse_id is None else self.step_of(pulse_id)
 
     @property
     def ndim(self):
@@ -495,6 +634,9 @@ class _ScanBins:
         those after the first ``n0[name]``, within `pulse_range` (first, last
         pulse id, inclusive), at most the first `n` -- what was reduced, and
         so what is stored, plotted and analysed."""
+        idx = self._bin_index(idx)
+        if idx is None:
+            return
         for name, s in self.channels.items():
             dm = s._dataManager
             with dm._lock:
@@ -519,13 +661,27 @@ class _ScanBins:
     # event actually arrives for a given channel, so `idx` may not exist yet
     # in a freshly-advanced-to step -- treat that as "no samples yet", not
     # an error.
+    def _bin_index(self, idx):
+        """Position of step *idx*'s bin: bins come into being in the order
+        their first shot arrives, which is the step order -- unless a step
+        got no shot at all. With step windows the key says it."""
+        key = self.step_keys.get(idx)
+        if key is None:
+            return idx
+        try:
+            return list(self.scan._values).index(tuple(float(k) for k in key))
+        except ValueError:
+            return None  # no shot of this step yet
+
     def bin(self, name, idx):
         data = self.channels[name]._dataManager._data
-        return data[idx] if idx < len(data) else []
+        idx = self._bin_index(idx)
+        return data[idx] if idx is not None and idx < len(data) else []
 
     def eventids(self, name, idx):
         eventids = self.channels[name]._dataManager._eventIds
-        return eventids[idx] if idx < len(eventids) else []
+        idx = self._bin_index(idx)
+        return eventids[idx] if idx is not None and idx < len(eventids) else []
 
 
 class BsStreamCounter:
@@ -845,6 +1001,11 @@ class BsStreamCounter:
         bins = self.scan_bins(scan) if scan is not None else None
         if bins is None:
             return
+        if bins.pipelined:
+            try:
+                self._wait_for_late_data(bins, scan)
+            except TimeoutError as exc:
+                print(f"{self.name}: {exc}")
         self._finish_peak_analysis(scan)
         # Stop binning; the bins keep this scan's data for grid(), the arrays
         # and the plot's last redraw.
@@ -1026,18 +1187,92 @@ class BsStreamCounter:
         self.last_value = value
         return value
 
-    def step_feedback(self, scan=None, channel=None):
+    def step_feedback(self, scan=None, channel=None, step=None):
         """(mean, standard error, n) of the shots of *scan*'s last reduced
-        step (without a scan: of the most recent step anywhere), one channel
+        step (without a scan: of the most recent step anywhere), or of its
+        step *step* (a pipelined step, once ``step_complete``), one channel
         (default: the first) -- the live feedback an adaptive scan steers by
         (eco.acquisition.adaptive). Always the mean, whatever `reduction` is.
         None before the first step."""
         bins = self.scan_bins(scan) if scan is not None else None
+        if step is not None and bins is not None:
+            name = channel if channel is not None else next(iter(bins.channels))
+            samples = [v for v in bins.bin(name, step) if v is not None]
+            return mean_sem(samples) if samples else None
         samples = bins.last_samples if bins is not None else self.last_samples
         if not samples:
             return None
         name = channel if channel is not None else next(iter(samples))
         return mean_sem(samples[name])
+
+    # -- late data: pipelined steps -------------------------------------------
+    def pipeline(self, scan, on=True):
+        """Let *scan*'s steps end once their pulses have passed instead of
+        waiting for late data (a Jungfrau ROI, ~10 s): the shots still land
+        in the step of their pulse when they arrive, and
+        ``step_complete``/``step_feedback(step=)`` tell when a step is in
+        and what it gave. Only for channels late by ``LATE_S`` or more; a
+        step then takes ``Npulses`` pulses (not shots). Adaptive scans
+        switch it on (``late_feedback="pipeline"``)."""
+        bins = self._bins_for(scan)
+        bins.pipelined = bool(on)
+        return bins
+
+    def _pipelined_step(self, bins, step_index):
+        return bins.pipelined and bins.windows.get(step_index) is not None and (
+            _expected_delay(bins) >= LATE_S
+        )
+
+    def _wait_for_pulse_clock(self, bins, last):
+        """Until the pulse id of now is past *last*."""
+        ew = next(iter(bins.channels.values()))._source.eventWorker
+        start = _time()
+        while True:
+            now = pulse_id_now(ew)
+            if now is not None and now > last:
+                return
+            if now is None and _time() - start > self.timeout:
+                raise TimeoutError(f"{self.name}: no pulses for {self.timeout}s -- is the stream live?")
+            bins.new_data.wait(timeout=0.01)
+            bins.new_data.clear()
+
+    def step_complete(self, scan, step):
+        """Whether every shot of *step* of *scan* has arrived (its pulses
+        have passed and every channel delivered past them)."""
+        bins = self.scan_bins(scan)
+        window = bins.windows.get(step) if bins is not None else None
+        if window is None:
+            return True  # no window: the step was waited for
+        if window[1] is None:
+            return False
+        for name in bins.channels:
+            newest = _newest_delivered(bins, name)
+            if newest is None or newest < window[1]:
+                return False
+        return True
+
+    def pending_steps(self, scan):
+        """Steps of *scan* whose late data are still on their way."""
+        bins = self.scan_bins(scan)
+        if bins is None:
+            return []
+        return [step for step, (_, last) in sorted(bins.windows.items())
+                if last is not None and not self.step_complete(scan, step)]
+
+    def _wait_for_late_data(self, bins, scan):
+        """At the end of a pipelined scan: until every step's shots are in;
+        TimeoutError once nothing new arrived for ``timeout`` s (after the
+        channels' delay)."""
+        def pending():
+            return [step for step, (_, last) in sorted(bins.windows.items())
+                    if last is not None and not self.step_complete(scan, step)]
+
+        self._wait_progressing(
+            bins, None,
+            done=lambda: not pending(),
+            progress=lambda: tuple(_newest_delivered(bins, n) for n in bins.channels),
+            describe=lambda waited: f"steps {pending()} still without all their late shots",
+        )
 
     def _wait_for_n_new(self, bins, step_index, n0, n_new):
         def counts():
@@ -1150,6 +1385,20 @@ class BsStreamCounter:
 
         def _wait_and_reduce():
             t_start = _time()
+            if not standalone and self._pipelined_step(bins, step_index):
+                # late data: the step ends when its pulses have passed; its
+                # shots are binned by pulse id whenever they arrive
+                first = bins.windows[step_index][0]
+                last = first + int(Npulses) - 1
+                self._wait_for_pulse_clock(bins, last)
+                bins.close_window(step_index, last)
+                set_window = getattr(scan, "set_step_window", None)
+                if set_window is not None:
+                    set_window(
+                        self, pulse_id_start=int(first), pulse_id_stop=int(last),
+                        time_start=t_start, time_stop=_time(),
+                    )
+                return None
             try:
                 self._wait_for_n_new(bins, step_index, n0, Npulses)
                 skip = n0
@@ -1158,6 +1407,7 @@ class BsStreamCounter:
                     # keep exactly the N it is reduced from
                     bins.pause()
                     bins.trim(step_index, n0, n=Npulses)
+                    bins.close_window(step_index, _last_pulse_id(bins, step_index))
                     skip = None
                 result["value"] = self._reduce_step(bins, step_index, skip)
             finally:
@@ -1204,6 +1454,7 @@ class BsStreamCounter:
             # no more into this step's bin; keep exactly its shots
             bins.pause()
             bins.trim(step_index, n0, pulse_range=pulse_range)
+            bins.close_window(step_index, last if last is not None else _last_pulse_id(bins, step_index))
             n0, pulse_range = None, None
         self._reduce_step(bins, step_index, n0, pulse_range=pulse_range)
         if scan is None:
@@ -1274,7 +1525,14 @@ class BsStreamCounter:
                 bins.step_values[step_index] = value
             bins.step_sources[0].value = float(step_index)
         ew = next(iter(bins.channels.values()))._source.eventWorker
-        bins.step_pulse_ids[step_index] = ew.event.getEventId() if ew.event is not None else None
+        now = pulse_id_now(ew)
+        # the pulse in progress may have started before the move ended
+        first = None if now is None else now + 1
+        if scan is not None and first is not None:
+            bins.open_window(step_index, [src.value for src in bins.step_sources], first)
+        bins.step_pulse_ids[step_index] = (
+            first if first is not None else (ew.event.getEventId() if ew.event is not None else None)
+        )
         n0 = {name: len(bins.bin(name, step_index)) for name in bins.channels}
         bins.resume()  # after the keys moved: from here on into this step
         return step_index, n0

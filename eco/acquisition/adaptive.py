@@ -13,6 +13,14 @@ User documentation: ``docs/adaptive_scans.md``. Entry point:
 - The feedback is live data, not DAQ data: any counter with
   ``step_feedback(scan) -> (mean, standard error, n)`` (``CounterValue``,
   ``BsStreamCounter``), or a callable ``f(scan) -> (y, yerr)``.
+- Late feedback (a Jungfrau ROI reaches the dispatcher ~10 s after its
+  pulse): a ``BsStreamCounter`` bins every shot into the step of its pulse
+  id, so the values are right whenever they arrive. Waiting for them would
+  add the delay to every point; with ``late_feedback="pipeline"`` (default)
+  a step ends once its pulses have passed, the scan moves on, and a point
+  joins the strategy when its data are in; planning counts the points still
+  on their way as if measured (``plan_with_pending``). Test it with
+  ``eco.devices_general.simulated_streams`` (``sim.bs_source()``).
 - Points stay on a grid (the scan's axis specs), at the grid's resolution;
   the grid may be unevenly spaced. 2-D scans carry ``grid_specs`` whose
   ``index_plan`` grows with the scan and each step's ``grid_index``, which is
@@ -123,7 +131,13 @@ def resolve_feedback(feedback, counters):
             raise TypeError(f"feedback {feedback!r}: its counter gives no live values")
         if channel is None:
             channel = own_channel
-        return new, lambda scan: counter.step_feedback(scan, channel=channel)
+
+        def from_counter(scan):
+            return counter.step_feedback(scan, channel=channel)
+
+        # for late data (see AdaptiveDriver): the counter and channel behind it
+        from_counter.counter, from_counter.channel = counter, channel
+        return new, from_counter
     if callable(feedback):
         def call(scan):
             out = feedback(scan)
@@ -252,8 +266,25 @@ class AdaptiveDriver:
         self, strategy, adjustables, axis_positions, feedback, n_pulses,
         budget=None, max_points=None, batch=5, motion="auto", plot=True,
         avoid_revisits=False, resolution=None, name="adaptive",
+        late_feedback="pipeline",
     ):
+        if late_feedback not in ("pipeline", "wait"):
+            raise ValueError(f'late_feedback={late_feedback!r}: "pipeline" or "wait"')
         self.name = name
+        # Late feedback (a Jungfrau ROI arrives ~10 s after its pulse): with
+        # "pipeline" and a counter that can (BsStreamCounter), a step ends
+        # once its pulses have passed; the point joins the strategy when its
+        # data are in (_collect), and planning counts the points still on
+        # their way as if measured (plan_with_pending). "wait": every step
+        # waits for its data.
+        self.late_feedback = late_feedback
+        counter = getattr(feedback, "counter", None)
+        self._late_counter = (
+            counter if late_feedback == "pipeline" and hasattr(counter, "step_complete") else None
+        )
+        self._late_channel = getattr(feedback, "channel", None)
+        self._pending = {}  # step index -> (position, exposure), data not in yet
+        self.max_in_flight = 0
         self.strategy = strategy
         self.adjustables = adjustables
         self.axis_positions = [np.asarray(p, float) for p in axis_positions]
@@ -343,11 +374,14 @@ class AdaptiveDriver:
                 float(np.min(np.diff(np.unique(p)))) if len(np.unique(p)) > 1 else 0.0
                 for p in self.axis_positions
             ]
+        if self._late_counter is not None:
+            self._late_counter.pipeline(scan, True)
         scan.set_scan_parameter("adaptive", {
             "strategy": type(self.strategy).__name__,
             "budget_s": self.budget,
             "max_points": self.max_points,
             "batch": self.batch,
+            "late_feedback": self.late_feedback,
         })
         self._update_expected(scan)
 
@@ -358,19 +392,48 @@ class AdaptiveDriver:
         times = info.get("times", {})
         x = list(scan.values_current_step)
         exposure = scan.pulses_per_step[0]
-        self._add_point(x, exposure)
+        if self._late_counter is not None:
+            self._pending[scan.next_step] = (x, exposure)
+            self.max_in_flight = max(self.max_in_flight, len(self._pending))
+            self._collect(scan)
+        else:
+            self._add_point(x, exposure)
         self._learn(scan, times, exposure)
         self._previous = x  # targets: readback noise is no move
         if len(scan._values_todo) <= 1 and not self._done:  # [0] is this step
             self._refill(scan)
         self._update_expected(scan)
 
-    def _add_point(self, x, exposure):
-        try:
-            out = self._feedback(self._scan())
-        except Exception as exc:
-            out = None
-            print(f"adaptive: no feedback for this step ({type(exc).__name__}: {exc})")
+    def _collect(self, scan):
+        """Hand the strategy every pending point whose late data are in."""
+        ctr = self._late_counter
+        for step in sorted(self._pending):
+            try:
+                if not ctr.step_complete(scan, step):
+                    continue
+                out = ctr.step_feedback(scan, channel=self._late_channel, step=step)
+            except Exception as exc:
+                out = None
+                print(f"adaptive: no feedback for step {step} ({type(exc).__name__}: {exc})")
+            x, exposure = self._pending.pop(step)
+            self._add_point(x, exposure, out=out if out is not None else (np.nan, np.nan, 0))
+
+    def _wait_until_ready(self, scan, timeout):
+        """Before planning with too few points measured (the survey's data
+        still on their way): wait for them rather than plan a second survey."""
+        deadline = time.time() + timeout
+        ready = getattr(self.strategy, "_ready", lambda: True)
+        while self._pending and not ready() and time.time() < deadline:
+            time.sleep(0.05)
+            self._collect(scan)
+
+    def _add_point(self, x, exposure, out=None):
+        if out is None:
+            try:
+                out = self._feedback(self._scan())
+            except Exception as exc:
+                out = None
+                print(f"adaptive: no feedback for this step ({type(exc).__name__}: {exc})")
         if out is None or not np.isfinite(out[0]):
             self.n_skipped += 1
             return
@@ -470,9 +533,14 @@ class AdaptiveDriver:
             return
         t0 = time.time()
         try:
+            if self._pending:
+                self._wait_until_ready(scan, timeout=60.0)
             self._fit()
             position = np.asarray(scan.readbacks_current_step, float)
-            plan = self.strategy.plan(n, position=position if self.strategy.ndim > 1 else position[0])
+            plan = plan_with_pending(
+                self.strategy, n, position if self.strategy.ndim > 1 else position[0],
+                [x for x, _ in self._pending.values()],
+            )
             steps = self._steps_from_plan(plan)
             if self.avoid_revisits:
                 measured = {tuple(self.grid_index(v)) for v in scan._values_done}
@@ -515,6 +583,13 @@ class AdaptiveDriver:
         scan.extra_expected_steps = self.batch if remaining is None else remaining
 
     def _on_end(self, scan, **kwargs):
+        if self._pending:
+            # the counter waited for the late data at its own end of scan
+            self._collect(scan)
+            if self._pending:
+                print(f"adaptive: {len(self._pending)} points without their late data")
+                self.n_skipped += len(self._pending)
+                self._pending.clear()
         try:
             self._fit()
         except Exception as exc:
@@ -562,6 +637,34 @@ class AdaptiveDriver:
             if not getattr(self, "_plot_failed", False):
                 self._plot_failed = True
                 print(f"adaptive: plot failed ({type(exc).__name__}: {exc})")
+
+
+def plan_with_pending(strategy, n, position, pending):
+    """``strategy.plan(n, position)`` with the points in *pending* (measured,
+    their data not in yet) counted as if measured: committed before the
+    batch, as escape commits each point of a batch it plans, so the next
+    points are not put where data are already on their way. Strategies
+    with their own plan() (UniformScan: a fixed order) are not affected."""
+    if not len(pending):
+        return strategy.plan(n, position=position)
+    idx = [int(i) for i in strategy._nearest(np.asarray(pending, float).reshape(-1, strategy.ndim))]
+    cls = type(strategy)
+
+    def begin(noise2):
+        cls._begin_plan(strategy, noise2)
+        em = strategy.exposure_model
+        j = int(np.argmin(np.abs(np.asarray(em.options) - em.base)))
+        for i in idx:
+            cls._commit(strategy, i, noise2[j])
+
+    def fill(picks):
+        return cls._fill_distance(strategy, list(idx) + list(picks))
+
+    strategy._begin_plan, strategy._fill_distance = begin, fill
+    try:
+        return strategy.plan(n, position=position)
+    finally:
+        del strategy._begin_plan, strategy._fill_distance
 
 
 FREE_SUBDIVISION = 4  # candidate lattice of a free mesh: this much finer than the step

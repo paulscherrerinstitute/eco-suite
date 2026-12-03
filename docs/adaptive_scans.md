@@ -183,6 +183,61 @@ pulse to the DAQ data. Analyse the DAQ data afterwards as usual.
 For a ratio like signal / I0, give a bs counter a single stream made from the
 ratio (`sig / i0`), so the ratio is taken shot by shot.
 
+## Late feedback: a Jungfrau ROI
+
+A Jungfrau ROI channel reaches the dispatcher about 10 s after its pulse,
+the BPMs and diodes within a fraction of a second. escape puts the late
+channel on a connection of its own and gives each late event the prompt
+channels' values of the same pulse, so `jf / i0` is still taken shot by shot.
+
+A `BsStreamCounter` puts every shot into the step whose pulses it belongs to,
+whenever it arrives: each step records its pulse ids, and shots taken during
+a move belong to no step. So the values are right also for late data.
+
+Waiting for them would add the delay to every point: 30 points of 1 s would
+take 6 minutes instead of 1. So by default (`late_feedback="pipeline"`) the
+scan does not wait:
+
+- a step ends once its pulses have passed, and the scan moves on;
+- a point joins the strategy when its data are in;
+- the next points are planned as if the points still on their way had been
+  measured, so they are not put where data are already coming.
+
+`late_feedback="wait"` waits at every step instead. With prompt feedback
+both behave as before.
+
+How well it steers depends on how many points are on their way at once,
+about delay / step time. Measured on the simulated peak (40 points, 15 of
+them the survey, 0.1 s per step, delays of 0, 1 and 2 s; share of the 25
+adaptive points within 0.6 of the peak, mean of 4 peak positions):
+
+| Points on their way | Near the peak | Time |
+|---|---|---|
+| 1 (prompt data) | 58 % | 4.0 s |
+| ~10 (e.g. 10 s delay, 1 s steps) | 55 % | 5.1 s |
+| ~20 | 42 % | 6.9 s |
+| ~10, but waiting at every step (`"wait"`) | 59 % | 44.1 s |
+
+With 10 points on their way the scan steers almost as well as with prompt
+data. With more points on their way than adaptive points in total, most
+points are planned before any of the later data are back. Longer
+exposures per point help then.
+
+Try it with simulated late data (`delay` in seconds, default 10):
+
+```python
+from eco.detector.bs_counter import BsStreamCounter
+
+src = sim.bs_source(delay=10)                    # SIM:I0 prompt, SIM:PEAK etc. late
+ctr = BsStreamCounter(src.stream("SIM:PEAK") / src.stream("SIM:I0"))
+scans.adaptive_scan([sim.peak.x, -2, 3, 0.02], exposure_def=100, feedback=ctr, max_points=40)
+```
+
+Without the pulse-id binning (eco before December 2026), a step of a scan
+without the DAQ got the shots of the steps before it, the ones taken
+`delay` s earlier: the adaptive scan was fast, but steered by values 32 %
+(rms of the peak height) off.
+
 ## What you see while it runs
 
 - **The step line** ends with where the time went so far, for every scan,

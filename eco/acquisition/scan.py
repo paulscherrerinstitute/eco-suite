@@ -2055,6 +2055,7 @@ class Scans(Assembly):
         plot=True,
         strategy_options=None,
         mesh="grid",
+        late_feedback="pipeline",
         description="",
         counters=[],
         start_immediately=True,
@@ -2101,6 +2102,10 @@ class Scans(Assembly):
             anywhere between the first and last position, the axis step
             being the resolution (targets closer than it count as one
             point); no grid_specs are written.
+        late_feedback: for feedback that arrives late (a Jungfrau ROI, ~10 s,
+            through a ``BsStreamCounter``): "pipeline" (default) moves on
+            once a step's pulses have passed and adds each point when its
+            data are in; "wait" waits for them at every step.
         """
         exposure_def = self._exposure_def(exposure_def, kwargs_callbacks, "adaptive_scan", True)
         queued = self._route_to_queue(
@@ -2119,6 +2124,7 @@ class Scans(Assembly):
                 plot=plot,
                 strategy_options=strategy_options,
                 mesh=mesh,
+                late_feedback=late_feedback,
                 description=description,
                 counters=counters,
                 start_immediately=start_immediately,
@@ -2169,6 +2175,7 @@ class Scans(Assembly):
             avoid_revisits=not free and len(adjustables) > 1
             and has_bs_counter,
             resolution=adaptive.axis_steps(axis_positions) if free else None,
+            late_feedback=late_feedback,
         )
         steps = driver.initial_values()
         values = [v for v, _ in steps]

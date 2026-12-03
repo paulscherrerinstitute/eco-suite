@@ -135,6 +135,26 @@ Detector parameters: `update_rate` (values per second, held in between),
 The noise is reproducible within a detector tick: reading twice in the same
 tick gives the same value, as for a real record that has not updated yet.
 
+## Beam-synchronous channels, prompt and late
+
+`sim.bs_source(delay=10)` is a simulated dispatcher for escape streams
+(`eco/devices_general/simulated_streams.py`): `SIM:I0` (the beam) and one
+channel per signal (`SIM:PEAK`, `SIM:STEP`, ...), at 100 Hz with
+SwissFEL-like pulse ids. The signal channels arrive `delay` s after their
+pulse, by default 10 s as a Jungfrau ROI does; `delay=0` makes them prompt.
+As at the beamline, the late channel has a connection of its own, and its
+events carry `SIM:I0` of the same pulse.
+
+```python
+src = sim.bs_source(delay=10, delay_jitter=0.3)
+jf = src.stream("SIM:PEAK")                       # an escape Stream
+src.set_delay(2.0)                                # change it while running
+```
+
+For other channels, `SimBsSource({"name": detector_or_function, ...},
+delay={...}, every={...})`; `every=2` gives data on every second pulse
+only, as for a Jungfrau at 50 Hz.
+
 See also: {doc}`adaptive_scans`, which uses `sim` for its examples.
 
 ```{admonition} Did you know?

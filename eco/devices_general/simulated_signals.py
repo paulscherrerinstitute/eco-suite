@@ -776,6 +776,28 @@ class SimulatedSignals(Assembly):
                 detector=detector, name=key, is_setting="recursive",
             )
 
+    def bs_source(self, delay=None, delay_jitter=0.0, rate=100.0):
+        """A simulated dispatcher (``simulated_streams.SimBsSource``) with
+        the signals as beam-synchronous channels: ``SIM:I0`` (the beam,
+        prompt) and ``SIM:<SIGNAL>`` for each signal (``SIM:PEAK``, ...),
+        which arrive `delay` s late -- by default as late as a Jungfrau ROI
+        (``JUNGFRAU_DELAY``, 10 s); 0 for prompt data. ``.stream(name)``
+        gives an escape Stream, e.g. for a ``BsStreamCounter``::
+
+            src = sim.bs_source(delay=10)
+            ctr = BsStreamCounter(src.stream("SIM:PEAK") / src.stream("SIM:I0"))
+            scans.adaptive_scan([sim.peak.x, -2, 3, 0.02], feedback=ctr, ...)
+        """
+        from eco.devices_general.simulated_streams import JUNGFRAU_DELAY, SimBsSource
+
+        delay = JUNGFRAU_DELAY if delay is None else delay
+        channels = {"SIM:I0": self.beam.i0}
+        for key in self.SIGNALS:
+            channels[f"SIM:{key.upper()}"] = getattr(self, key).signal
+        late = {c: delay for c in channels if c != "SIM:I0"}
+        jitter = {c: delay_jitter for c in late}
+        return SimBsSource(channels, delay=late, delay_jitter=jitter, rate=rate)
+
     def apply_presets(self, axis=None, detector=None):
         """Same timing/noise preset for every axis and/or signal detector."""
         if axis:

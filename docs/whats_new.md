@@ -91,6 +91,20 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
   `"check_code": false` in `~/.eco/ei.json` switches it off.
 ```
 
+
+## December 2026
+
+- **Scans with late bs data (Jungfrau ROI) get the right values.** A
+  `BsStreamCounter` now puts each shot into the step of its pulse id. A
+  channel ~10 s late used to give each step of a scan without the DAQ the
+  shots of the steps before it. Scans with the DAQ were not affected. A step
+  now waits for its late shots.
+- **Adaptive scans don't wait for late feedback**
+  (`late_feedback="pipeline"`, default): the scan moves on, and each point
+  joins the strategy when its data are in ({doc}`adaptive_scans`, "Late
+  feedback").
+- **Simulated late bs channels**: `sim.bs_source(delay=10)`, for testing
+  without a beamline ({doc}`simulated_targets`).
 ## 22 November 2026
 
 - **Camera viewers do their image work in a helper process.** Averaging,
