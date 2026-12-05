@@ -99,7 +99,7 @@ namespace.append_obj(
    lazy=True,
    name="tia",
    delay_offset_detector=None,#NamespaceComponent(namespace, "ocb.delay_x_center"),
-   thc_x_adjustable=None,#NamespaceComponent(namespace, "ocb.x"),
+   x_adjustable=None,#NamespaceComponent(namespace, "ocb.x"),
    module_name="eco.endstations.bernina_sample_environments",
 )
 

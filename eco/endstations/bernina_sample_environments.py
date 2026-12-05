@@ -5,6 +5,7 @@ from eco.devices_general.vacuum import VacuumGauge
 from eco.devices_general.wago import AnalogOutput
 from eco.devices_general.cameras_swissfel import CameraBasler
 from eco.epics_utils.detector import DetectorPvDataStream
+from eco.detector.detectors_psi import DetectorBsStream
 import sys
 
 from eco.elements.detector import DetectorVirtual
@@ -40,6 +41,14 @@ import logging
 from eco.elements.protocols import resolve_lazy
 
 logger = logging.getLogger(__name__)
+
+# Default bs channels of the EOS read-out (`Eos`); override per chamber with
+# `eos_channels=` (a dict with any of these keys).
+EOS_CHANNELS_DEFAULT = {
+    "diode1": "SARES20-LSCP9-FNS:CH1:VAL_GET",
+    "diode2": "SARES20-LSCP9-FNS:CH3:VAL_GET",
+    "weighted_diff": "SARES20-CVME-01-EVR0:CALCS",
+}
 
 
 def chamber_config(configuration, config_name, fallback, fallback_name):
@@ -277,6 +286,7 @@ class High_field_thz_chamber(Assembly):
         configuration=None,
         illumination_mpod=None,
         helium_control_valve=None,
+        eos_channels=None,
     ):
         super().__init__(name=name)
         self.delay_offset_detector = delay_offset_detector
@@ -346,6 +356,14 @@ class High_field_thz_chamber(Assembly):
             [self.x, self.x_center],
             lambda x, xc: -1 * (x - xc) / 1000 / constants.c,
             name="delay_x_center",
+        )
+        self._append(
+            Eos,
+            channels=eos_channels,
+            name="eos",
+            is_setting=False,
+            is_status=True,
+            is_display="recursive",
         )
 
         self._append(
@@ -911,7 +929,13 @@ class Organic_crystal_breadboard(Assembly):
 
 
 class Organic_crystal_breadboard(Assembly):
-    def __init__(self, delay_offset_detector=None, thc_x_adjustable=None, name=None):
+    def __init__(
+        self,
+        delay_offset_detector=None,
+        thc_x_adjustable=None,
+        name=None,
+        eos_channels=None,
+    ):
         super().__init__(name=name)
         self.delay_offset_detector = delay_offset_detector
         self._thc_x_adjustable = thc_x_adjustable
@@ -1122,6 +1146,14 @@ class Organic_crystal_breadboard(Assembly):
             name="home_smaract_stages",
             button_label="Home Smaract Stages",
         )
+        self._append(
+            Eos,
+            channels=eos_channels,
+            name="eos",
+            is_setting=False,
+            is_status=True,
+            is_display="recursive",
+        )
 
     def _thz_pol_set(self, val):
         return 1.0 * val, 1.0 / 2 * val
@@ -1203,7 +1235,13 @@ class TiaCameras(Assembly):
 
 class Terahertz_In_Air(Assembly):
     def __init__(
-        self, delay_offset_detector=None, x_adjustable=None, name=None, mx=None, mz=None
+        self,
+        delay_offset_detector=None,
+        x_adjustable=None,
+        name=None,
+        mx=None,
+        mz=None,
+        eos_channels=None,
     ):
         super().__init__(name=name)
         self.delay_offset_detector = (None,)  # delay_offset_detector
@@ -1402,6 +1440,14 @@ class Terahertz_In_Air(Assembly):
             is_setting=False,
             is_display=True,
             is_status=True,
+        )
+        self._append(
+            Eos,
+            channels=eos_channels,
+            name="eos",
+            is_setting=False,
+            is_status=True,
+            is_display="recursive",
         )
         # if self._thc_x_adjustable is not None:
 
@@ -1683,6 +1729,37 @@ class LiNbO3_crystal_breadboard:
 
     def __repr__(self):
         return self.get_adjustable_positions_str()
+
+
+class Eos(Assembly):
+    """Electro-optic sampling read-out: the two balanced diodes and their
+    weighted difference, as bs detectors.
+
+    `channels` overrides any of the default channel names in
+    `EOS_CHANNELS_DEFAULT` by key ("diode1", "diode2", "weighted_diff"),
+    e.g. ``channels={"diode2": "SARES20-LSCP9-FNS:CH2:VAL_GET"}``; a key set
+    to None leaves that detector out.
+
+    The detectors are built with ``bs_scan_mode=True``: their own ``.scans``
+    (e.g. ``eos.weighted_diff.scans.optimize(...)``) then counts bs shots,
+    binned per step, as ``counters=``/``feedback=`` of any other scan already
+    do. With the default ``False``, ``.scans`` would poll the EPICS PV and
+    read the scan's exposure as seconds.
+    """
+
+    def __init__(self, channels=None, name=None):
+        super().__init__(name=name)
+        self.channels = {**EOS_CHANNELS_DEFAULT, **(channels or {})}
+        for det_name, channel in self.channels.items():
+            if channel:
+                self._append(
+                    DetectorBsStream,
+                    channel,
+                    bs_scan_mode=True,
+                    name=det_name,
+                    is_setting=False,
+                    is_status=True,
+                )
 
 
 class Electro_optic_sampling(Assembly):
