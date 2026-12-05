@@ -94,6 +94,13 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
 
 ## December 2026
 
+- **`%ei` asks back before answering a question with several tasks in
+  it** ("scan ... against ... and bin"): it reads the question first,
+  asks what only you can say (which angle, which ROI) with a default you
+  take with Enter, states what it assumes, and logs points the guides
+  should settle (`%ei --guidelines`). Such questions take one more model
+  call; `%ei -d` or `"ask_back": false` answers directly as before
+  ({doc}`ask_eco`, "Asking back before answering").
 - **Scans with late bs data (Jungfrau ROI) get the right values.** A
   `BsStreamCounter` now puts each shot into the step of its pulse id. A
   channel ~10 s late used to give each step of a scan without the DAQ the

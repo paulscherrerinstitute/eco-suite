@@ -38,6 +38,12 @@ excerpts, are sent to that endpoint -- nothing else leaves the machine.
     %ei how do I set the attenuator transmission?
     %ei and only if the shutter is open?    # follow-up, same conversation
     %ei -n ...      new conversation        %ei -s ...   search only, no model
+    %ei -a ...      read the question first and ask back what only you can
+                    say (which axis, which ROI, ...); questions with several
+                    tasks in one ("scan ... against ... and bin") are read
+                    first anyway (config "ask_back": "auto"); -d answers
+                    directly. Points that should be the same for everyone
+                    are logged for the maintainers: %ei --guidelines
     %ei -b ...      answer in the browser   %ei -b       the last answer there
     %ei -m openai/gpt-oss-120b ...          another model (kept)
     %ei --paste     last answer's code to the next prompt
@@ -101,7 +107,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from eco import logs_ask, logs_sources
+from eco import ei_reading, logs_ask, logs_sources
 
 CONFIG_PATH = Path.home() / ".eco" / "ei.json"
 KEY_PATH = Path.home() / ".eco" / "ei_api_key"
@@ -177,6 +183,13 @@ DEFAULT_CONFIG = {
             "primer": "~/.eco/ei_primer_escape.md",
         },
     },
+    # read a question before answering it and ask back what only the user
+    # can say (eco.ei_reading): "auto" for questions with several tasks in
+    # one ("scan ... against ... bin"), true for every question, false never;
+    # `%ei -a` / `%ei -d` decide for one question. The reading may make up to
+    # "reading_tool_calls" lookups.
+    "ask_back": "auto",
+    "reading_tool_calls": 3,
     # previous question/answer pairs kept for follow-up questions
     "history_turns": 3,
     # rebuild the index at most this often (seconds; incremental, cheap)
@@ -600,6 +613,8 @@ class Answer:
     revised: bool = False
     #: lookups the model made while answering: [(tool, arguments, result)]
     tool_calls: list = field(default_factory=list)
+    #: how the question was read before answering (eco.ei_reading.Reading), or None
+    reading: object = None
 
     @property
     def code(self):
@@ -1204,7 +1219,7 @@ class Assistant:
         return msgs
 
     def ask(self, question, on_delta=None, stop=None, new=False, search_only=False, report=print, on_waiting=None,
-            confirm=None, on_phase=None, on_revise=None, tools=None):
+            confirm=None, on_phase=None, on_revise=None, tools=None, ask_back=None, clarify=None):
         """Answer `question`. on_delta(text) receives the answer as it
         streams; on_waiting() is called just before the model is asked,
         on_phase(what) as each step starts ("updating the index", ...).
@@ -1221,7 +1236,14 @@ class Assistant:
         (once per session; without confirm it goes ahead).
 
         tools (default: config "tools"): the model may look things up while
-        it answers (eco.ei_tools), at most config "tool_calls" times."""
+        it answers (eco.ei_tools), at most config "tool_calls" times.
+
+        ask_back (default: config "ask_back", "auto"): read the question
+        first (eco.ei_reading) -- for "auto" only a question with several
+        tasks in one. The reading's open points then go into the answer;
+        clarify(reading), if given, lets the user answer the "ask" ones
+        first (it sets Question.answer) and returns False to stop. Without
+        clarify the defaults are used and stated in the answer."""
         question = question.strip()
         if new:
             self.history = []
@@ -1267,7 +1289,26 @@ class Assistant:
             # not self.last: that stays the last model answer, for --paste
             self.shown = Answer(question, text, hits, "", time.time() - t0)
             return self.shown
+        reading = None
+        mode = self.config.get("ask_back", "auto") if ask_back is None else ask_back
+        if ei_reading.needs_reading(question, mode, follow_up=bool(self.history)):
+            if on_phase:
+                on_phase("reading the question")
+            reading = self.read(question, hits, backend, stop=stop, on_phase=on_phase, report=report)
+            if reading is not None:
+                ei_reading.log_guidelines(reading, question, model=self.model)
+                hits = hits + self.piece_hits(reading, hits)
+                if clarify is not None and (stop is None or not stop.is_set()):
+                    if clarify(reading) is False:
+                        self.shown = Answer(question, "(stopped before answering)", hits, "", time.time() - t0,
+                                            reading=reading)
+                        return self.shown
+        if stop is not None and stop.is_set():
+            self.shown = Answer(question, "(stopped before the model was asked)", hits, "", time.time() - t0)
+            return self.shown
         msgs = self.messages(question, hits)
+        if reading is not None:
+            msgs[-1]["content"] += "\n\n" + reading.note()
         if on_phase:
             on_phase(f"asking {self.model}")
         if on_waiting:
@@ -1297,11 +1338,55 @@ class Assistant:
             if on_delta:
                 on_delta(note)
             text += note
-        self.history.append((question, text))
-        self.last = self.shown = Answer(question, text, hits, self.model, time.time() - t0, problems, revised, calls)
+        clarified = reading.summary() if reading is not None else ""
+        self.history.append((question + (f"\n(clarified: {clarified})" if clarified else ""), text))
+        self.last = self.shown = Answer(question, text, hits, self.model, time.time() - t0, problems, revised, calls,
+                                        reading=reading)
         return self.last
 
-    def _answer_with_tools(self, backend, msgs, on_delta, stop, on_phase, report):
+    def read(self, question, hits, backend, stop=None, on_phase=None, report=None):
+        """The question read before answering (eco.ei_reading.Reading), or
+        None if the model gave nothing usable (then the answer comes as
+        without reading). One model call with the usual context, the
+        reading instructions and up to config "reading_tool_calls" lookups."""
+        msgs = self.messages(question, hits)
+        msgs[0]["content"] += "\n\n" + ei_reading.READING_PROMPT
+        t0 = time.time()
+        calls = []
+        try:
+            budget = int(self.config.get("reading_tool_calls", 3))
+            if budget and self.config.get("tools", True) and hasattr(backend, "chat_round"):
+                text, calls = self._answer_with_tools(backend, msgs, None, stop, on_phase, report, budget=budget)
+            else:
+                text = backend.chat(msgs, stop=stop)
+        except Exception as exc:
+            if report:
+                report(f"eco.ei: reading the question failed ({type(exc).__name__}: {exc}); answering directly")
+            return None
+        reading = ei_reading.parse(text)
+        if reading is None:
+            return None
+        reading.seconds, reading.tool_calls = time.time() - t0, calls
+        return reading
+
+    def piece_hits(self, reading, hits, per_piece=2, limit=12):
+        """More context for a read question: the best docs, API and examples
+        for each of its pieces -- eco's and escape's alike, so a question
+        that is a scan *and* an analysis gets both (the topic of the whole
+        question picks one)."""
+        extra = []
+        for query in reading.search_terms():
+            for kinds in (("doc",), ("api",), ("example",)):
+                try:
+                    found = logs_ask.search(query, k=per_piece, db_path=self.db_path, kinds=kinds)
+                except Exception:
+                    continue
+                extra += [h for h in found if h not in hits and h not in extra]
+            if len(extra) >= limit:
+                break
+        return extra[:limit]
+
+    def _answer_with_tools(self, backend, msgs, on_delta, stop, on_phase, report, budget=None):
         """(text, calls): rounds in which the model may call eco.ei_tools,
         until it answers or the budget is spent (then one round without
         tools). If the endpoint refuses tools, the ordinary answer."""
@@ -1309,7 +1394,7 @@ class Assistant:
 
         box = ei_tools.Toolbox(self)
         msgs = list(msgs)
-        budget = int(self.config.get("tool_calls", ei_tools.MAX_CALLS))
+        budget = int(self.config.get("tool_calls", ei_tools.MAX_CALLS) if budget is None else budget)
         while True:
             offer = ei_tools.TOOLS if len(box.calls) < budget else None
             try:
@@ -1512,11 +1597,21 @@ def _print_answer(asst, question, **kwargs):
 
     questions = queue.Queue()  # the answering thread asks through the session's own thread
 
-    def confirm_here(steps):
+    def through_session(fn, arg):
         box = {"done": threading.Event(), "value": False}
-        questions.put((steps, box))
+        questions.put((fn, arg, box))
         box["done"].wait()
         return box["value"]
+
+    def confirm_here(steps):
+        return through_session(confirm, steps)
+
+    def clarify(reading):
+        with paused():
+            return ei_reading.ask_in_terminal(reading)
+
+    def clarify_here(reading):
+        return through_session(clarify, reading)
 
     def on_revise(problems):
         # with glow nothing was printed yet: the corrected answer replaces it
@@ -1534,6 +1629,7 @@ def _print_answer(asst, question, **kwargs):
         kwargs.setdefault("on_revise", on_revise)
     if ei_wait.in_terminal(out) and sys.stdin.isatty():
         kwargs.setdefault("confirm", confirm_here)
+        kwargs.setdefault("clarify", clarify_here)
     kwargs.setdefault("report", report)
     result = {}
     # not worker.join(): Ctrl-C inside Thread.join() can leave CPython's bookkeeping saying the
@@ -1558,9 +1654,11 @@ def _print_answer(asst, question, **kwargs):
             try:
                 done.wait(0.1)
                 while not questions.empty():
-                    steps, box = questions.get()
-                    box["value"] = confirm(steps)
-                    box["done"].set()
+                    fn, arg, box = questions.get()
+                    try:
+                        box["value"] = fn(arg)
+                    finally:
+                        box["done"].set()
             except KeyboardInterrupt:
                 interrupts += 1
                 if rendering and not state["unfolded"] and interrupts == 1:
@@ -1572,7 +1670,7 @@ def _print_answer(asst, question, **kwargs):
                     with lock:
                         state["abandoned"] = True
                     while not questions.empty():
-                        questions.get()[1]["done"].set()
+                        questions.get()[2]["done"].set()
                     print("\neco.ei: stopped")
                     return None
                 break
@@ -1605,16 +1703,32 @@ def _print_answer(asst, question, **kwargs):
         print(f"{'' if rendered else chr(10)}\n-- {ans.model}, {ans.seconds:.1f} s; context: {ans.sources()}{checked}")
         if ans.tool_calls:
             print("-- looked up: " + "; ".join(f"{n} {_short_args(a, 40)}" for n, a, _r in ans.tool_calls))
+        if ans.reading is not None:
+            print("-- " + reading_line(ans.reading))
         sources = source_list(ans, links=terminal_links())
         if sources:
             print(sources)
         if ans.code:
             print("-- `%ei --paste` puts the code at the next prompt")
+    elif ans.reading is not None:
+        print(ans.text)  # stopped at the questions asked back
     else:
         print(_listing(ans.hits, links=terminal_links()) if ans.hits else ans.text)
     # nothing for IPython to echo as Out[]: the answer is already printed and
     # stays available as eco.ei.assistant(namespace).last (and through %ei --paste)
     return None
+
+
+def reading_line(reading):
+    """One line on how the question was read: "read first (3.1 s): 2 answered,
+    3 assumed, 1 for the maintainers (%ei --guidelines)"."""
+    asked = [q for q in reading.of_kind("ask") if q.answer]
+    assumed = [q for q in reading.questions if not q.answer and q.kind != "guideline"]
+    guide = reading.of_kind("guideline")
+    parts = [f"{len(asked)} answered by you"] if asked else []
+    parts += [f"{len(assumed)} assumed"] if assumed else []
+    parts += [f"{len(guide)} for the maintainers (%ei --guidelines)"] if guide else []
+    return f"read first ({reading.seconds:.1f} s)" + (": " + ", ".join(parts) if parts else ": nothing open")
 
 
 #: where glow may be when it is not on PATH (the SwissFEL consoles)
@@ -1841,6 +1955,13 @@ def ei_magic(line, cell=None):
         return _print_answer(asst, rest)
     if opt in ("-n", "--new"):
         return _print_answer(asst, rest, new=True)
+    if opt in ("-a", "--ask-back"):
+        return _print_answer(asst, rest, ask_back=True)
+    if opt in ("-d", "--direct"):
+        return _print_answer(asst, rest, ask_back=False)
+    if opt == "--guidelines":
+        print(ei_reading.guidelines_report(ei_reading.read_guidelines()))
+        return None
     if opt in ("-t", "--tools"):  # the default now; kept so that old habits still work
         return _print_answer(asst, rest, tools=True)
     if opt in ("-q", "--quick", "--no-tools"):
@@ -1972,7 +2093,8 @@ def _status(asst, key_where):
         f"eco.ei: model {asst.model} at {asst.config['base_url']}, "
         f"API key {'from ' + key_where if key_where else 'MISSING -- search only, `%ei --key` once you have one'}; "
         f"{len(asst.history)} earlier question(s) in this conversation.\n"
-        "%ei <question> | -n new | -t with lookups | -s search only | -b browser | -m MODEL | --paste | --bad TEXT | --check-logs | "
+        "%ei <question> | -n new | -a read & ask back | -d direct | -t with lookups | -s search only | -b browser | "
+        "-m MODEL | --paste | --guidelines | --bad TEXT | --check-logs | "
         "--scan FILES | --scan-image VAR | --webcam | --key | --index | --rebuild | --scilog [pgroup] | --notes PATH | "
         "--scilog-token | --scilog-logbooks | --scilog-index | --scilog-search TEXT | "
         "--examples PATH | --models | --config | --help"

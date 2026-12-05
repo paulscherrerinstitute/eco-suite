@@ -425,6 +425,62 @@ afterwards; `%ei --paste` puts its code at the prompt, and
 `eco.ei.assistant(namespace).last` holds the whole answer with the items it
 was given (`.hits`).
 
+## Asking back before answering
+
+A beamline question is often several tasks in one sentence, with words
+that can mean more than one thing in eco:
+
+```python
+%ei how do I scan the I0 normalized roi intensity of det_diff against diffraction angle and bin the result to the fel xpos of mon_opt?
+```
+
+Which axis is "the diffraction angle", which of det_diff's ROIs, binned
+within each angle step or used to correct the angle? Answering straight
+away means silently picking one reading. For such questions `%ei` first
+*reads* the question (one more model call, with the same read-only
+lookups): it splits it into pieces, finds what each maps to in eco and
+escape, what can happen live in the scan and what only afterwards from the
+recorded data, and what is left open. Each open point is one of three
+kinds:
+
+- **ask** -- only you can say (your sample, your intent, your numbers).
+  In a terminal they are asked, numbered, with a default in brackets:
+  type an answer, Enter takes the default, `q` stops without answering.
+- **assume** -- a sensible default exists (300 shots per step). Shown
+  before the answer and stated at its top ("Assumed: ...").
+- **guideline** -- should be the same for everyone, but nothing in the
+  docs or guides settles it yet (ratio of sums or mean of ratios?).
+  Answered with its default, and logged for eco's maintainers
+  (`~/.eco/ei_guideline_questions.jsonl`, private to the account;
+  `%ei --guidelines` lists them).
+
+```text
+eco.ei: before answering, 2 questions (Enter takes the default, q stops):
+  1. Which axis is the diffraction angle?  [xrd.eta]
+     > xrd.mu
+  2. Which ROI?
+     > roi 1
+eco.ei: assumed: How many shots per step: 300; Ratio of sums or mean of ratios: ratio of sums
+```
+
+The answer then starts with the assumptions it relies on, gives the scan
+and the analysis as separate code blocks, and says what cannot be done
+live. The footer counts what was settled how; a follow-up question knows
+your answers. Each piece is also searched for on its own, so a question
+that is half scan, half escape analysis gets context for both halves.
+
+Only questions that name several operations ("scan ... against ... and
+bin") are read first; "how do I set the attenuator to 10%" is answered
+directly as before, and so is a short follow-up. `%ei -a ...` reads this
+question in any case, `%ei -d ...` answers directly; `"ask_back"` in
+`~/.eco/ei.json` is `"auto"` (default), `true` or `false`. In the browser,
+desktop and Jupyter nothing is asked: the defaults are used and stated.
+
+**Settling a guideline question** is how `%ei` learns: write the decision
+into a guide (`eco/ei_packs/`, see below). The reading instruction says
+that a point a guide settles is not a question, so from then on the model
+follows the guide instead of asking.
+
 ## In a terminal
 
 From the moment you ask, a terminal shows a spinner with the step `%ei`
@@ -503,6 +559,9 @@ indexes a notes folder.
 | `%%ei` | Ask a question longer than one line. |
 | `%ei -n QUESTION`, `--new` | Start a new conversation. |
 | `%ei -b [QUESTION]`, `--browser` | Ask and show the answer in the browser, with each SciLog source between its neighbouring posts; without a question, the last answer or listing. |
+| `%ei -a QUESTION`, `--ask-back` | Read the question first and ask back, even a simple one. |
+| `%ei -d QUESTION`, `--direct` | Answer directly, without reading the question first. |
+| `%ei --guidelines` | Open points %ei could not settle from the guides, for eco's maintainers. |
 | `%ei -q QUESTION`, `--quick`, `--no-tools` | Ask for one quick answer, without the model's lookups. |
 | `%ei -t QUESTION`, `--tools` | Ask with lookups (the default; matters only with `"tools": false`). |
 | `%ei -s WORDS`, `--search` | Only search, without the model: the matching docs, API, command history, logbook entries and notes. |
