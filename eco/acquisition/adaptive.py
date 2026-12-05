@@ -111,7 +111,12 @@ def resolve_feedback(feedback, counters):
     if feedback is None:
         for ctr in counters:
             if hasattr(ctr, "step_feedback"):
-                return None, lambda scan: ctr.step_feedback(scan)
+                def first(scan, ctr=ctr):
+                    return ctr.step_feedback(scan)
+
+                # as below: the counter behind it (late data, shots)
+                first.counter, first.channel = ctr, None
+                return None, first
         raise ValueError(
             "adaptive scans steer by live (non-DAQ) data: pass "
             "feedback=<detector or counter>"

@@ -612,3 +612,18 @@ def test_a_step_accepts_a_move_ending_within_tolerance(capsys):
     f.move_tolerance = None  # no tolerance: fails as before
     with pytest.raises(RuntimeError):
         StepScan._wait_moves(f, [0.02])
+
+
+def test_the_first_counter_as_feedback_keeps_its_counter():
+    """`det.scans.optimize(...)` steers by the first counter: its shots must
+    stay reachable (find_latency, late data) as with feedback=det."""
+    from eco.acquisition.adaptive import resolve_feedback
+
+    class Ctr:
+        def step_feedback(self, scan, channel=None):
+            return 1.0, 0.1, 3
+
+    ctr = Ctr()
+    new, fn = resolve_feedback(None, [object(), ctr])
+    assert new is None and fn.counter is ctr and fn.channel is None
+    assert fn(None) == (1.0, 0.1, 3)

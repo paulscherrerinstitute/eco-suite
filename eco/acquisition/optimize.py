@@ -2044,7 +2044,8 @@ class OptimizeDriver(_Results, AdaptiveDriver):
             return "?" if v is None else f"{v:.4g}"
         text = f"optimize: signal at the start {fmt(start)} -> at the optimum {fmt(best)}"
         if change is not None:
-            text += f" ({percent:+.0f} %)" if percent is not None else f" ({change:+.3g})"
+            digits = 0 if percent is None or abs(percent) >= 10 else 1 if abs(percent) >= 1 else 2
+            text += f" ({percent:+.{digits}f} %)" if percent is not None else f" ({change:+.3g})"
         return dict(start=start, best=best, change=change, percent=percent, text=text)
 
     def _draw_result(self, result):
