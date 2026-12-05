@@ -57,6 +57,8 @@ from eco.acquisition.adaptive import AdaptiveDriver
 
 PROBE_RADIUS = 2.5  # steps: weight radius of the local quadratic fit
 LINE_MAX_POINTS = 12  # points per line search
+LINE_DROP = 0.1  # the first move of a line search: ~10 % change by the known curvature
+STOP_GAIN = 0.005  # a cycle gaining less than this fraction of the signal ends
 GOLD = 1.618
 CHECK_CANDIDATES = 4000
 SURPRISE = 0.5  # check point above the model's mean by 3 sigma + this x its sd: searched around
@@ -778,7 +780,14 @@ class Optimizer:
         while True:
             if optimise:
                 yield from self._probe(center)
-                center, _ = yield from self._local(center, self.best_y)
+                center, f = yield from self._local(center, self.best_y)
+                if self.calibrate and self.cal is None:
+                    # the calibration needs the calibrated axes at their best:
+                    # one line along each before the final probe
+                    for d in self.calibrate:
+                        center, f = yield from self._line(center, f, np.eye(self.n)[d])
+                        if f > self.best_y:
+                            self.best_u, self.best_y = center.copy(), f
                 yield from self._probe(center, final=True)
                 if self.cal is not None and self._calibrated_late:
                     center, _ = yield from self._local(center, self.best_y, cycles=1)
@@ -1181,32 +1190,58 @@ class Optimizer:
             self.best_u = self.complete(self.best_u)
         self._store()
 
+    def _first_step(self, lam, f):
+        """First move of a line search along a direction of curvature `lam`
+        (per step^2) at signal `f`: the move that changes the signal by
+        ~LINE_DROP by the model, between 0.3 and max_step; 1 step when the
+        curvature is not known."""
+        if not lam or not np.isfinite(f) or lam >= 0:
+            return 1.0
+        return float(np.clip(math.sqrt(2 * LINE_DROP * max(abs(f), 10 * self.sigma) / abs(lam)), 0.3, self.max_step))
+
     def _local(self, center, f, cycles=None, newton=True, quiet=False):
         """Line-search cycles from `center` (value `f`) along the directions;
-        returns (centre, value) reached. The global best follows."""
+        returns (centre, value) reached. The global best follows.
+
+        A cycle gaining less than 2 noise or STOP_GAIN of the signal ends.
+        With a stored model (quick mode) the directions are its, nearly
+        independent: a cycle after the first searches only those that still
+        gained something."""
         center = self.clip(center)
+        active = None  # quick mode: indices still worth searching
         for cycle in range(self.cycles if cycles is None else cycles):
             before = f
-            dirs = [v for v, _ in self.directions]
+            dirs = list(self.directions)
             if newton and getattr(self, "newton", None) is not None:
-                dirs = [self.newton] + dirs
-            for v in dirs:
-                center, f = yield from self._line(center, f, v)
+                dirs = [(self.newton, 0.0)] + dirs
+            gains = []
+            for k, (v, lam) in enumerate(dirs):
+                if active is not None and k not in active:
+                    gains.append(0.0)
+                    continue
+                f_before = f
+                center, f = yield from self._line(center, f, v, t0=self._first_step(lam, f))
+                gains.append(f - f_before)
                 if f > self.best_y:
                     self.best_u, self.best_y = center.copy(), f
             gain = f - before
             if not quiet:
                 self._say(f"cycle {cycle + 1}: {f:.4g} (gain {gain:+.3g}, noise {self.sigma:.2g})")
-            if gain < 2 * self.sigma:
+            if gain < max(2 * self.sigma, STOP_GAIN * abs(f)):
                 break
+            if self._quick_mode:
+                worth = max(2 * self.sigma, STOP_GAIN * abs(f) / 3)
+                active = {k for k, g in enumerate(gains) if g > worth}
+                if not active:
+                    break
             self._refit(center)
             self._store()
         return center, f
 
-    def _line(self, center, f0, v):
-        """RCDS-style line search from `center` (value `f0`) along `v`;
-        returns (centre, value): the line's maximum if better, else the
-        start."""
+    def _line(self, center, f0, v, t0=1.0):
+        """RCDS-style line search from `center` (value `f0`) along `v`, first
+        move `t0` (steps); returns (centre, value): the line's maximum if
+        better, else the start."""
         sigma = self.sigma
         tmin, tmax = self._line_range(center, v)
         ts, fs = [0.0], [f0]
@@ -1214,11 +1249,13 @@ class Optimizer:
         def at(t):
             return self.clip(center + t * v)
 
+        cap = max(self.max_step, t0)
+
         def bracket(sign):
-            t, step = 0.0, 1.0
+            t, step = 0.0, t0
             best_f = max(fs)
             while len(ts) < LINE_MAX_POINTS:
-                t_new = t + sign * min(step, self.max_step)
+                t_new = t + sign * min(step, cap)
                 t_new = min(max(t_new, tmin), tmax)
                 if abs(t_new - t) < 1e-9:
                     return
@@ -1239,7 +1276,7 @@ class Optimizer:
         # fill the bracket to at least 6 points
         lo, hi = min(ts), max(ts)
         if hi - lo > 1e-9 and len(ts) < 6:
-            fill = [t for t in np.linspace(lo, hi, 8)[1:-1] if min(abs(t - s) for s in ts) > 0.3]
+            fill = [t for t in np.linspace(lo, hi, 8)[1:-1] if min(abs(t - s) for s in ts) > 0.3 * min(t0, 1.0)]
             fill = fill[: 6 - len(ts)]
             if fill:
                 ys = yield from self._measure([at(t) for t in fill], "line")
