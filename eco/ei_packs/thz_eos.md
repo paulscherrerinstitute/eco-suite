@@ -30,16 +30,28 @@ words: [thz, terahertz, thc, eos, electro-optic, weighted_diff, diode1, diode2, 
   63.77 (+6.4 %), mostly by rz (-0.50) and rx (-0.26); x +21 um, z -15 um,
   ry -0.02. The sharpest direction mixes all five axes (x, z, ry, rx, rz
   coupled), so single-axis tweaking converges slowly.
-- Recommended order: (1) focusing parabola, 5 axes, delay fixed at the
-  waveform peak: `[t.x],[t.z],[t.ry],[t.rx],[t.rz]`; (2) cube 4 axes
-  `[t.inc_ry],[t.inc_rz],[t.inc_x],[t.inc_z]` (expect smaller angular
-  steps); (3) all 9 together with `prior=` and, only if the peak timing
-  moves, `follow={las.delay_eos: "calibrate"}` with the delay as an axis.
-  Tests: always `return_at_end=True`.
+- Same day, cube alone (4D, 188 points, 12 min -- the cube axes arrive
+  cleanly, ~4 s/point): steps inc_x 0.027, inc_z 0.028, inc_ry 0.031, inc_rz
+  0.13; 60.1 -> 64.6 (+7.5 %). Delay alone (1D, 33 points): step 85 fs, it
+  was at the waveform peak (+20 fs).
+- All together, 10D = 9 optics axes + `las.delay_eos` as a free axis, steps
+  from the runs above, no find_steps (412 points, ~2 h, moves 74 % --
+  the THC axes): 60.44 -> 67.97 (+12 %), more than either group alone,
+  `.../tmp/2026-12-05_19:43:14.optimize.json`. Only three directions
+  matter (curvature per step^2): -58 the path length -- x, z and the delay
+  against inc_x, inc_z (translations change the timing, so the delay must
+  be in the fit, but only along this direction); -16 the pointing -- rx and
+  inc_rz against rz; -6 mostly inc_ry. The other 7 are flat (|c| < 2).
+- Recommended: re-optimise all 10 at once with the stored model --
+  `prior="last"` on the same 10 axes runs line searches along those
+  directions instead of probing all 45 pairs (much faster). A fresh start
+  (new setup): cube and parabola groups each with find_steps, delay 1D,
+  then the 10D as below. `follow` is not needed: the delay is just one more
+  axis, coupled to the translations only. Tests: `return_at_end=True`.
 
 ```python
 t = gps.thc; w = t.eos.weighted_diff
-s = w.scans.optimize([t.x, 2e-3], [t.z, 1e-3], [t.ry, 1e-3], [t.rx, 1e-3], [t.rz, 1e-3],
-                     exposure_def=200, find_steps=True, find_latency=True,
-                     prior="last", return_at_end=True)
+s = w.scans.optimize([t.x], [t.z], [t.ry], [t.rx], [t.rz], [t.inc_x], [t.inc_z],
+                     [t.inc_ry], [t.inc_rz], [las.delay_eos],
+                     exposure_def=200, settling_time=0.2, prior="last", return_at_end=True)
 ```

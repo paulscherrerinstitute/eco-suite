@@ -1611,8 +1611,12 @@ class Optimizer:
                 lines.append(f"  {d} follows: " + ", ".join(f"{c:+.4g} per {n}" for n, c in coefs.items()))
         if self.directions:
             lines.append("  directions (curvature per step^2; components in axis units per step):")
-            for k, (_, lam, comps) in enumerate(self.eigen_axes()):
-                comp = ", ".join(f"{n} {c:+.3g}" for n, c in comps.items() if abs(c) > 1e-12)
+            for k, (v, lam, comps) in enumerate(self.eigen_axes()):
+                # small components by their share of the direction, not in axis
+                # units (a delay in seconds is ~1e-14 per step)
+                comp = ", ".join(
+                    f"{n} {c:+.3g}" for n, c in comps.items() if abs(v[self.names.index(n)]) > 1e-3
+                )
                 lines.append(f"    dir{k}: {lam:+.3g}   {comp}")
         if self.check_result:
             lines.append(f"  check: {self.check_result}")
