@@ -94,6 +94,11 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
 
 ## December 2026
 
+- **Scans can bin each step's shots by a second channel, live**: a
+  rocking curve per beam-pointing bin with
+  `BsStreamCounter([roi, i0, xpos], bin_by=dict(by=xpos, edges=..., value=roi, norm=i0))`,
+  redrawn after every step; `counter.binned_by(...)` returns the map
+  (ratio of sums per step and bin). See {doc}`scanning`.
 - **`%ei` asks back before answering a question with several tasks in
   it** ("scan ... against ... and bin"): it reads the question first,
   asks what only you can say (which angle, which ROI) with a default you

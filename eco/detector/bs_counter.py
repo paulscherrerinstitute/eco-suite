@@ -752,6 +752,13 @@ class BsStreamCounter:
         ``find_peak``. The overlay of the live plot (``live_plot``) is
         escape's own and keeps its own settings (the Peak-params panel), so
         with non-default settings here the two can differ.
+    bin_by : dict, optional
+        Bin the shots of every step also by a second per-shot channel and
+        show the map live (redrawn after each step): ``dict(by=<channel>,
+        edges=<bin edges>, value=<channel>, norm=<channel or None>,
+        min_shots=1)``, the channels given as for ``binned_by``, which
+        computes the same map at any time. E.g. a rocking curve binned by
+        the beam pointing -- see ``eco.detector.bin_by``.
 
     Usage
     -----
@@ -769,7 +776,7 @@ class BsStreamCounter:
 
     def __init__(
         self, sources, name=None, reduction=np.mean, timeout=10, eventworker=None,
-        live_plot=True, store=True, storage_dir="auto", peak_analysis=True,
+        live_plot=True, store=True, storage_dir="auto", peak_analysis=True, bin_by=None,
     ):
         sources = sources if isinstance(sources, (list, tuple)) else [sources]
         self._raw = {}
@@ -784,6 +791,9 @@ class BsStreamCounter:
         self.store = store
         self.storage_dir = storage_dir
         self._peak_settings = _peak.parse_settings(peak_analysis)
+        self.bin_by = dict(bin_by) if bin_by else None
+        if self.bin_by and not {"by", "edges", "value"} <= set(self.bin_by):
+            raise ValueError("bin_by needs by=, edges= and value= (norm= and min_shots= are optional)")
         self.alias = Alias(self.name, channel=self.channels(), channeltype="BS")
 
         # Per-scan state lives on the scans (_ScanBins); the counter only
@@ -815,7 +825,7 @@ class BsStreamCounter:
         self.callbacks_start_scan = [self._on_scan_start]
         self.callbacks_start_step = []
         self.callbacks_step_counting = []
-        self.callbacks_end_step = [self._update_peak_analysis, self._retry_live_plot]
+        self.callbacks_end_step = [self._update_peak_analysis, self._retry_live_plot, self._update_binned]
         self.callbacks_end_scan = [self._on_scan_end]
         # a scan resumed after it ended unfinished (StepScan.scan_all again)
         self.callbacks_resume_scan = [self._on_scan_resume]
@@ -1010,6 +1020,7 @@ class BsStreamCounter:
             except TimeoutError as exc:
                 print(f"{self.name}: {exc}")
         self._finish_peak_analysis(scan)
+        self._update_binned(scan)
         # Stop binning; the bins keep this scan's data for grid(), the arrays
         # and the plot's last redraw.
         self._close(bins)
@@ -1569,6 +1580,56 @@ class BsStreamCounter:
         n0 = {name: len(bins.bin(name, step_index)) for name in bins.channels}
         bins.resume()  # after the keys moved: from here on into this step
         return step_index, n0
+
+    # -- binning by a second per-shot channel (eco.detector.bin_by) ------------
+    def binned_by(self, by, edges, value, norm=None, min_shots=1, scan=None):
+        """The shots of *scan* (default: the most recent one; while it runs,
+        its finished steps) binned by step and by the per-shot channel *by*:
+        an ``eco.detector.bin_by.BinnedMap`` with ``values[step, bin]`` =
+        sum(value) / sum(norm) over the cell's shots (mean of *value*
+        without *norm*), ``counts``, ``steps`` (the scan's values),
+        ``edges``/``centers`` and ``plot()``.
+
+        The channels are this counter's (all of them must be in it, so
+        their shots share the step windows and are paired by pulse id),
+        given by name, as an escape Stream or as a DetectorBsStream."""
+        from eco.detector.bin_by import binned_map
+
+        bins = self.scan_bins(scan)
+        if bins is None:
+            raise ValueError(f"{self.name}: no scan data yet -- run a scan with this counter first.")
+        return binned_map(bins, by, edges, value, norm=norm, min_shots=min_shots)
+
+    def _update_binned(self, scan=None, **kwargs):
+        """After each step (and at the end): the bin_by map again, drawn
+        into its figure. Never raises."""
+        if not self.bin_by:
+            return
+        bins = self.scan_bins(scan) if scan is not None else None
+        if bins is None:
+            return
+        opts = {k: self.bin_by[k] for k in ("by", "edges", "value", "norm", "min_shots") if k in self.bin_by}
+        try:
+            bins.binned = self.binned_by(scan=scan, **opts)
+        except Exception as exc:
+            if not getattr(bins, "binned_failed", False):
+                bins.binned_failed = True
+                print(f"{self.name}: binning by {self.bin_by.get('by')!r} failed: {type(exc).__name__}: {exc}")
+            return
+        if self.live_plot:
+            self._draw_binned(bins)
+
+    @mainthread.on_main  # figures live on the main thread, also for a scan in a queue
+    def _draw_binned(self, bins):
+        try:
+            fig = getattr(bins, "binned_figure", None)
+            bins.binned_figure = bins.binned.plot(fig=fig)
+            if fig is None:
+                import matplotlib.pyplot as plt
+
+                plt.show(block=False)
+        except Exception as exc:
+            print(f"{self.name}: couldn't draw the binned map: {type(exc).__name__}: {exc}")
 
     def grid(self, channel=None, shape=None, positions=None, dimension_names=None, scan=None):
         """Wrap one of this counter's channels as a live

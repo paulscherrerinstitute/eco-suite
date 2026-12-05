@@ -1,6 +1,6 @@
 ---
 title: Scans and queues
-words: [scan, scans, ascan, dscan, a2scan, mesh, meshscan, snakescan, acquire, counter, counters, exposure, steps, queue, queued, "%queue", adaptive]
+words: [scan, scans, ascan, dscan, a2scan, mesh, meshscan, snakescan, acquire, counter, counters, exposure, steps, queue, queued, "%queue", adaptive, bin, binned, binning]
 ---
 - A scan is a call on `scans`; there is no scan class to write. The argument
   after the positions, `exposure_def`, is the exposure of the *first* counter
@@ -26,9 +26,25 @@ words: [scan, scans, ascan, dscan, a2scan, mesh, meshscan, snakescan, acquire, c
   (names, attributes, signatures, limits). `%queue` alone shows the queue,
   `%queue pause` / `resume` / `stop`; a failing task pauses the queue.
 - A scan moves hardware and starts the DAQ: say so in the answer.
+- Binning *within* each step by a second per-shot channel (a rocking curve
+  per beam-pointing bin): one `BsStreamCounter` with the value, the I0 and
+  the binning channel, `bin_by=dict(by=, edges=, value=, norm=)`; it shows
+  the map live after each step, and `binned_by(...)` returns it
+  (`values[step, bin]` is a ratio of sums, `counts`, `steps`, `plot()`). An
+  array channel needs one element: `det_diff.intensity_roi.stream[1]`. Keep
+  `daq` in the counters too, so the per-shot data are recorded for an
+  escape analysis afterwards.
 
 ```python
 scans.ascan(mono.energy, 7000, 7100, 20, 100, description="energy scan")
 scans.scan((xrd.nu, 10, 12, 20), exposure_def=100)
 scans.dscan(lxt, -1e-12, 1e-12, 40, 200, counters=[daq, mon_opt.intensity])
+
+from eco.detector.bs_counter import BsStreamCounter
+roi = det_diff.intensity_roi.stream[1]
+edges = np.linspace(-0.3, 0.3, 13)
+rock = BsStreamCounter([roi, mon_opt.intensity, mon_opt.xpos], name="rock",
+                       bin_by=dict(by=mon_opt.xpos, edges=edges, value=roi, norm=mon_opt.intensity))
+scans.ascan(xrd.eta, 14.97, 15.03, 20, 300, counters=[daq, rock])
+m = rock.binned_by(mon_opt.xpos, edges, value=roi, norm=mon_opt.intensity)
 ```

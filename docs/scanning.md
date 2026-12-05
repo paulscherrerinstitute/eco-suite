@@ -103,7 +103,39 @@ c.stored_filename
 
 Options: `reduction=np.mean`, `live_plot=True`, `store=True`,
 `storage_dir="auto"` (the current directory), `peak_analysis=True`,
-`timeout=10`. If storing fails, a message is printed and the scan carries on.
+`timeout=10`, `bin_by=None` (see below). If storing fails, a message is printed and the scan carries on.
+
+## Binning within each step by a second channel
+
+Some scans want each step's shots sorted by another per-shot quantity: a
+rocking curve binned by the beam pointing, which jitters from shot to shot.
+One `BsStreamCounter` with the value, the normalization and the binning
+channel does it live; `bin_by` opens the map at the start of the scan and
+redraws it after every step:
+
+```python
+from eco.detector.bs_counter import BsStreamCounter
+
+roi = det_diff.intensity_roi.stream[1]            # one ROI (an element of the array)
+edges = np.linspace(-0.3, 0.3, 13)                 # xpos bins
+rock = BsStreamCounter([roi, mon_opt.intensity, mon_opt.xpos], name="rock",
+                       bin_by=dict(by=mon_opt.xpos, edges=edges, value=roi, norm=mon_opt.intensity))
+scans.ascan(xrd.eta, 14.97, 15.03, 20, 300, counters=[daq, rock])
+
+m = rock.binned_by(mon_opt.xpos, edges, value=roi, norm=mon_opt.intensity)
+m.values        # [step, xpos bin]: sum(roi) / sum(i0) of the cell's shots
+m.counts        # shots per cell
+m.steps, m.centers, m.total(), m.plot()
+```
+
+The shots of the three channels are paired by pulse id, also when the ROI
+arrives ~10 s late. Each cell is a ratio of sums, which shots with little
+beam do not throw off; without `norm` it is the mean of `value`.
+`min_shots=` (in `bin_by` and `binned_by`) blanks cells with fewer shots,
+since the outer bins of a jittering channel fill slowly. `binned_by` works
+at any time: during the scan on the finished steps, afterwards on the
+whole scan, and with other edges than the live map. List `daq` too, so the
+per-shot data are recorded for a full analysis in escape afterwards.
 
 ## Detectors as counters
 
