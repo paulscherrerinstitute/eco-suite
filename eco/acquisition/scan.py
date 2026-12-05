@@ -968,14 +968,19 @@ class StepScan(Assembly):
                 self._record_outcome(done, interrupted=interrupted)
                 self.run_callbacks_end_scan()
 
-                if self.return_at_end == "question":
+                return_at_end = self.return_at_end
+                if return_at_end == "unfinished":
+                    # stay where a complete scan ended (optimize: at the
+                    # best point); otherwise offer the way back as "timeout"
+                    return_at_end = False if done else "timeout"
+                if return_at_end == "question":
                     if _input_nonblocking("Change back to initial values? (y/n)").strip()[:1] == "y":
                         chs = self.changeToInitialValues()
                         print("Changing back to value(s) before scan.")
                         for ch in chs:
                             ch.wait()
 
-                elif self.return_at_end == "timeout":
+                elif return_at_end == "timeout":
                     timeout = 10
                     try:
                         o = _inputimeout_nonblocking(
@@ -999,7 +1004,7 @@ class StepScan(Assembly):
                                 ch.wait()
                         if o == "n":
                             print("Staying at final scan value(s)!")
-                elif self.return_at_end:
+                elif return_at_end:
                     chs = self.changeToInitialValues()
                     print("Changing back to value(s) before scan.")
                     for ch in chs:
@@ -2262,6 +2267,7 @@ class Scans(Assembly):
         explore_tol=0.1,
         prior=None,
         state_file="auto",
+        return_at_end="unfinished",
         **kwargs_callbacks,
     ):
         """Maximise a live signal over several adjustables, recorded as an
@@ -2314,6 +2320,12 @@ class Scans(Assembly):
         state_file: where data and model are written while it runs ("auto":
             next to the counters' data, the name is printed; None: nowhere).
             ``scans.load_optimization(file)`` reads it back.
+        return_at_end: "unfinished" (default): a complete run stays at the
+            best point; one that did not finish (Ctrl-C, an error, a stop)
+            asks to go back to the start and does so after 10 s without an
+            answer. True: always back to the start; False: never; "timeout"
+            and "question" as for the other scans. ``s.optimizer.
+            move_to_start()`` (also on a loaded result) goes there later.
         """
         exposure_def = self._exposure_def(exposure_def, kwargs_callbacks, "optimize", True)
         queued = self._route_to_queue(
@@ -2330,6 +2342,7 @@ class Scans(Assembly):
                 settling_time=settling_time, step_info=step_info,
                 explore=explore, explore_level=explore_level,
                 explore_tol=explore_tol, prior=prior, state_file=state_file,
+                return_at_end=return_at_end,
                 **kwargs_callbacks,
             ),
         )
@@ -2371,7 +2384,7 @@ class Scans(Assembly):
             counters=counters + [driver],  # last: reads the others' results
             Npulses=[n for _, n in steps],
             description=description,
-            return_at_end=False,  # it ends at the best point
+            return_at_end=return_at_end,  # complete: it ends at the best point
             settling_time=settling_time,
             callbacks_start_scan=self.callbacks_start_scan,
             callbacks_start_step=self.callbacks_start_step,

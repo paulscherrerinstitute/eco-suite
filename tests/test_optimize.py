@@ -342,3 +342,56 @@ def test_scan_explores_stores_and_reloads(sim, tmp_path):
     assert q.optimizer.state_file is None
     assert q.optimizer.strategy.steps == pytest.approx([0.03, 0.05])
     assert q.optimizer.strategy.n_points < 40
+
+
+def test_back_to_the_start(sim, monkeypatch):
+    t = _quiet(sim)
+    t.par_x.set_target_value(0.02).wait()
+    s = Scans().optimize(
+        [t.par_x, 0.03], exposure_def=0.05, feedback=t.signal, check=0,
+        settling_time=0.01, plot=False, state_file=None, return_at_end=True,
+    )
+    assert t.par_x.get_current_value() == pytest.approx(0.02)
+    assert s.optimizer.start_values() == pytest.approx({"sim.thz_focus.par_x": 0.02})
+    s.optimizer.move_to_best()
+    assert t.par_x.get_current_value() != pytest.approx(0.02)
+    s.optimizer.move_to_start()
+    assert t.par_x.get_current_value() == pytest.approx(0.02)
+
+
+def test_unfinished_run_offers_the_way_back(sim, monkeypatch):
+    from eco.acquisition import scan as scan_module
+
+    t = _quiet(sim)
+    asked = []
+
+    def answer(prompt, timeout):
+        asked.append(prompt)
+        return "y"
+
+    monkeypatch.setattr(scan_module, "_inputimeout_nonblocking", answer)
+    t.par_x.set_target_value(0.02).wait()
+    s = Scans().optimize(
+        [t.par_x, 0.03], exposure_def=0.05, feedback=t.signal, check=0,
+        settling_time=0.01, plot=False, state_file=None, start_immediately=False,
+    )
+    calls = []
+
+    def stop_after_four(scan=None, **kwargs):
+        calls.append(t.par_x.get_current_value())
+        if len(calls) == 4:
+            scan.request_stop()  # stopped before the end: not complete
+
+    s.callbacks_end_step.append(stop_after_four)
+    s.scan_all()
+    assert any(x != pytest.approx(0.02) for x in calls)  # it did move
+    assert asked and t.par_x.get_current_value() == pytest.approx(0.02)
+    assert s.scan_info["outcome"]["state"] == "stopped"
+    # a complete run is not asked and stays at the best point
+    asked.clear()
+    s2 = Scans().optimize(
+        [t.par_x, 0.03], exposure_def=0.05, feedback=t.signal, check=0,
+        settling_time=0.01, plot=False, state_file=None,
+    )
+    assert not asked
+    assert t.par_x.get_current_value() == pytest.approx(s2.optimizer.best()["sim.thz_focus.par_x"])

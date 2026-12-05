@@ -108,6 +108,7 @@ scans.optimize(*axes, exposure_def=..., feedback=..., follow=None, limits=10,
 | `explore_level`, `explore_tol` | the mapped region: where the model allows more than this share of the peak; mapped when the uncertainty is below this share of the signal |
 | `prior` | a stored optimisation or map (file, `scan.optimizer`, `scans.load_optimization(...)`): no probing, its directions and follow coefficients are used. Axes may be given as `[adjustable]` (stored step) |
 | `state_file` | where data and model are written (`"auto"`: next to the counters' data; `None`: nowhere) |
+| `return_at_end` | `"unfinished"` (default): a complete run stays at the best point, an unfinished one offers the way back to the start. `True`: always back; `False`: never. See [Back to the start](#back-to-the-start) |
 
 ## Delay that follows: `follow=`
 
@@ -198,6 +199,29 @@ maximum remain: `none better ...; the model now allows no clearly better
 maximum`, or `... N candidate(s) still allow a better maximum` if `check` ran
 out. In six dimensions a handful of check points cannot cover the space; the
 second answer is the honest one there, and `check=30` buys more certainty.
+
+## Back to the start
+
+A complete run ends at the best point (with a budget too: running out of it
+is a normal end). A run that does not finish (Ctrl-C, an error, `stop`)
+asks, as other scans do:
+
+```text
+Change back to initial values? (y/n) Changing back in 10 seconds.
+```
+
+Without an answer it moves all adjustables back to where they were before
+the scan, the delay included; `n` stays, Ctrl-C at the prompt leaves
+everything where it is (when moving again is not safe). `return_at_end=True`
+always goes back, also after a complete run; `False` never.
+
+Later, also from another session: the start is in the stored state.
+
+```python
+s.optimizer.start_values()                     # {adjustable: value} before the run
+s.optimizer.move_to_start()
+scans.load_optimization(file).move_to_start()  # after a crash of the session
+```
 
 ## What is recorded
 

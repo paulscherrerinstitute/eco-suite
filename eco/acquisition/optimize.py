@@ -1519,13 +1519,25 @@ class _Results:
         """Move all adjustables to the best point."""
         self.move_to(self.strategy.best_u, _u=True)
 
-    def move_to(self, position, _u=False):
+    def start_values(self):
+        """{adjustable name: value} where the optimisation started. (Not
+        `start`: that is the counter protocol's, on the driver.)"""
+        s = self.strategy
+        return dict(zip(s.all_names, map(float, s.absolute(np.zeros(s.n), complete=False))))
+
+    def move_to_start(self):
+        """Move all adjustables (followers included) back to where the
+        optimisation started."""
+        s = self.strategy
+        self.move_to(np.zeros(s.n), _u=True, complete=False)
+
+    def move_to(self, position, _u=False, complete=True):
         """Move all adjustables (followers along) to `position`: a point
         number or a row of ``points()``, or {axis: value} (other axes to the
         best point, calibrated axes following)."""
         s = self.strategy
         if _u:
-            values = s.absolute(position)
+            values = s.absolute(position, complete=complete)
         elif isinstance(position, (int, np.integer)):
             values = s.absolute(s._U[int(position)], complete=False)
         elif isinstance(position, dict) and "point" in position:
