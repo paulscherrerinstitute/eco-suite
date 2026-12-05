@@ -86,6 +86,7 @@ scans.optimize(*axes, exposure_def=..., feedback=..., follow=None, limits=10,
                explore=False, explore_level=0.3, explore_tol=0.1,
                prior=None, state_file="auto", return_at_end="ask",
                find_steps=False, find_latency=False, latency_exposure=10,
+               move_tolerance=0.1,
                counters=[], settling_time=0, description="", queue=None)
 ```
 
@@ -112,6 +113,7 @@ scans.optimize(*axes, exposure_def=..., feedback=..., follow=None, limits=10,
 | `return_at_end` | `"ask"` (default): result printed and plotted, then stay at the optimum or go back. `True`: always back to the start; `False`: stay, no question. See [End of the run](#end-of-the-run) |
 | `find_steps` | the given steps are only orders of magnitude: step and limits per axis are found first. See [Steps and limits found](#steps-and-limits-found-find-steps-timing-find-latency) |
 | `find_latency`, `latency_exposure` | time the signal's response to a move and raise the settling time accordingly (bs feedback) |
+| `move_tolerance` | a move that raises but ended within this fraction of the axis' step (or `{adj: amount}`) is accepted; otherwise sent once more |
 
 ## Delay that follows: `follow=`
 

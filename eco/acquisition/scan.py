@@ -125,6 +125,11 @@ class StepScan(Assembly):
         # (None: 1 in a queue, else 0 -- see effective_resume_tries)
         self.resume_tries = kwargs_callbacks.pop("resume_tries", None)
         self._auto_resumes = 0
+        # how far an adjustable may end from its target when its move
+        # raises (a stage stopping a fraction of a micron outside its
+        # deadband): None, a list (one per adjustable, None = none) or
+        # callable(index) -> tolerance; see _wait_moves
+        self.move_tolerance = kwargs_callbacks.pop("move_tolerance", None)
 
         self._append(
             DetectorGet, lambda: self._get_names(self.counters), name="counters_names"
@@ -566,11 +571,7 @@ class StepScan(Assembly):
 
         # fina = self.get_filename(self.nextStep)
         t_adj_start = time()
-        ms = []
-        for adj, tv in zip(self.adjustables, self.values_current_step):
-            ms.append(adj.set_target_value(tv))
-        for tm in ms:
-            tm.wait(timeout=self.timeout_adjustables)
+        self._wait_moves(self.values_current_step)
         dt_adj = time() - t_adj_start
 
         # settling
@@ -969,7 +970,10 @@ class StepScan(Assembly):
                 self.run_callbacks_end_scan()
 
                 return_at_end = self.return_at_end
-                if return_at_end == "unfinished":
+                if return_at_end == "handled":
+                    # a counter decides and says where it ends (optimize)
+                    return_at_end = None
+                elif return_at_end == "unfinished":
                     # stay where a complete scan ended (optimize: at the
                     # best point); otherwise offer the way back as "timeout"
                     return_at_end = False if done else "timeout"
@@ -1010,11 +1014,48 @@ class StepScan(Assembly):
                     for ch in chs:
                         ch.wait()
 
-                else:
+                elif self.return_at_end != "handled":
                     print("Staying at final scan value(s)!")
 
                 if not done:
                     self._report_unfinished()
+
+    def _tolerance_of(self, i):
+        tol = self.move_tolerance
+        if tol is None:
+            return None
+        if callable(tol):
+            return tol(i)
+        return tol[i] if i < len(tol) else None
+
+    def _wait_moves(self, targets, retries=1):
+        """Move all adjustables to `targets` and wait. A move that raises
+        is accepted if the adjustable ended within its move_tolerance of
+        the target (a note is printed); otherwise it is sent once more
+        (`retries`), and raises if it still does not arrive."""
+        ms = [adj.set_target_value(tv) for adj, tv in zip(self.adjustables, targets)]
+        for i, tm in enumerate(ms):
+            for attempt in range(retries + 1):
+                try:
+                    tm.wait(timeout=self.timeout_adjustables)
+                    break
+                except Exception as exc:
+                    tol = self._tolerance_of(i)
+                    if tol is None:
+                        raise
+                    adj, target = self.adjustables[i], targets[i]
+                    try:
+                        off = float(adj.get_current_value()) - float(target)
+                    except Exception:
+                        raise exc
+                    name = getattr(adj, "name", f"adjustable {i}")
+                    if abs(off) <= tol:
+                        print(f"{name}: ended {off:+.3g} from {target:.8g} (within {tol:.3g}), going on")
+                        break
+                    if attempt >= retries:
+                        raise
+                    print(f"{name}: ended {off:+.3g} from {target:.8g} (more than {tol:.3g}), moving again")
+                    tm = adj.set_target_value(target)
 
     def _run_steps(self, step_info, pr_task, first_step):
         """The steps until the last one, a stop request, or an error that
@@ -2271,6 +2312,7 @@ class Scans(Assembly):
         find_steps=False,
         find_latency=False,
         latency_exposure=10,
+        move_tolerance=0.1,
         **kwargs_callbacks,
     ):
         """Maximise a live signal over several adjustables, recorded as an
@@ -2341,6 +2383,11 @@ class Scans(Assembly):
             measured `latency_exposure` times as long, its shots give dead
             time and time constant; the settling time is raised by dead time
             + 3 time constants. Needs a bs (shot-resolved) feedback.
+        move_tolerance: a move that raises (a stage stopping just outside
+            its deadband) is accepted when the axis ended within this
+            fraction of its current step (default 0.1), else sent once more;
+            {adjustable: amount} gives absolute amounts (followers too),
+            (fraction, {...}) both. None: every failed move fails the step.
         """
         exposure_def = self._exposure_def(exposure_def, kwargs_callbacks, "optimize", True)
         queued = self._route_to_queue(
@@ -2418,13 +2465,14 @@ class Scans(Assembly):
             counters=counters + [driver],  # last: reads the others' results
             Npulses=[n for _, n in steps],
             description=description,
-            return_at_end=False,  # the driver asks (OptimizeDriver._end_question)
+            return_at_end="handled",  # the driver asks (OptimizeDriver._end_question)
             settling_time=settling_time,
             callbacks_start_scan=self.callbacks_start_scan,
             callbacks_start_step=self.callbacks_start_step,
             callbacks_end_step=self.callbacks_end_step,
             callbacks_end_scan=self.callbacks_end_scan,
             name="acquiring_scan",
+            move_tolerance=driver.move_tolerance(move_tolerance),
             **kwargs_callbacks,
         )
         s.adaptive = s.optimizer = driver

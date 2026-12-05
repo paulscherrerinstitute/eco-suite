@@ -1731,6 +1731,18 @@ class LiNbO3_crystal_breadboard:
         return self.get_adjustable_positions_str()
 
 
+class _EosBsDetector(DetectorBsStream):
+    """A bs detector whose ``.scans`` counts bs shots (``bs_scan_mode``) but
+    whose plain ``get_current_value()`` reads the EPICS PV, as status and
+    settings do for every detector: with bs_scan_mode alone every status
+    display would open a bs subscription."""
+
+    def get_current_value(self, force_bsstream=False):
+        if force_bsstream or not hasattr(self, "_pv"):
+            return self._get_bs_current_value()
+        return self._pv.get()
+
+
 class Eos(Assembly):
     """Electro-optic sampling read-out: the two balanced diodes and their
     weighted difference, as bs detectors.
@@ -1744,7 +1756,8 @@ class Eos(Assembly):
     (e.g. ``eos.weighted_diff.scans.optimize(...)``) then counts bs shots,
     binned per step, as ``counters=``/``feedback=`` of any other scan already
     do. With the default ``False``, ``.scans`` would poll the EPICS PV and
-    read the scan's exposure as seconds.
+    read the scan's exposure as seconds. ``get_current_value()`` still
+    reads the PV (``force_bsstream=True``: the bs stream).
     """
 
     def __init__(self, channels=None, name=None):
@@ -1753,7 +1766,7 @@ class Eos(Assembly):
         for det_name, channel in self.channels.items():
             if channel:
                 self._append(
-                    DetectorBsStream,
+                    _EosBsDetector,
                     channel,
                     bs_scan_mode=True,
                     name=det_name,

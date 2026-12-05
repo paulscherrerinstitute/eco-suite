@@ -1735,6 +1735,38 @@ class Optimizer:
 # the driver
 
 
+def _move_all(adjustables, values, names, raise_errors=True):
+    """Move every adjustable to its value, all at once, and wait for all of
+    them. A move that fails (e.g. a stage stopping a few tenths of a micron
+    short) does not stop the others; afterwards each failed one is reported
+    with where it is and how far off. Returns {name: (target, now)} of the
+    failed ones; raises (after waiting for all) if `raise_errors`."""
+    changers, failed = [], {}
+    for adj, value, name in zip(adjustables, values, names):
+        try:
+            changers.append((adj, float(value), name, adj.set_target_value(float(value))))
+        except Exception as exc:
+            failed[name] = (float(value), exc)
+    for adj, value, name, ch in changers:
+        try:
+            ch.wait()
+        except Exception as exc:
+            failed[name] = (value, exc)
+    report = {}
+    for name, (value, exc) in failed.items():
+        adj = adjustables[list(names).index(name)]
+        try:
+            now = float(adj.get_current_value())
+        except Exception:
+            now = float("nan")
+        report[name] = (value, now)
+        print(f"optimize: {name}: wanted {value:.8g}, now {now:.8g} (off by {now - value:+.3g}): "
+              f"{type(exc).__name__}: {str(exc)[:160]}")
+    if report and raise_errors:
+        raise RuntimeError(f"optimize: {len(report)} move(s) did not arrive: {', '.join(report)}")
+    return report
+
+
 class _Results:
     """What an optimisation offers afterwards, live (``OptimizeDriver``,
     ``scan.optimizer``) and loaded from a file (``OptimizeResult``). Needs
@@ -1761,9 +1793,9 @@ class _Results:
         """The measured points, best first (see ``Optimizer.points``)."""
         return self.strategy.points(above=above, near=near, phase=phase, n=n)
 
-    def move_to_best(self):
+    def move_to_best(self, raise_errors=True):
         """Move all adjustables to the best point."""
-        self.move_to(self.strategy.best_u, _u=True)
+        return self.move_to(self.strategy.best_u, _u=True, raise_errors=raise_errors)
 
     def start_values(self):
         """{adjustable name: value} where the optimisation started. (Not
@@ -1771,13 +1803,13 @@ class _Results:
         s = self.strategy
         return dict(zip(s.all_names, map(float, s.absolute(np.zeros(s.n), complete=False))))
 
-    def move_to_start(self):
+    def move_to_start(self, raise_errors=True):
         """Move all adjustables (followers included) back to where the
         optimisation started."""
         s = self.strategy
-        self.move_to(np.zeros(s.n), _u=True, complete=False)
+        return self.move_to(np.zeros(s.n), _u=True, complete=False, raise_errors=raise_errors)
 
-    def move_to(self, position, _u=False, complete=True):
+    def move_to(self, position, _u=False, complete=True, raise_errors=True):
         """Move all adjustables (followers along) to `position`: a point
         number or a row of ``points()``, or {axis: value} (other axes to the
         best point, calibrated axes following)."""
@@ -1790,9 +1822,7 @@ class _Results:
             values = s.absolute(s._U[int(position["point"])], complete=False)
         else:
             values = s.absolute(s.position_u(position), complete=False)
-        changers = [a.set_target_value(float(v)) for a, v in zip(self.adjustables, values)]
-        for c in changers:
-            c.wait()
+        return _move_all(self.adjustables, values, self.strategy.all_names, raise_errors=raise_errors)
 
     def virtual_axes(self):
         """The eigen-directions as ``AdjustableVirtual``s over all scan
@@ -1849,6 +1879,39 @@ class OptimizeDriver(_Results, AdaptiveDriver):
         scan.optimizer = self
         self.state_file = self._state_path()
         self._store()
+
+    def move_tolerance(self, spec=0.1):
+        """The scan's move_tolerance for these adjustables: an axis may end
+        `spec` of its current step (float, a fraction) from the target, or
+        an absolute amount per adjustable ({adjustable or name: amount});
+        both together as (fraction, {...}) -- the larger counts. Followers
+        get only an absolute amount. None: none."""
+        if spec is None:
+            return None
+        frac, absolute = (spec if isinstance(spec, tuple) else
+                          (None, spec) if isinstance(spec, dict) else (spec, {}))
+        names = [str(n) for n in self.strategy.all_names]
+        amounts = {}
+        for key, value in (absolute or {}).items():
+            k = None
+            for i, adj in enumerate(self.adjustables):
+                if adj is key:
+                    k = i
+            if k is None:
+                k = _match_name(key if isinstance(key, str) else getattr(key, "name", key), names)
+            if k is None:
+                raise ValueError(f"move_tolerance: {key!r} is not one of {names}")
+            amounts[k] = float(value)
+        s = self.strategy
+
+        def tolerance(i):
+            tols = [amounts.get(i)]
+            if frac and i < s.n:
+                tols.append(abs(float(frac) * float(s.steps[i])))
+            tols = [t for t in tols if t is not None]
+            return max(tols) if tols else None
+
+        return tolerance
 
     def _state_path(self):
         spec = self.state_file_spec
@@ -2013,7 +2076,7 @@ class OptimizeDriver(_Results, AdaptiveDriver):
             return
         if mode is True:
             print("optimize: back to the start.")
-            self.move_to_start()
+            self.move_to_start(raise_errors=False)
             return
         import inputimeout
 
@@ -2045,10 +2108,10 @@ class OptimizeDriver(_Results, AdaptiveDriver):
         action = choices.get(answer, choices[default])
         if action == "start":
             print("optimize: back to the start.")
-            self.move_to_start()
+            self.move_to_start(raise_errors=False)
         elif action == "best":
             print("optimize: moving to the optimum.")
-            self.move_to_best()
+            self.move_to(self.strategy.best_u, _u=True, raise_errors=False)
         else:
             print("optimize: staying " + ("at the optimum." if complete else "here."))
 

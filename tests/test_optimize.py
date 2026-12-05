@@ -539,3 +539,76 @@ def test_driver_hands_out_the_shots_of_a_step():
     # an EPICS counter has no shots
     feedback.counter = object()
     assert driver._series_of(3) is None
+
+
+def test_a_move_that_does_not_arrive_is_reported_not_raised_at_the_end(sim, capsys):
+    """Getting back must not end in an exception: each move is waited for,
+    a failed one reported with where it is."""
+    t = _quiet(sim)
+
+    class Short:
+        name = "short"
+
+        def __init__(self):
+            self.value = 1.0
+
+        def get_current_value(self):
+            return self.value
+
+        def set_target_value(self, value):
+            class C:
+                def wait(c):
+                    self.value = value + 2e-4  # stops 0.2 um short
+                    raise RuntimeError("stopped short")
+            return C()
+
+    short = Short()
+    report = optimize._move_all([short, t.par_x], [1.0, 0.01], ["short", "par_x"], raise_errors=False)
+    assert set(report) == {"short"} and report["short"][1] == pytest.approx(1.0002)
+    assert t.par_x.get_current_value() == pytest.approx(0.01)  # the other one moved anyway
+    assert "off by" in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match="did not arrive"):
+        optimize._move_all([short], [1.0], ["short"])
+
+
+def test_a_step_accepts_a_move_ending_within_tolerance(capsys):
+    """A stage stopping a fraction of a micron outside its deadband must not
+    fail the step when that is far below the step size."""
+    from eco.acquisition.scan import StepScan
+
+    class Short:
+        name = "short"
+
+        def __init__(self, miss):
+            self.value, self.miss, self.sent = 0.0, miss, 0
+
+        def get_current_value(self):
+            return self.value
+
+        def set_target_value(self, value):
+            self.sent += 1
+            adj = self
+
+            class C:
+                def wait(c, timeout=None):
+                    adj.value = value + adj.miss
+                    adj.miss /= 10  # the second try gets closer
+                    raise RuntimeError("stopped short")
+            return C()
+
+    class Fake:
+        timeout_adjustables = None
+        _tolerance_of = StepScan._tolerance_of
+
+    f = Fake()
+    f.adjustables = [Short(2e-4)]
+    f.move_tolerance = [1e-3]
+    StepScan._wait_moves(f, [0.02])  # within: accepted, not sent again
+    assert f.adjustables[0].sent == 1 and "within" in capsys.readouterr().out
+    f.adjustables = [Short(2e-3)]
+    StepScan._wait_moves(f, [0.02])  # outside: sent again, then within
+    assert f.adjustables[0].sent == 2
+    f.adjustables = [Short(2e-3)]
+    f.move_tolerance = None  # no tolerance: fails as before
+    with pytest.raises(RuntimeError):
+        StepScan._wait_moves(f, [0.02])
