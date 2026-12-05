@@ -83,6 +83,8 @@ scan.
 scans.optimize(*axes, exposure_def=..., feedback=..., follow=None, limits=10,
                budget=None, max_points=None, repeats=3, pairs=True, max_step=4,
                cycles=4, check=5, restarts=1, plot=True,
+               explore=False, explore_level=0.3, explore_tol=0.1,
+               prior=None, state_file="auto",
                counters=[], settling_time=0, description="", queue=None)
 ```
 
@@ -102,6 +104,10 @@ scans.optimize(*axes, exposure_def=..., feedback=..., follow=None, limits=10,
 | `check` | points measured afterwards where a better maximum is still possible (0: none) |
 | `restarts` | how often a better maximum found by the check restarts the optimisation there |
 | `settling_time` | wait after each move. Give one if the detector reports with a delay. |
+| `explore` | map around the optimum afterwards instead of the check: `True`, or a time (`"30min"`) as budget. See [Mapping](#mapping-explore) |
+| `explore_level`, `explore_tol` | the mapped region: where the model allows more than this share of the peak; mapped when the uncertainty is below this share of the signal |
+| `prior` | a stored optimisation or map (file, `scan.optimizer`, `scans.load_optimization(...)`): no probing, its directions and follow coefficients are used. Axes may be given as `[adjustable]` (stored step) |
+| `state_file` | where data and model are written (`"auto"`: next to the counters' data; `None`: nowhere) |
 
 ## Delay that follows: `follow=`
 
@@ -176,6 +182,8 @@ and the highest value so far.
 | `s.optimizer.virtual_axes()` | the directions as adjustables, in steps from the best point. Followers move along: `d = s.optimizer.virtual_axes(); d[1].tweak()` aligns by hand along the flat direction. |
 | `s.optimizer.landscape()` | the measured field (below) |
 | `s.optimizer.strategy.unexplored` | the points where the check still allowed a better maximum |
+| `s.optimizer.predict({...})`, `.points(...)`, `.move_to(...)` | the model at a position, the measured points, go to one; see [Data and model](#data-and-model-stored-loaded-used-again) |
+| `s.optimizer.state_file` | the file with data and model |
 
 `landscape()` draws the signal of every point against its projection on each
 direction (the "shadow" of the N-dimensional field), and the model's mean
@@ -201,20 +209,122 @@ it with `arr.mesh` like any other scan. `scan_parameters["optimize"]` holds the
 axes, steps, start and best point, the noise, the phase of every point, the
 directions and the follow coefficients.
 
-## On the beamline
+## Mapping: `explore=`
 
-For the THz chamber (`thc`), with an EO signal as feedback:
+`optimize` stops once it is sure about the maximum. To know the space
+around it as well (how far a flat ridge reaches, where the signal is still
+usable, what lies on the other side of it), let it explore afterwards:
 
 ```python
-scans.optimize(
-    [thc.x, 0.03], [thc.z, 0.05], [thc.rx, 0.02], [thc.inc_rz, 0.01],
-    [thc.delay_thz, 50e-15],
-    exposure_def=200, feedback=eos_signal,
-    follow={thc.delay_thz: "calibrate"},
-    settling_time=0.2, budget="20min",
+t = sim.thz_focus
+s = scans.optimize(
+    [t.par_x, 0.03], [t.mir_rz, 0.05], [t.delay, 0.08],
+    exposure_def=0.2, feedback=t.signal,
+    follow={t.delay: "calibrate"}, explore="10min",
+)
+```
+
+It first optimises as usual: probe, line searches, calibration of the delay.
+Then it maps, instead of the check:
+
+- **Region**: around the optimum, along each direction as far as the
+  quadratic model keeps the signal above `explore_level` (default 30 %) of
+  the peak. Flat directions reach far, steep ones stay narrow, so the map
+  follows the shape of the peak instead of a box.
+- **Points**: in batches of five where the model (a Gaussian process
+  through all points, with its own length per axis) is most uncertain,
+  among the points where it still allows more than `explore_level` of the
+  peak. Regions known to be dark are not measured again. Each batch is
+  ordered to keep the moves short.
+- **Widening**: once the model's uncertainty in the region is below
+  `explore_tol` (default 10 %) of the signal, the region grows by 1.6 and
+  mapping goes on, until it covers the limits.
+- **Better maximum**: a point clearly above the best restarts the local
+  optimisation there (`restarts` times), then mapping continues with all
+  data.
+- **End**: when everything within the limits is mapped, or with the
+  budget. `explore="10min"` is the budget; `explore=True` with
+  `budget=`/`max_points=`, or without, until mapped. Then the best point is
+  measured again and the scan ends there.
+
+On the simulation with three axes, mapping the whole ±10-step range took
+about 100 points after the 90 of the optimisation.
+
+`s.optimizer.landscape()` shows a map against the axes: the signal of every
+point over each axis, and the model on the plane of the two free axes on
+which the signal changes fastest (calibrated axes follow on it). Another
+plane: `landscape(dims=["par_x", "mir_rz"])`, through another point:
+`landscape(at={"par_x": 0.1})`.
+
+## Data and model: stored, loaded, used again
+
+Every optimisation (with or without explore) writes its data and model to a
+file while it runs, next to the counters' data
+(`res/run_data/tmp/<date>_<time>.optimize.json`, or `.explore.json`); the
+name is printed at the end and in `s.optimizer.state_file`. A DAQ run also
+keeps it in its scan_info (`scan_parameters["optimize"]["state"]`).
+`state_file=None` writes no file, `state_file="path"` a given one.
+
+```python
+r = scans.load_optimization("/sf/bernina/data/p.../res/run_data/tmp/2026-12-05_14:02:11.explore.json")
+r                                    # summary
+r.landscape()                        # the map, as above
+r.predict({"par_x": 0.12})           # (mean, sd); other axes at the best point, the delay following
+r.points(above=0.8)                  # measured points above 0.8, best first, as dicts
+r.points(near={"par_x": 0.2}, n=5)   # the five measured points closest to par_x = 0.2
+r.move_to(r.points(n=1)[0])          # go there (the adjustables are found by name)
+r.move_to({"mir_rz": -0.05})         # other axes to the best point, the delay following
+```
+
+A DAQ run's scan_info json loads the same way. Axis names may be given in
+full (`"sim.thz_focus.par_x"`) or by their end (`"par_x"`). If the
+adjustables are not in the session under their stored names, pass them:
+`load_optimization(file, adjustables=[...])`, in the order of the axes and
+followers.
+
+### Re-optimising quickly: `prior=`
+
+The stored model knows the steps, the coupled directions and how the delay
+follows. A later alignment of the same setup needs none of the probing:
+
+```python
+s = scans.optimize(
+    [t.par_x], [t.mir_rz], [t.delay],            # steps from the stored run
+    exposure_def=0.2, feedback=t.signal,
+    follow={t.delay: "calibrate"}, prior=r,      # or the file name
+    check=0,
+)
+```
+
+It measures the start (noise), searches the delay alone (time zero may have
+moved), then lets it follow with the stored coefficients and runs line
+searches along the stored directions. On the simulation, after a drift of
+1.3 steps in x, one step in the mirror and two in the delay, this took 59
+points instead of 205. Axes may get their own step (`[t.par_x, 0.02]`); axes
+the stored run did not have are searched on their own. `explore=` works
+with a prior too.
+
+## On the beamline
+
+For the THz chamber with the cube (`xrd.thc`): the 6" parabola in the cube
+collimates (`inc_*`), the 2" parabola in the chamber focuses onto the EO
+crystal (`x` along the collimated beam, `z` along the focused one, tilts
+`rx`, `ry`, `rz`). The signal is the EOS weighted difference, scanned with
+its own counter (bs shots, without the DAQ):
+
+```python
+t = xrd.thc
+s = t.eos.weighted_diff.scans.optimize(
+    [t.x, 0.02], [t.z, 0.05], [t.ry, 0.02], [t.rz, 0.02],
+    [t.inc_ry, 0.005], [t.inc_rz, 0.005],
+    [las.delay_eos, 50e-15],
+    exposure_def=200,                  # bs shots per point
+    follow={las.delay_eos: "calibrate"},
+    settling_time=0.2, budget="20min", check=10,
 )
 ```
 
 The steps here are placeholders: choose them so that one step changes the
 signal by roughly 10 % near the optimum. Too small, and the curvature drowns in
-the noise. Too large, and the probe already leaves the peak.
+the noise. Too large, and the probe already leaves the peak. The optimiser
+maximises: on a negative EO peak, feed it the negated signal.

@@ -235,3 +235,110 @@ def test_build_without_start_does_not_run(sim):
     s = Scans().optimize([t.par_x, 0.03], exposure_def=0.05, feedback=t.signal, start_immediately=False, plot=False)
     assert s.next_step == 0 and len(s._values_todo) == 3 + 2  # the probe
     assert t.par_x.get_current_value() == 0.0
+
+
+# -- explore, stored state, prior --------------------------------------------
+
+
+def _ridge(x):
+    # a peak at (1, -1) steps, steep along x0 + x1, flat along x0 - x1
+    a, b = x[0] - 1 + x[1] + 1, x[0] - 1 - (x[1] + 1)
+    return math.exp(-(a**2) / 2 - b**2 / 50)
+
+
+def test_explore_maps_the_flat_direction_further_and_stops():
+    opt = Optimizer([0, 0], [1, 1], [(-12, 12), (-12, 12)], verbose=False, explore=True, seed=0)
+    drive(opt, _ridge, 0.005)
+    assert opt.finished and opt.phase[-1] == "best"
+    assert opt.explore_result.startswith("mapped")
+    U = opt._U[[p == "explore" for p in opt.phase]]
+    assert len(U) >= 10
+    flat = np.ptp(U @ np.array([1, -1]) / math.sqrt(2))
+    steep = np.ptp(U @ np.array([1, 1]) / math.sqrt(2))
+    assert flat > 1.5 * steep
+    # the map: along the ridge, 5 steps out, the model knows the signal
+    mu, sd = opt.predict({"axis0": 1 + 3.5, "axis1": -1 - 3.5})
+    assert mu == pytest.approx(_ridge([4.5, -4.5]), abs=0.1) and sd < 0.1
+
+
+def test_state_round_trip_through_json():
+    import json
+
+    opt = Optimizer([0, 0], [1, 1], [(-12, 12), (-12, 12)], names=["a.x", "a.y"], verbose=False, explore=True)
+    drive(opt, _ridge, 0.005)
+    loaded = Optimizer.from_state(json.loads(json.dumps(opt.state())))
+    assert loaded.finished and not len(loaded.plan(10))
+    assert loaded.best() == pytest.approx(opt.best())
+    assert loaded.n_points == opt.n_points and loaded.phase == opt.phase
+    for pos in ({"x": 2.0}, {"a.x": -1.0, "a.y": 3.0}, [0.5, 0.5]):
+        assert loaded.predict(pos) == pytest.approx(opt.predict(pos), rel=1e-3, abs=1e-3)
+    rows = loaded.points(above=0.9)
+    assert rows and all(r["value"] > 0.9 for r in rows) and rows[0]["value"] == max(loaded.y)
+    near = loaded.points(near={"x": 5.0}, n=3)
+    assert abs(near[0]["a.x"] - 5.0) <= abs(near[-1]["a.x"] - 5.0)
+    assert "explore" in loaded.summary()
+    assert len(loaded.landscape().axes) >= 4
+
+
+def test_prior_reoptimises_quickly_after_drift(sim):
+    import json
+
+    model = sim.thz_focus.truth
+    full = thz_optimizer(calibrate=[5])
+    n_full = drive(full, lambda x: float(model(*x)), 0.01)
+    prior = json.loads(json.dumps(full.state()))
+    best = full.absolute(full.best_u)
+    drift = np.array([0.04, 0, 0, 0.05, 0, 0.15])  # alignment and time zero moved
+
+    def f(x):
+        return float(model(*(np.asarray(x) - drift)))
+
+    bounds = np.column_stack([best - 10 * STEPS, best + 10 * STEPS])
+    quick = Optimizer(best, STEPS, bounds, names=NAMES, calibrate=[5], prior=prior, verbose=False, check=0)
+    n = drive(quick, f, 0.01)
+    assert n < n_full / 2
+    assert f(quick.absolute(quick.best_u)) > 0.95 > f(best)
+    # the stored coefficients are used, the delay follows from the start
+    assert quick.follow_coefficients["delay"]["par_x"] == pytest.approx(full.follow_coefficients["delay"]["par_x"])
+    assert quick.state()["mode"] == "quick"
+
+
+def test_parse_setup_takes_the_step_from_the_prior(sim):
+    t = sim.thz_focus
+    prior = {"axes": ["sim.thz_focus.par_x"], "steps": [0.07]}
+    setup = parse_setup([[t.par_x], [t.delay, 0.1]], prior=prior)
+    assert setup.steps == pytest.approx([0.07, 0.1])
+    with pytest.raises(ValueError, match="no step"):
+        parse_setup([[t.delay]], prior=prior)
+
+
+def test_scan_explores_stores_and_reloads(sim, tmp_path):
+    t = _quiet(sim)
+    s = Scans().optimize(
+        [t.par_x, 0.03], [t.mir_rz, 0.05],
+        exposure_def=0.05, feedback=t.signal, explore=True, max_points=40,
+        settling_time=0.01, plot=False, description="map test",
+    )
+    path = s.optimizer.state_file
+    assert path is not None and path.exists() and path.name.endswith(".explore.json")
+    assert s.scan_info["scan_parameters"]["optimize"]["state_file"] == str(path)
+    r = Scans().load_optimization(path, adjustables=[t.par_x, t.mir_rz])
+    assert r.strategy.n_points == s.optimizer.strategy.n_points
+    assert "map test" in repr(r)
+    # also from the run's scan_info (what a DAQ run keeps)
+    r2 = optimize.load({"scan_parameters": s.scan_info["scan_parameters"]})
+    assert r2.best() == pytest.approx(r.best())
+    top = r.points(n=1)[0]
+    r.move_to(top)
+    assert t.par_x.get_current_value() == pytest.approx(top["sim.thz_focus.par_x"])
+    r.move_to({"par_x": 0.01})
+    assert t.par_x.get_current_value() == pytest.approx(0.01)
+    assert t.mir_rz.get_current_value() == pytest.approx(r.best()["sim.thz_focus.mir_rz"])
+    # a quick re-optimisation from the file, steps from it
+    q = Scans().optimize(
+        [t.par_x], [t.mir_rz], exposure_def=0.05, feedback=t.signal, prior=str(path),
+        check=0, settling_time=0.01, plot=False, state_file=None,
+    )
+    assert q.optimizer.state_file is None
+    assert q.optimizer.strategy.steps == pytest.approx([0.03, 0.05])
+    assert q.optimizer.strategy.n_points < 40

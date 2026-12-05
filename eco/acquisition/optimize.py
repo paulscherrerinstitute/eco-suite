@@ -48,6 +48,7 @@ adjustables that are never searched: ``follower = start + sum(coefficient *
 """
 
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -87,7 +88,42 @@ def _name(adj):
         return getattr(adj, "name", None) or repr(adj)
 
 
-def parse_setup(axes, follow=None, limits=10):
+def _match_name(name, names):
+    """Index of `name` in `names`: the same name, else the only one that
+    ends the same way ("x" for "xrd.thc.x", or a name stored under a
+    shorter or longer path), else the only one with the same last part;
+    None if there is no unique match."""
+    names = [str(n) for n in names]
+    name = str(name)
+    if name in names:
+        return names.index(name)
+    hits = [k for k, other in enumerate(names) if other.endswith("." + name) or name.endswith("." + other)]
+    if len(hits) != 1:
+        last = name.split(".")[-1]
+        hits = [k for k, other in enumerate(names) if other.split(".")[-1] == last]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _match_key(name, mapping):
+    """The key of `mapping` that `name` matches (see _match_name), or None."""
+    keys = list(mapping)
+    k = _match_name(name, keys)
+    return None if k is None else keys[k]
+
+
+def _nearest_order(points, start):
+    """`points` in an order that keeps the moves short (nearest neighbour
+    from `start`, in steps)."""
+    left = list(points)
+    out, here = [], np.asarray(start, float)
+    while left:
+        k = int(np.argmin([np.linalg.norm(p - here) for p in left]))
+        here = left.pop(k)
+        out.append(here)
+    return out
+
+
+def parse_setup(axes, follow=None, limits=10, prior=None):
     """Adjustables, start values, steps, bounds and followers from
     ``Scans.optimize``'s arguments (reads the current values)."""
     from eco.elements.protocols import resolve_lazy
@@ -97,11 +133,20 @@ def parse_setup(axes, follow=None, limits=10):
     adjustables, steps, bounds = [], [], []
     n = len(axes)
     limits = np.broadcast_to(np.asarray(limits, float), (n,))
+    prior_steps = dict(zip(prior.get("axes", []), prior.get("steps", []))) if prior else {}
     for spec, lim in zip(axes, limits):
-        spec = list(spec)
-        if len(spec) not in (2, 3, 4):
+        spec = list(spec) if isinstance(spec, (list, tuple)) else [spec]
+        if len(spec) not in (1, 2, 3, 4):
             raise ValueError(f"optimize: axis {spec!r}: [adjustable, step] or [adjustable, step, (low, high)]")
         adj = resolve_lazy(spec[0])
+        if len(spec) == 1 or spec[1] is None:
+            key = _match_key(_name(adj), prior_steps)
+            if key is None:
+                raise ValueError(
+                    f"optimize: {_name(adj)}: no step given"
+                    + (" and the prior does not know this axis" if prior else " (give [adjustable, step])")
+                )
+            spec = [spec[0], prior_steps[key]] + spec[2:]
         step = float(spec[1])
         if not step > 0:
             raise ValueError(f"optimize: {_name(adj)}: step must be > 0")
@@ -246,8 +291,10 @@ class GaussianProcess:
         return mu, np.sqrt(var)
 
     @classmethod
-    def fitted(cls, X, y, yerr, lengths):
-        """The best of a few overall scalings of `lengths`, by likelihood."""
+    def fitted(cls, X, y, yerr, lengths, per_axis=False):
+        """The best of a few overall scalings of `lengths`, by likelihood;
+        with `per_axis` then each length on its own as well (two rounds), so
+        a flat axis gets a long length and a steep one a short one."""
         best = None
         for f in (0.5, 0.7, 1.0, 1.4, 2.0, 3.0):
             try:
@@ -257,7 +304,47 @@ class GaussianProcess:
             ll = gp.log_likelihood()
             if best is None or ll > best[0]:
                 best = (ll, gp)
-        return None if best is None else best[1]
+        if best is None or not per_axis:
+            return None if best is None else best[1]
+        ll, gp = best
+        L = gp.lengths.copy()
+        for _ in range(2):
+            for i in range(len(L)):
+                for f in (0.5, 0.7, 1.4, 2.0):
+                    L2 = L.copy()
+                    L2[i] = float(np.clip(L2[i] * f, 0.3, 60.0))
+                    try:
+                        g = cls(X, y, yerr, L2)
+                    except np.linalg.LinAlgError:
+                        continue
+                    if g.log_likelihood() > ll:
+                        ll, gp, L = g.log_likelihood(), g, L2
+        return gp
+
+    def pick_uncertain(self, Xs, n, noise2):
+        """Indices of up to `n` of the points `Xs` that together reduce the
+        model's uncertainty most: one at a time the most uncertain, then
+        the others' uncertainty as if it had been measured (with noise
+        `noise2`; the GP's variance does not depend on the values). Returns
+        (indices, sd of all `Xs` before)."""
+        Xs = np.atleast_2d(np.asarray(Xs, float))
+        Ks = self._k(Xs, self.X)
+        V = np.linalg.solve(self.L, Ks.T)
+        var = np.clip(self.amp2 - (V**2).sum(0), 0, None)
+        sd0 = np.sqrt(var)
+        picks, conds = [], []
+        for _ in range(min(int(n), len(Xs))):
+            k = int(np.argmax(var))
+            if not var[k] > 0:
+                break
+            picks.append(k)
+            c = self._k(Xs, Xs[k : k + 1])[:, 0] - V.T @ V[:, k]
+            for cp, den in conds:
+                c = c - cp * cp[k] / den
+            den = var[k] + noise2
+            conds.append((c, den))
+            var = np.clip(var - c**2 / den, 0, None)
+        return picks, sd0
 
 
 # --------------------------------------------------------------------------
@@ -285,13 +372,27 @@ class Optimizer:
     def __init__(
         self, start, steps, bounds, names=None, followers=(), calibrate=(),
         exposure=1, repeats=3, pairs=True, max_step=4.0, cycles=4, check=5,
-        restarts=1, seed=0, verbose=True,
+        restarts=1, seed=0, verbose=True, follower_names=None,
+        explore=False, explore_level=0.3, explore_tol=0.1, explore_batch=5,
+        prior=None,
     ):
         self.start = np.asarray(start, float)
         self.steps = np.asarray(steps, float)
         self.n = len(self.start)
         self.names = list(names) if names else [f"axis{i}" for i in range(self.n)]
-        bounds = np.asarray(bounds, float).reshape(self.n, 2)
+        self.follower_names = (
+            list(follower_names) if follower_names else [f"follower{i}" for i in range(len(followers))]
+        )
+        self.explore = bool(explore)
+        self.explore_level = float(explore_level)
+        self.explore_tol = float(explore_tol)
+        self.explore_batch = max(int(explore_batch), 1)
+        self.explore_result = None
+        self.prior = prior
+        self._quick_mode = False
+        self._model_gp = None  # (n_points, GaussianProcess) for predict/landscape
+        self.bounds = np.asarray(bounds, float).reshape(self.n, 2)
+        bounds = self.bounds
         self.ubounds = (bounds - self.start[:, None]) / self.steps[:, None]  # in steps
         self.followers = list(followers)
         self.calibrate = list(calibrate)
@@ -439,7 +540,7 @@ class Optimizer:
         u = np.array(u, float)
         if self.cal is not None:
             c, D, F = self.cal["center"], self.cal["D"], self.cal["F"]
-            u[D] = c[D] - self.cal["Hinv"] @ (self.cal["gD"] + self.cal["HDF"] @ (u[F] - c[F]))
+            u[D] = c[D] + self.cal["K"] @ (u[F] - c[F])
         return u
 
     def clip(self, u):
@@ -484,6 +585,8 @@ class Optimizer:
     def _refit(self, center, calibrate=False):
         """Quadratic model around `center`, directions, and with `calibrate`
         (probes only: centred, structured data) the calibration if possible."""
+        if self._quick_mode:
+            return  # the prior's model is kept while it is being used
         ok = self._ok()
         dims = self.free if self.cal is not None else list(range(self.n))
         if self.cal is not None:
@@ -534,12 +637,12 @@ class Optimizer:
                 + f" not near its best yet ({np.abs(offset).max():.1f} steps away); calibrating later"
             )
             return
-        self.cal = dict(
-            center=center.copy(), D=np.array(self.calibrate), F=np.array([dims[k] for k in F]),
-            gD=m["g"][D], HDF=H[np.ix_(D, F)], Hinv=Hinv,
-        )
-        self.free = [dims[k] for k in F]
         K = -Hinv @ H[np.ix_(D, F)]  # steps per step
+        # u_D = c_D + K (u_F - c_F), c_D: the calibrated axes' best at the centre
+        c = center.copy()
+        c[self.calibrate] = center[self.calibrate] + offset
+        self.cal = dict(center=c, D=np.array(self.calibrate), F=np.array([dims[k] for k in F]), K=K)
+        self.free = [dims[k] for k in F]
         self.follow_coefficients = {}
         for a, d in enumerate(self.calibrate):
             coefs = {self.names[f]: float(K[a, b] * self.steps[d] / self.steps[f]) for b, f in enumerate(self.free)}
@@ -586,24 +689,243 @@ class Optimizer:
 
     # -- the algorithm -------------------------------------------------------------
     def _algorithm(self):
-        center = np.zeros(self.n)
-        for _ in range(self.restarts + 1):
-            yield from self._probe(center)
-            center, _ = yield from self._local(center, self.best_y)
-            yield from self._probe(center, final=True)
-            if self.cal is not None and self._calibrated_late:
-                center, _ = yield from self._local(center, self.best_y, cycles=1)
-            found = yield from self._check(center)
-            if found is None:
+        self._restarts_left = self.restarts
+        if self.prior is not None:
+            center = yield from self._quick()
+            optimise = False  # the prior's model already did that
+        else:
+            center = np.zeros(self.n)
+            optimise = True
+        while True:
+            if optimise:
+                yield from self._probe(center)
+                center, _ = yield from self._local(center, self.best_y)
+                yield from self._probe(center, final=True)
+                if self.cal is not None and self._calibrated_late:
+                    center, _ = yield from self._local(center, self.best_y, cycles=1)
+            found = yield from (self._explore(center) if self.explore else self._check(center))
+            if found is None or self._restarts_left <= 0:
                 break
+            self._restarts_left -= 1
             self._say(f"better maximum found ({found[1]:.4g}): optimising from there")
             center = self.clip(found[0])
             self.best_u, self.best_y = center.copy(), found[1]
+            optimise = True
         yield from self._measure([self.best_u] * self.repeats, "best")
         ys = self.y[[i for i, ph in enumerate(self.phase) if ph == "best"]][-self.repeats :]
         ys = ys[np.isfinite(ys)]
         if len(ys):
             self._say(f"best point measured {len(ys)}x: {np.mean(ys):.4g} +- {np.std(ys):.2g}")
+        self._store()
+
+    # -- quick: from a stored model ------------------------------------------------
+    def _quick(self):
+        """With a `prior` (a stored optimisation or map): no probe of all
+        pairs. The centre is measured (noise), the calibrated axes are
+        searched alone (time zero may have moved) and then follow with the
+        stored coefficients, and line searches run along the stored
+        directions. Returns the centre reached."""
+        self._quick_mode = True
+        self._apply_prior_model()
+        center = np.zeros(self.n)
+        ys = yield from self._measure([center] * self.repeats, "probe")
+        self._update_sigma()
+        ys = ys[np.isfinite(ys)]
+        self.best_u = center.copy()
+        self.best_y = float(np.mean(ys)) if len(ys) else -math.inf
+        if self.calibrate:
+            for d in self.calibrate:
+                center, f = yield from self._line(center, self.best_y, np.eye(self.n)[d])
+                if f > self.best_y:
+                    self.best_u, self.best_y = center.copy(), f
+            K = self._prior_follow_matrix()
+            if K is None:
+                self._say("the stored model has no follow coefficients for "
+                          + ", ".join(self.names[i] for i in self.calibrate)
+                          + "; searched as free axes")
+                for d in self.calibrate:
+                    self.directions.append((np.eye(self.n)[d], 0.0))
+                self.calibrate = []
+            else:
+                self._set_calibration(center, K)
+                self.best_u = self.complete(self.best_u)
+                terms = "; ".join(
+                    f"d({d}) = " + " ".join(f"{c:+.4g}*d({n})" for n, c in coefs.items())
+                    for d, coefs in self.follow_coefficients.items()
+                )
+                self._say(f"follows with the stored coefficients: {terms}")
+        center, _ = yield from self._local(center, self.best_y, newton=False)
+        self._quick_mode = False
+        self._store()
+        return center
+
+    def _set_calibration(self, center, K):
+        """The calibrated axes follow the free ones: u_D = c_D + K (u_F - c_F)
+        around `center` (its calibrated axes at their best)."""
+        D = list(self.calibrate)
+        F = [i for i in range(self.n) if i not in D]
+        self.cal = dict(center=np.array(center, float), D=np.array(D), F=np.array(F), K=np.asarray(K, float))
+        self.free = F
+        self.follow_coefficients = {
+            self.names[d]: {self.names[f]: float(K[a, b] * self.steps[d] / self.steps[f]) for b, f in enumerate(F)}
+            for a, d in enumerate(D)
+        }
+
+    def _prior_follow_matrix(self):
+        """K (steps per step) for the calibrated axes from the prior's
+        follow coefficients (axis units), None if it has none for them."""
+        coefs = self.prior.get("follow_coefficients") or {}
+        D = list(self.calibrate)
+        F = [i for i in range(self.n) if i not in D]
+        K = np.zeros((len(D), len(F)))
+        for a, d in enumerate(D):
+            key = _match_key(self.names[d], coefs)
+            if key is None:
+                return None
+            row = coefs[key]
+            for b, f in enumerate(F):
+                k2 = _match_key(self.names[f], row)
+                if k2 is not None:
+                    K[a, b] = float(row[k2]) * self.steps[f] / self.steps[d]
+        return K
+
+    def _apply_prior_model(self):
+        """Directions (axis units, so other steps work) and GP lengths of
+        the prior, on these axes; axes it does not know get their own
+        direction."""
+        p = self.prior
+        free = [i for i in range(self.n) if i not in self.calibrate]
+        dirs = []
+        for d in p.get("directions") or []:
+            v = np.zeros(self.n)
+            for name, comp in (d.get("components") or {}).items():
+                i = _match_name(name, self.names)
+                if i is not None and i in free:
+                    v[i] = float(comp) / self.steps[i]
+            norm = float(np.linalg.norm(v))
+            if norm > 1e-12:
+                dirs.append((v / norm, float(d.get("curvature_per_step2", 0.0)) / norm**2))
+        for i in free:
+            if all(abs(v[i]) < 1e-9 for v, _ in dirs):
+                dirs.append((np.eye(self.n)[i], 0.0))
+        dirs.sort(key=lambda d: -abs(d[1]))
+        self.directions = dirs
+        self.newton = None
+        lengths = p.get("lengths") or {}
+        for i, name in enumerate(self.names):
+            key = _match_key(name, lengths)
+            if key is not None and lengths[key]:
+                self._L[i] = float(lengths[key]) / self.steps[i]
+
+    # -- explore: map the region around the optimum ------------------------------
+    def _explore_extents(self, base):
+        """Half-width of the region along each direction (steps): as far as
+        the quadratic model keeps the signal above `explore_level` of the
+        peak (above `base`), so flat directions reach far and steep ones
+        not."""
+        peak = max((self.best_y or 0.0) - base, self.sigma)
+        out = []
+        for v, lam in self.directions:
+            if lam < 0:
+                out.append(math.sqrt(2 * (1 - self.explore_level) * peak / -lam))
+            else:
+                out.append(2 * self.max_step)  # flat or convex: no idea yet
+        return np.clip(np.array(out), 1.0, 20.0)
+
+    def _region_candidates(self, center, half_widths, n=3000):
+        """Random points in the ellipsoid with these half-widths along the
+        directions around `center` (calibrated axes follow), and whether
+        the ellipsoid already covers the limits on every free axis."""
+        V = np.array([v for v, _ in self.directions])  # (k, n)
+        k = len(V)
+        g = self.rng.normal(size=(n, k))
+        g /= np.linalg.norm(g, axis=1, keepdims=True)
+        r = self.rng.random(n) ** (1.0 / k)
+        T = g * r[:, None] * half_widths
+        C = np.array([self.clip(center + t @ V) for t in T])
+        reach = np.sqrt(((half_widths[:, None] * V) ** 2).sum(0))  # per axis
+        lo, hi = self.ubounds[:, 0], self.ubounds[:, 1]
+        covered = all(center[i] - reach[i] <= lo[i] and center[i] + reach[i] >= hi[i] for i in self.free)
+        return C, covered
+
+    def _explore_gp(self, ok):
+        """The GP for exploring: lengths per axis fitted (by likelihood) when
+        the data has grown by a quarter since the last fit, reused between
+        (fitting them is the expensive part)."""
+        X, y = self._U[ok], self.y[ok]
+        yerr = np.maximum(self.yerr[ok], 0.3 * self.sigma)
+        last = getattr(self, "_explore_fit", None)
+        if last is not None and len(y) < 1.25 * last[0]:
+            try:
+                return GaussianProcess(X, y, yerr, last[1])
+            except np.linalg.LinAlgError:
+                pass
+        gp = GaussianProcess.fitted(X, y, yerr, self.lengths() if last is None else last[1], per_axis=True)
+        if gp is not None:
+            self._explore_fit = (len(y), gp.lengths.copy())
+            self.gp_lengths = gp.lengths.copy()
+        return gp
+
+    def _explore(self, center):
+        """Map the signal around the optimum: in a region shaped by the
+        directions' curvature, batches where the model (GP through all
+        points) is most uncertain, among points where it still allows a
+        signal above `explore_level`; the region widens once it is mapped to
+        `explore_tol` of the signal, until it covers the limits. Ends with
+        the budget, or when everything is mapped. Returns (u, value) of a
+        clearly better maximum (another local optimisation there), or None."""
+        if not self.directions:
+            self.directions = [(np.eye(self.n)[i], 0.0) for i in self.free]
+        center = self.clip(center)
+        scale, n_batches = 1.0, 0
+        best_before = self.best_y
+        self._say("explore: mapping around the optimum (ends with the budget or when mapped)")
+        while True:
+            ok = self._ok()
+            if ok.sum() < 5:
+                return None
+            gp = self._explore_gp(ok)
+            if gp is None:
+                return None
+            base = float(np.percentile(self.y[ok], 2))
+            span = max(self.best_y - base, 3 * self.sigma)
+            level = base + self.explore_level * (self.best_y - base)
+            C, covered = self._region_candidates(center, scale * self._explore_extents(base))
+            mu, sd = gp.predict(C)
+            relevant = mu + 2 * sd >= level
+            largest = float(sd[relevant].max()) if relevant.any() else 0.0
+            if largest < self.explore_tol * span:
+                if covered or scale >= 8:
+                    self.explore_result = (
+                        f"mapped: within the {'limits' if covered else 'region'} the model's uncertainty is "
+                        f"below {self.explore_tol:.0%} of the signal wherever it allows more than "
+                        f"{self.explore_level:.0%} of the peak"
+                    )
+                    self._say(f"explore: {self.explore_result}")
+                    self._store()
+                    return None
+                scale *= 1.6
+                self._say(f"explore: region mapped ({self.n_points} points); widening it to {scale:.2g}x")
+                continue
+            idx = np.flatnonzero(relevant)
+            picks, _ = gp.pick_uncertain(C[idx], self.explore_batch, self.sigma**2)
+            pts = _nearest_order([C[idx[k]] for k in picks], self._U[-1] if len(self._U) else center)
+            ys = yield from self._measure(pts, "explore")
+            n_batches += 1
+            for p, y in zip(pts, ys):
+                if not np.isfinite(y) or not y > self.best_y:
+                    continue
+                if y > best_before + 3 * self.sigma and self._restarts_left > 0:
+                    self.explore_result = f"found a better point ({y:.4g} > {best_before:.4g})"
+                    self._store()
+                    return self.clip(p), float(y)
+                self.best_u, self.best_y = self.clip(p), float(y)
+            if n_batches % 4 == 0:
+                self._say(
+                    f"explore: {self.n_points} points, largest uncertainty {largest / span:.0%} of the signal, "
+                    f"region {scale:.2g}x, best {self.best_y:.4g}"
+                )
+            self._store()
 
     def _probe(self, center, final=False):
         was_calibrated = self.cal is not None
@@ -803,14 +1125,19 @@ class Optimizer:
         return None
 
     # -- results -------------------------------------------------------------------
+    @property
+    def all_names(self):
+        """Axis names, then follower names: the scan's adjustables."""
+        return self.names + self.follower_names
+
     def best(self):
         """{axis or follower name: value} of the best point."""
-        values = self.absolute(self.best_u)
-        names = self.names + [f"follower{i}" for i in range(len(self.followers))]
-        return dict(zip(names, map(float, values)))
+        return dict(zip(self.all_names, map(float, self.absolute(self.best_u))))
 
     def parameters(self):
-        """What is stored in the scan (scan_parameters["optimize"])."""
+        """What is stored in the scan (scan_parameters["optimize"]): the
+        summary values, and under "state" all data and the model (what
+        ``load`` and ``prior=`` read)."""
         out = {
             "axes": self.names,
             "start": self.start.tolist(),
@@ -821,13 +1148,217 @@ class Optimizer:
             "phases": list(self.phase),
             "check": self.check_result,
         }
+        if self.explore:
+            out["explore"] = self.explore_result
         if self.directions:
             out["directions"] = [
                 {"curvature_per_step2": lam, "components": comps} for _, lam, comps in self.eigen_axes()
             ]
         if self.cal is not None:
             out["follow_coefficients"] = self.follow_coefficients
+        out["state"] = self.state()
         return out
+
+    STATE_KIND = "eco.optimize"
+    STATE_VERSION = 1
+
+    def state(self):
+        """Everything needed to rebuild this optimisation without the
+        hardware (``from_state``): settings, every point in axis units, and
+        the model (directions, calibration, lengths). JSON-able."""
+        def floats(a):
+            return [float(v) for v in np.ravel(a)]
+
+        return {
+            "kind": self.STATE_KIND,
+            "version": self.STATE_VERSION,
+            "mode": "explore" if self.explore else ("quick" if self.prior is not None else "optimize"),
+            "axes": list(self.names),
+            "followers": [
+                {"name": name, "start": float(f0), "coefficients": floats(coef), "limits": floats(lim)}
+                for name, (f0, coef, lim) in zip(self.follower_names, self.followers)
+            ],
+            "start": floats(self.start),
+            "steps": floats(self.steps),
+            "bounds": [floats(b) for b in self.bounds],
+            "calibrate": [self.names[i] for i in self.calibrate],
+            "calibration": None if self.cal is None else {
+                "center": floats(self.cal["center"]),
+                "D": [int(i) for i in self.cal["D"]],
+                "F": [int(i) for i in self.cal["F"]],
+                "K": [floats(r) for r in np.atleast_2d(self.cal["K"])],
+            },
+            "follow_coefficients": getattr(self, "follow_coefficients", None) if self.cal is not None else None,
+            "directions": [
+                {"vector": floats(v), "curvature_per_step2": float(lam), "components": comps}
+                for v, lam, comps in self.eigen_axes()
+            ],
+            # GP lengths in axis units: the scale on which the signal changes
+            "lengths": {n: float(l * st) for n, l, st in zip(self.names, self.lengths(), self.steps)},
+            # the map's own lengths (per axis, fitted), in axis units
+            "map_lengths": None if getattr(self, "gp_lengths", None) is None else {
+                n: float(l * st) for n, l, st in zip(self.names, self.gp_lengths, self.steps)
+            },
+            "settings": {
+                "exposure": self.exposure_base, "repeats": self.repeats, "pairs": self.pairs,
+                "max_step": self.max_step, "cycles": self.cycles, "check": self.check,
+                "restarts": self.restarts, "explore_level": self.explore_level,
+                "explore_tol": self.explore_tol,
+            },
+            "best": self.best(),
+            "best_value": None if self.best_y is None else float(self.best_y),
+            "noise": float(self.sigma),
+            "check": self.check_result,
+            "explore": self.explore_result,
+            "points": {
+                "x": [floats(self.absolute(u, complete=False)) for u in self._U],
+                "y": floats(self.y),
+                "yerr": floats(self.yerr),
+                "phase": list(self.phase),
+            },
+        }
+
+    @classmethod
+    def from_state(cls, state):
+        """An ``Optimizer`` with the data and model of `state` (``state()``,
+        e.g. from a stored file), finished: for ``summary``, ``landscape``,
+        ``predict``, ``points`` and as a ``prior``."""
+        st = state
+        followers = [
+            (f["start"], np.asarray(f["coefficients"], float), tuple(f["limits"])) for f in st.get("followers", [])
+        ]
+        settings = st.get("settings", {})
+        names = st["axes"]
+        opt = cls(
+            st["start"], st["steps"], st["bounds"], names=names, followers=followers,
+            follower_names=[f["name"] for f in st.get("followers", [])],
+            calibrate=[names.index(n) for n in st.get("calibrate", []) if n in names],
+            exposure=settings.get("exposure", 1), repeats=settings.get("repeats", 3),
+            pairs=settings.get("pairs", True), max_step=settings.get("max_step", 4.0),
+            cycles=settings.get("cycles", 4), check=0, restarts=0, verbose=False,
+            explore=st.get("mode") == "explore", explore_level=settings.get("explore_level", 0.3),
+            explore_tol=settings.get("explore_tol", 0.1),
+        )
+        opt._queue, opt._batch, opt._finished = [], [], True
+        pts = st.get("points", {})
+        X = np.asarray(pts.get("x", []), float).reshape(-1, opt.ndim)
+        opt._U = (X[:, : opt.n] - opt.start) / opt.steps if len(X) else np.zeros((0, opt.n))
+        opt.y = np.asarray(pts.get("y", []), float)
+        opt.yerr = np.asarray(pts.get("yerr", []), float)
+        opt.phase = list(pts.get("phase", []))
+        opt.sigma = float(st.get("noise") or 0.0)
+        cal = st.get("calibration")
+        if cal:
+            opt.cal = {k: np.asarray(cal[k], float if k in ("center", "K") else int) for k in ("center", "D", "F", "K")}
+            opt.free = [int(i) for i in cal["F"]]
+            opt.follow_coefficients = st.get("follow_coefficients") or {}
+        opt.directions = [(np.asarray(d["vector"], float), float(d["curvature_per_step2"])) for d in st.get("directions", [])]
+        for i, name in enumerate(names):
+            length = (st.get("lengths") or {}).get(name)
+            if length:
+                opt._L[i] = float(length) / opt.steps[i]
+        map_lengths = st.get("map_lengths")
+        if map_lengths and all(n in map_lengths for n in names):
+            opt.gp_lengths = np.array([float(map_lengths[n]) / st_ for n, st_ in zip(names, opt.steps)])
+        best = st.get("best") or {}
+        opt.best_u = opt.position_u({k: v for k, v in best.items() if k in names}) if best else np.zeros(opt.n)
+        opt.best_y = st.get("best_value")
+        opt.check_result = st.get("check")
+        opt.explore_result = st.get("explore")
+        return opt
+
+    # -- positions, model and the measured points ---------------------------------
+    _POINT_KEYS = ("value", "error", "phase", "point")
+
+    def axis_index(self, key):
+        """Index of an axis given by its name (full, or its last parts) or
+        by the adjustable itself."""
+        name = key if isinstance(key, str) else _name(key)
+        i = _match_name(name, self.names)
+        if i is None:
+            raise KeyError(f"{name!r} is not one of the axes {self.names}")
+        return i
+
+    def position_u(self, position):
+        """`position` in steps from the start: a point number, a dict
+        {axis: value} (axes left out are at the best point; calibrated axes
+        follow unless given), or values per axis (followers after them are
+        ignored)."""
+        if isinstance(position, (int, np.integer)):
+            return self._U[int(position)].copy()
+        if isinstance(position, dict):
+            u = self.best_u.copy()
+            given = []
+            for key, value in position.items():
+                if key in self._POINT_KEYS:
+                    continue
+                if isinstance(key, str) and _match_name(key, self.names) is None and \
+                        _match_name(key, self.follower_names) is not None:
+                    continue  # a follower moves with the axes
+                i = self.axis_index(key)
+                u[i] = (float(value) - self.start[i]) / self.steps[i]
+                given.append(i)
+            if self.cal is not None and not set(int(d) for d in self.cal["D"]) & set(given):
+                u = self.complete(u)
+            return u
+        x = np.asarray(position, float).ravel()
+        return (x[: self.n] - self.start) / self.steps
+
+    def _positions(self, position):
+        """(array of u, single?) for one position or a list of them: a
+        flat list/array of numbers is one position (values per axis)."""
+        if isinstance(position, (dict, int, np.integer)):
+            return np.atleast_2d(self.position_u(position)), True
+        if np.ndim(position) == 1 and all(isinstance(v, (int, float, np.number)) for v in position):
+            return np.atleast_2d(self.position_u(position)), True
+        return np.array([self.position_u(p) for p in position]), False
+
+    def model_gp(self):
+        """The GP through all points with a length per axis (kept until a
+        point is added): the map ``predict`` and ``landscape`` use."""
+        if self._model_gp is not None and self._model_gp[0] == self.n_points:
+            return self._model_gp[1]
+        ok = self._ok()
+        gp = None
+        if ok.sum() >= 5:
+            start = getattr(self, "gp_lengths", None)
+            gp = GaussianProcess.fitted(
+                self._U[ok], self.y[ok], np.maximum(self.yerr[ok], 0.3 * self.sigma),
+                self.lengths() if start is None else start, per_axis=True,
+            )
+        self._model_gp = (self.n_points, gp)
+        return gp
+
+    def predict(self, position):
+        """(mean, sd) of the signal the model expects at `position` (see
+        ``position_u``; a list of them gives arrays)."""
+        U, single = self._positions(position)
+        gp = self.model_gp()
+        if gp is None:
+            raise ValueError("too few points for a model")
+        mu, sd = gp.predict(U)
+        return (float(mu[0]), float(sd[0])) if single else (mu, sd)
+
+    def points(self, above=None, near=None, phase=None, n=None):
+        """The measured points as dicts {adjustable name: value, ...,
+        "value", "error", "phase", "point"}: by value, highest first, or with
+        `near` ({axis: value}) by distance from it (in steps over the axes
+        given). `above`: only values above it; `phase`: only that phase
+        ("probe", "line", "check", "explore", "best"); `n`: at most n."""
+        rows = []
+        for k, (u, y, e, ph) in enumerate(zip(self._U, self.y, self.yerr, self.phase)):
+            if not np.isfinite(y) or (above is not None and y <= above) or (phase and ph != phase):
+                continue
+            row = dict(zip(self.all_names, map(float, self.absolute(u, complete=False))))
+            row.update(value=float(y), error=float(e), phase=ph, point=k)
+            rows.append(row)
+        if near is not None:
+            idx = [self.axis_index(key) for key in near]
+            target = np.array([(float(v) - self.start[i]) / self.steps[i] for i, v in zip(idx, near.values())])
+            rows.sort(key=lambda r: float(np.linalg.norm(self._U[r["point"]][idx] - target)))
+        else:
+            rows.sort(key=lambda r: -r["value"])
+        return rows[:n] if n else rows
 
     def _store(self):
         cb = getattr(self, "on_update", None)
@@ -835,7 +1366,8 @@ class Optimizer:
             cb()
 
     def summary(self):
-        lines = [f"optimize: {self.n_points} points, best {self.best_y:.4g} (noise {self.sigma:.2g})"]
+        best = "none" if self.best_y is None else f"{self.best_y:.4g}"
+        lines = [f"optimize: {self.n_points} points, best {best} (noise {self.sigma:.2g})"]
         for name, s, b, st in zip(self.names, self.start, self.absolute(self.best_u), self.steps):
             lines.append(f"  {name:30s} {s:+.6g} -> {b:+.6g}  ({(b - s) / st:+.2f} steps)")
         for (f_start, _, _), b in zip(self.followers, self.absolute(self.best_u)[self.n :]):
@@ -850,10 +1382,12 @@ class Optimizer:
                 lines.append(f"    dir{k}: {lam:+.3g}   {comp}")
         if self.check_result:
             lines.append(f"  check: {self.check_result}")
+        if self.explore_result:
+            lines.append(f"  explore: {self.explore_result}")
         return "\n".join(lines)
 
     # -- plots -----------------------------------------------------------------------
-    PHASE_COLORS = {"probe": "C0", "line": "C1", "check": "C3", "best": "C2", "extra": "C7"}
+    PHASE_COLORS = {"probe": "C0", "line": "C1", "check": "C3", "explore": "C4", "best": "C2", "extra": "C7"}
 
     def plot_progress(self, fig):
         """Live plot: signal per point coloured by phase, best so far."""
@@ -870,56 +1404,83 @@ class Optimizer:
         ax.set_ylabel("signal")
         ax.legend(fontsize="small")
 
-    def landscape(self, fig=None, dims=None, resolution=60):
-        """The measured field after the run: signal against the projection on
-        each eigen-direction (all points, by phase), and the GP's mean and
-        uncertainty on the plane of the two strongest directions (or of the
-        two axes `dims`, names or indices) through the best point, all
-        measured points projected onto it. Slices hide maxima off the plane:
-        the uncertainty map says where the data is thin; the points where the
-        check phase still allowed a better maximum are in ``unexplored``."""
+    def landscape(self, fig=None, dims=None, at=None, axes=None, resolution=60):
+        """The measured field: signal of every point against its projection
+        on each eigen-direction (``axes=True``: against each axis, the
+        default for a map), and the model's mean and uncertainty on a plane
+        through the best point (or through `at`, a position as for
+        ``predict``), all measured points projected onto it. The plane: the
+        two strongest directions, or the two axes `dims` (names or indices;
+        for a map by default the two axes on which the signal changes
+        fastest). Slices hide maxima off the plane: the uncertainty map says
+        where the data is thin."""
         import matplotlib.pyplot as plt
 
         fig = fig or plt.figure(figsize=(12, 7))
-        dirs = [v for v, _ in self.directions] or [np.eye(self.n)[i] for i in range(self.n)]
-        nd = len(dirs)
-        gs = fig.add_gridspec(2, max(nd, 2))
-        rel = self._U - self.best_u
-        for k, v in enumerate(dirs):
+        axes = self.explore if axes is None else axes
+        origin = self.best_u if at is None else self.position_u(at)
+        rel = self._U - origin
+        e = np.eye(self.n)
+        if axes or not self.directions:
+            top = [(e[i], self.names[i], i) for i in range(self.n)]
+        else:
+            top = [(v, f"dir{k} (steps)", None) for k, (v, _) in enumerate(self.directions)]
+        gs = fig.add_gridspec(2, max(len(top), 2))
+        for k, (v, label, i) in enumerate(top):
             ax = fig.add_subplot(gs[0, k])
-            proj = rel @ v
+            proj = self.x[:, i] if i is not None else rel @ v
             for ph, col in self.PHASE_COLORS.items():
                 m = np.array([p == ph for p in self.phase], bool)
                 if m.any():
                     ax.plot(proj[m], self.y[m], ".", color=col, ms=4, label=ph)
-            ax.set_xlabel(f"dir{k} (steps)")
+            ax.set_xlabel(label.split(".")[-1] if i is not None else label, fontsize="small")
             if k == 0:
                 ax.set_ylabel("signal")
                 ax.legend(fontsize="x-small")
+        gp = self.model_gp()
+        free = [i for i in range(self.n) if self.cal is None or i not in {int(d) for d in self.cal["D"]}]
+        if dims is None and axes and gp is not None and len(free) >= 2:
+            # the two free axes on which the signal changes fastest (in
+            # steps); calibrated axes follow on the plane
+            dims = sorted(free, key=lambda i: gp.lengths[i])[:2]
         if dims is not None:
-            e = np.eye(self.n)
-            vs = [e[self.names.index(d) if isinstance(d, str) else d] for d in dims]
-            labels = [f"{self.names[int(np.argmax(np.abs(v)))]} (steps)" for v in vs]
+            idx = [self.axis_index(d) if isinstance(d, str) else int(d) for d in dims]
+            vs = [e[i] for i in idx]
+            # in axis units over the measured range (plus a little)
+            grids = []
+            for i in idx:
+                lo, hi = np.nanmin(self._U[:, i]), np.nanmax(self._U[:, i])
+                pad = 0.1 * (hi - lo) + 0.5
+                grids.append(np.linspace(lo - pad, hi + pad, resolution) - origin[i])
+            labels = [self.names[i] for i in idx]
+            to_axis = [lambda t, i=i: self.start[i] + (origin[i] + t) * self.steps[i] for i in idx]
         else:
-            vs = (dirs + [np.eye(self.n)[0]])[:2] if nd >= 2 else [dirs[0], np.eye(self.n)[1 % self.n]]
+            dirs = [v for v, _ in self.directions]
+            vs = (dirs + [e[0]])[:2] if len(dirs) >= 2 else [dirs[0], e[1 % self.n]]
+            span = np.max(np.abs(rel)) if len(rel) else 5.0
+            grids = [np.linspace(-span, span, resolution)] * 2
             labels = ["dir0 (steps)", "dir1 (steps)"]
-        gp = self.gp()
-        span = np.max(np.abs(rel)) if len(rel) else 5.0
-        a = np.linspace(-span, span, resolution)
-        A, B = np.meshgrid(a, a)
-        P = self.best_u + A.ravel()[:, None] * vs[0] + B.ravel()[:, None] * vs[1]
-        P = np.array([self.complete(p) for p in P])
+            to_axis = [lambda t: t, lambda t: t]
+        A, B = np.meshgrid(grids[0], grids[1])
+        P = origin + A.ravel()[:, None] * vs[0] + B.ravel()[:, None] * vs[1]
+        # calibrated axes follow on the plane, unless the plane spans one
+        follow = self.cal is not None
+        if follow and dims is not None and set(idx) & {int(d) for d in self.cal["D"]}:
+            follow = False
+        if follow:
+            P = np.array([self.complete(p) for p in P])
         for col, what in ((0, "mean"), (1, "uncertainty")):
             ax = fig.add_subplot(gs[1, col])
             if gp is not None:
                 mu, sd = gp.predict(P)
                 img = (mu if what == "mean" else sd).reshape(A.shape)
-                pc = ax.pcolormesh(A, B, img, shading="auto")
+                pc = ax.pcolormesh(to_axis[0](A), to_axis[1](B), img, shading="auto")
                 fig.colorbar(pc, ax=ax, label=f"model {what}")
-            ax.scatter(rel @ vs[0], rel @ vs[1], c=self.y, s=8, edgecolors="k", linewidths=0.3)
-            ax.set_xlabel(labels[0])
-            ax.set_ylabel(labels[1])
-            ax.set_title(f"model {what}, plane through the best point", fontsize="small")
+            ax.scatter(to_axis[0](rel @ vs[0]), to_axis[1](rel @ vs[1]), c=self.y, s=8, edgecolors="k", linewidths=0.3)
+            ax.set_xlabel(labels[0], fontsize="small")
+            ax.set_ylabel(labels[1], fontsize="small")
+            where = "the best point" if at is None else "the given point"
+            ax.set_title(f"model {what}, plane through {where}", fontsize="small")
         fig.tight_layout()
         return fig
 
@@ -928,89 +1489,52 @@ class Optimizer:
 # the driver
 
 
-class OptimizeDriver(AdaptiveDriver):
-    """``AdaptiveDriver`` for an ``Optimizer``: points anywhere, nothing
-    learned about motion, the best point measured last (also when a budget
-    ends the scan early), the strategy's state stored in the scan as
-    ``scan_parameters["optimize"]``. After the scan: ``scan.optimizer``."""
+class _Results:
+    """What an optimisation offers afterwards, live (``OptimizeDriver``,
+    ``scan.optimizer``) and loaded from a file (``OptimizeResult``). Needs
+    ``self.strategy`` (an ``Optimizer``) and ``self.adjustables``."""
 
-    def __init__(self, strategy, adjustables, feedback, n_pulses, budget=None, max_points=None, plot=True):
-        steps = list(strategy.steps) + [0.0] * len(strategy.followers)
-        super().__init__(
-            strategy, adjustables, [[a] for a in strategy.absolute(np.zeros(strategy.n))],
-            feedback, n_pulses, budget=budget, max_points=max_points, batch=10**6,
-            motion=None, plot=plot, resolution=[0.1 * s for s in steps], name="optimize",
-        )
-        self.description = "optimize"
-        strategy.on_update = self._store
-        self._final_added = False
-
-    def _on_start(self, scan, **kwargs):
-        super()._on_start(scan, **kwargs)
-        scan.optimizer = self
-        self._store()
-
-    def _store(self):
-        scan = self._scan() if self._scan is not None else None
-        if scan is not None:
-            try:
-                scan.set_scan_parameter("optimize", self.strategy.parameters())
-            except Exception:
-                pass
-
-    def _refill(self, scan):
-        super()._refill(scan)
-        if self._done and not self._final_added and self.strategy.needs_final():
-            self._final_added = True
-            print("optimize: budget used up -- measuring the best point once more and ending there")
-            self._append_steps(scan, self._steps_from_plan(self.strategy.final_plan()))
-
-    def _update_expected(self, scan):
-        # the strategy's own queue, not the (huge) batch size
-        super()._update_expected(scan)
-        queued = len(self.strategy._queue)
-        remaining = self._remaining_points(scan)
-        scan.extra_expected_steps = 0 if self._done else (
-            queued if remaining is None else min(queued, remaining)
-        )
-
-    def _on_end(self, scan, **kwargs):
-        self._store()
-        super()._on_end(scan, **kwargs)
-
-    def _draw(self):
-        try:
-            import matplotlib.pyplot as plt
-
-            if self._fig is None or not plt.fignum_exists(self._fig.number):
-                self._fig = plt.figure(num="optimize")
-            self._fig.clf()
-            self.strategy.plot_progress(self._fig)
-            self._fig.canvas.draw_idle()
-            plt.show(block=False)
-        except Exception as exc:
-            if not getattr(self, "_plot_failed", False):
-                self._plot_failed = True
-                print(f"optimize: plot failed ({type(exc).__name__}: {exc})")
-
-    # -- results ---------------------------------------------------------------
     def best(self):
         """{adjustable name: value} of the best point (axes and followers)."""
-        names = [_name(a) for a in self.adjustables]
-        return dict(zip(names, map(float, self.strategy.absolute(self.strategy.best_u))))
-
-    def move_to_best(self):
-        """Move all adjustables to the best point."""
-        values = self.strategy.absolute(self.strategy.best_u)
-        changers = [a.set_target_value(v) for a, v in zip(self.adjustables, values)]
-        for c in changers:
-            c.wait()
-
-    def landscape(self, **kwargs):
-        return self.strategy.landscape(**kwargs)
+        return self.strategy.best()
 
     def summary(self):
         return self.strategy.summary()
+
+    def landscape(self, **kwargs):
+        """See ``Optimizer.landscape``: dims=, at=, axes=."""
+        return self.strategy.landscape(**kwargs)
+
+    def predict(self, position):
+        """(mean, sd) the model expects at `position`: {axis: value} (others
+        at the best point, the delay following), a point number, values per
+        axis, or a list of these."""
+        return self.strategy.predict(position)
+
+    def points(self, above=None, near=None, phase=None, n=None):
+        """The measured points, best first (see ``Optimizer.points``)."""
+        return self.strategy.points(above=above, near=near, phase=phase, n=n)
+
+    def move_to_best(self):
+        """Move all adjustables to the best point."""
+        self.move_to(self.strategy.best_u, _u=True)
+
+    def move_to(self, position, _u=False):
+        """Move all adjustables (followers along) to `position`: a point
+        number or a row of ``points()``, or {axis: value} (other axes to the
+        best point, calibrated axes following)."""
+        s = self.strategy
+        if _u:
+            values = s.absolute(position)
+        elif isinstance(position, (int, np.integer)):
+            values = s.absolute(s._U[int(position)], complete=False)
+        elif isinstance(position, dict) and "point" in position:
+            values = s.absolute(s._U[int(position["point"])], complete=False)
+        else:
+            values = s.absolute(s.position_u(position), complete=False)
+        changers = [a.set_target_value(float(v)) for a, v in zip(self.adjustables, values)]
+        for c in changers:
+            c.wait()
 
     def virtual_axes(self):
         """The eigen-directions as ``AdjustableVirtual``s over all scan
@@ -1031,3 +1555,226 @@ class OptimizeDriver(AdaptiveDriver):
 
             out.append(AdjustableVirtual(list(self.adjustables), getter, setter, name=f"optimize_dir{k}", unit="steps"))
         return out
+
+    def state(self):
+        """Data and model (see ``Optimizer.state``), e.g. for ``prior=``."""
+        return self.strategy.state()
+
+
+class OptimizeDriver(_Results, AdaptiveDriver):
+    """``AdaptiveDriver`` for an ``Optimizer``: points anywhere, nothing
+    learned about motion, the best point measured last (also when a budget
+    ends the scan early), the strategy's state stored in the scan as
+    ``scan_parameters["optimize"]`` and in a file (`state_file`, "auto": next
+    to the counters' data). After the scan: ``scan.optimizer``."""
+
+    def __init__(self, strategy, adjustables, feedback, n_pulses, budget=None, max_points=None, plot=True,
+                 state_file="auto", description=""):
+        steps = list(strategy.steps) + [0.0] * len(strategy.followers)
+        super().__init__(
+            strategy, adjustables, [[a] for a in strategy.absolute(np.zeros(strategy.n))],
+            feedback, n_pulses, budget=budget, max_points=max_points, batch=10**6,
+            motion=None, plot=plot, resolution=[0.1 * s for s in steps], name="optimize",
+        )
+        self.description = "optimize"
+        self.scan_description = description
+        self.state_file_spec = state_file
+        self.state_file = None
+        strategy.on_update = self._store
+        self._final_added = False
+
+    def _on_start(self, scan, **kwargs):
+        super()._on_start(scan, **kwargs)
+        scan.optimizer = self
+        self.state_file = self._state_path()
+        self._store()
+
+    def _state_path(self):
+        spec = self.state_file_spec
+        if not spec:
+            return None
+        if spec != "auto":
+            return Path(spec)
+        from datetime import datetime
+
+        from eco.acquisition import counters
+
+        directory = counters.DEFAULT_STORAGE_DIR
+        if callable(directory):
+            try:
+                directory = directory()
+            except Exception:
+                directory = "./"
+        mode = self.strategy.state()["mode"]
+        return Path(directory) / f"{datetime.now():%Y-%m-%d_%H:%M:%S}.{mode}.json"
+
+    def _store(self):
+        scan = self._scan() if self._scan is not None else None
+        params = None
+        if scan is not None:
+            try:
+                params = self.strategy.parameters()
+                if self.state_file is not None:
+                    params["state_file"] = str(self.state_file)
+                scan.set_scan_parameter("optimize", params)
+            except Exception:
+                pass
+        if self.state_file is not None:
+            try:
+                write_state(self.state_file, self.strategy.state(), description=self.scan_description)
+            except Exception as exc:
+                if not getattr(self, "_state_failed", False):
+                    self._state_failed = True
+                    print(f"optimize: could not store the state in {self.state_file} ({type(exc).__name__}: {exc})")
+
+    def _refill(self, scan):
+        super()._refill(scan)
+        if self._done and not self._final_added and self.strategy.needs_final():
+            self._final_added = True
+            print("optimize: budget used up -- measuring the best point once more and ending there")
+            self._append_steps(scan, self._steps_from_plan(self.strategy.final_plan()))
+
+    def _update_expected(self, scan):
+        # the strategy's own queue, not the (huge) batch size
+        super()._update_expected(scan)
+        queued = len(self.strategy._queue)
+        remaining = self._remaining_points(scan)
+        scan.extra_expected_steps = 0 if self._done else (
+            queued if remaining is None else min(queued, remaining)
+        )
+
+    def _on_end(self, scan, **kwargs):
+        self._store()
+        super()._on_end(scan, **kwargs)
+        if self.state_file is not None and not getattr(self, "_state_failed", False):
+            print(
+                f"optimize: data and model stored in {self.state_file}\n"
+                f"  later: r = scans.load_optimization('{self.state_file}'); "
+                "r.landscape(), r.predict({...}), r.points(); "
+                f"scans.optimize(..., prior='{self.state_file}') to re-optimise quickly"
+            )
+
+    def _draw(self):
+        try:
+            import matplotlib.pyplot as plt
+
+            if self._fig is None or not plt.fignum_exists(self._fig.number):
+                self._fig = plt.figure(num="optimize")
+            self._fig.clf()
+            self.strategy.plot_progress(self._fig)
+            self._fig.canvas.draw_idle()
+            plt.show(block=False)
+        except Exception as exc:
+            if not getattr(self, "_plot_failed", False):
+                self._plot_failed = True
+                print(f"optimize: plot failed ({type(exc).__name__}: {exc})")
+
+
+# --------------------------------------------------------------------------
+# stored optimisations: files, load, prior
+
+
+def write_state(path, state, description=""):
+    """Write `state` (``Optimizer.state()``) as JSON, group-writable (see
+    eco.utilities.datafiles); replaces the file atomically, so a reader
+    never sees half of it."""
+    import json
+    import os
+
+    from eco.utilities.datafiles import ensure_dir, ensure_group_writable
+
+    path = Path(path)
+    if not path.parent.exists():
+        ensure_dir(path.parent)
+    data = dict(state, description=description)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+    ensure_group_writable(path)
+
+
+def read_state(source):
+    """The state dict from `source`: a state file, a scan_info json (of a
+    DAQ run), a dict (either), an ``OptimizeResult``/driver/scan, or an
+    ``Optimizer``."""
+    import json
+
+    if isinstance(source, Optimizer):
+        return source.state()
+    if hasattr(source, "optimizer") and hasattr(source.optimizer, "strategy"):  # a scan
+        source = source.optimizer
+    if hasattr(source, "strategy") and isinstance(getattr(source, "strategy"), Optimizer):
+        return source.strategy.state()
+    if isinstance(source, (str, Path)):
+        with open(source) as f:
+            source = json.load(f)
+    if not isinstance(source, dict):
+        raise TypeError(f"not an optimisation state: {type(source).__name__}")
+    if source.get("kind") == Optimizer.STATE_KIND:
+        return source
+    params = source.get("scan_parameters", source).get("optimize", source)
+    if isinstance(params, dict) and isinstance(params.get("state"), dict):
+        return params["state"]
+    raise ValueError("no optimisation state in it (an optimize/explore json, or a scan_info with one)")
+
+
+class OptimizeResult(_Results):
+    """An optimisation or map loaded from its file (``load``): summary,
+    landscape, predict, points, best -- and move_to/move_to_best/
+    virtual_axes, for which the adjustables are found by name in the
+    session (or given: ``adjustables=[...]``)."""
+
+    def __init__(self, state, adjustables=None):
+        self.state_dict = state
+        self.strategy = Optimizer.from_state(state)
+        self._adjustables = adjustables
+        self.description = state.get("description", "")
+
+    @property
+    def adjustables(self):
+        if self._adjustables is None:
+            self._adjustables = [_resolve_name(n) for n in self.strategy.all_names]
+        return self._adjustables
+
+    def state(self):
+        return self.state_dict
+
+    def __repr__(self):
+        head = f"{self.state_dict.get('mode', 'optimize')} result"
+        if self.description:
+            head += f" ({self.description})"
+        return head + "\n" + self.summary()
+
+
+def load(source, adjustables=None):
+    """An ``OptimizeResult`` from a stored optimisation or map: its state
+    file (printed at the end of the scan), a DAQ run's scan_info json, or a
+    dict. Also ``Scans.load_optimization``."""
+    return OptimizeResult(read_state(source), adjustables=adjustables)
+
+
+def _resolve_name(name):
+    """The adjustable with this eco name, from the session's namespace."""
+    try:
+        from IPython import get_ipython
+
+        ns = get_ipython().user_ns
+    except Exception:
+        ns = {}
+    import __main__
+
+    parts = name.split(".")
+    for root in (ns, vars(__main__)):
+        if parts[0] in root:
+            obj = root[parts[0]]
+            try:
+                for part in parts[1:]:
+                    obj = getattr(obj, part)
+                return obj
+            except AttributeError:
+                break
+    raise LookupError(
+        f"{name} is not in this session; pass the adjustables: load(..., adjustables=[...]) "
+        "in the order of the stored axes and followers"
+    )

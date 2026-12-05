@@ -2257,6 +2257,11 @@ class Scans(Assembly):
         settling_time=0,
         step_info=None,
         queue=None,
+        explore=False,
+        explore_level=0.3,
+        explore_tol=0.1,
+        prior=None,
+        state_file="auto",
         **kwargs_callbacks,
     ):
         """Maximise a live signal over several adjustables, recorded as an
@@ -2290,6 +2295,25 @@ class Scans(Assembly):
         check: points measured after the optimisation where the model
             allows a clearly better maximum; one of them better restarts the
             local optimisation there (at most `restarts` times).
+        explore: map the signal around the optimum after finding it, instead
+            of the check: in a region shaped by the measured curvature (flat
+            directions reach far), points where the model is most
+            uncertain, the region widening once mapped, until the limits are
+            covered or the budget is used up. True, or a time ("30min") as
+            the budget.
+        explore_level, explore_tol: the region holds the points where the
+            model allows more than `explore_level` of the peak; it counts as
+            mapped when the model's uncertainty there is below `explore_tol`
+            of the signal.
+        prior: a stored optimisation or map (its file, ``scan.optimizer``,
+            ``scans.load_optimization(...)``): no probe of all pairs; the
+            calibrated axes are searched alone, then follow with the stored
+            coefficients, and line searches run along the stored
+            directions. Axes may be given without step (``[adj]``): the
+            stored one is used.
+        state_file: where data and model are written while it runs ("auto":
+            next to the counters' data, the name is printed; None: nowhere).
+            ``scans.load_optimization(file)`` reads it back.
         """
         exposure_def = self._exposure_def(exposure_def, kwargs_callbacks, "optimize", True)
         queued = self._route_to_queue(
@@ -2304,6 +2328,8 @@ class Scans(Assembly):
                 description=description, counters=counters,
                 start_immediately=start_immediately,
                 settling_time=settling_time, step_info=step_info,
+                explore=explore, explore_level=explore_level,
+                explore_tol=explore_tol, prior=prior, state_file=state_file,
                 **kwargs_callbacks,
             ),
         )
@@ -2312,18 +2338,30 @@ class Scans(Assembly):
 
         from eco.acquisition import adaptive, optimize
 
+        if explore is not True and explore is not False and explore is not None:
+            # a time: the budget of the whole run
+            if budget is None:
+                budget = explore
+            explore = True
         budget = adaptive.parse_duration(budget)
-        setup = optimize.parse_setup(axes, follow=follow, limits=limits)
+        if explore and budget is None and max_points is None:
+            print("optimize: explore without budget= or max_points= runs until the region is mapped")
+        prior_state = optimize.read_state(prior) if prior is not None else None
+        setup = optimize.parse_setup(axes, follow=follow, limits=limits, prior=prior_state)
         counters, feedback_fn = self._feedback_counters(feedback, counters, kwargs_callbacks)
         strategy = optimize.Optimizer(
             setup.start, setup.steps, setup.bounds, names=setup.names,
+            follower_names=setup.follower_names,
             followers=setup.followers, calibrate=setup.calibrate,
             exposure=exposure_def, repeats=repeats, pairs=pairs,
             max_step=max_step, cycles=cycles, check=check, restarts=restarts,
+            explore=bool(explore), explore_level=explore_level,
+            explore_tol=explore_tol, prior=prior_state,
         )
         driver = optimize.OptimizeDriver(
             strategy, setup.adjustables, feedback_fn, exposure_def,
             budget=budget, max_points=max_points, plot=plot,
+            state_file=state_file, description=description,
         )
         steps = driver.initial_values()
 
@@ -2349,6 +2387,16 @@ class Scans(Assembly):
             s.scan_all(step_info=step_info)
 
         return s
+
+    def load_optimization(self, source, adjustables=None):
+        """A stored optimisation or map (``scans.optimize``, also with
+        explore=): its state file -- printed at the end of the scan -- or a
+        DAQ run's scan_info json. The result has summary(), landscape(),
+        predict({...}), points(...), best(), move_to(...); pass it as
+        ``prior=`` to re-optimise quickly. See docs/optimize.md."""
+        from eco.acquisition import optimize
+
+        return optimize.load(source, adjustables=adjustables)
 
     def flyscan_test(
         self,
