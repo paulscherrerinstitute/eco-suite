@@ -155,9 +155,11 @@ Several followers, and fixed followers next to a calibrated axis, are allowed.
    its maximum if it has one), in the style of RCDS (robust conjugate direction
    search, X. Huang, SLAC): steps grow until the signal is clearly (3 σ) worse
    than the best on the line, the bracket is filled, and a parabola through the
-   points gives the line's maximum. Cycles are repeated while they gain more
-   than 2 σ. Between cycles the model and the directions are refitted from all
-   data near the new point.
+   points gives the line's maximum. The first move along a direction is the
+   one its curvature says changes the signal by ~10 % (sharp directions short,
+   flat ones long). Cycles are repeated while they gain more than 2 σ and more
+   than 0.5 % of the signal. Between cycles the model and the directions are
+   refitted from all data near the new point.
 3. **Probe again** at the optimum: the final model and directions, and the
    calibration if it was not done yet (then one more cycle with the delay
    following).
@@ -385,7 +387,17 @@ searches along the stored directions. On the simulation, after a drift of
 1.3 steps in x, one step in the mirror and two in the delay, this took 59
 points instead of 205. Axes may get their own step (`[t.par_x, 0.02]`); axes
 the stored run did not have are searched on their own. `explore=` works
-with a prior too.
+with a prior too. After the first cycle only the directions that still
+gained clearly (2 σ and a sixth of a percent) are searched again.
+
+Measured on the THz chamber (10 axes incl. the EOS delay, 2026-12-05): the
+full optimisation took 412 points; re-optimising with its stored model from
+the old alignment (11 % below the optimum) took 125 points with the first
+version of this mode, and re-optimising for the second pump pulse (4 %
+below) took 69 points with the current one. On a model of the measured
+landscape, from 10 starts 1-50 % below the optimum: 1117 points in total
+before, 738 now, the median start within 1 % of the optimum after 19
+points.
 
 `prior="last"` takes the newest stored run over the same axes (in any
 order) from the storage directory, one that got as far as a model. Together

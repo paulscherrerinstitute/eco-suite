@@ -42,9 +42,14 @@ words: [thz, terahertz, thc, eos, electro-optic, weighted_diff, diode1, diode2, 
   against inc_x, inc_z (translations change the timing, so the delay must
   be in the fit, but only along this direction); -16 the pointing -- rx and
   inc_rz against rz; -6 mostly inc_ry. The other 7 are flat (|c| < 2).
+- All of the above was with pulse A only (`tia.block_800nm` at 0); the
+  optimum for A+B (-50) is elsewhere (see the EOS waveform pack): check the
+  blocker first. The explore map (21:27:11.explore.json) confirmed the 7
+  flat directions are a plateau, peak ~68 -- no hidden maximum.
 - Recommended: re-optimise all 10 at once with the stored model --
   `prior="last"` on the same 10 axes runs line searches along those
-  directions instead of probing all 45 pairs (much faster). A fresh start
+  directions instead of probing all 45 pairs: 69-82 points (~12 min)
+  from a few % off, against 412 for the full run. A fresh start
   (new setup): cube and parabola groups each with find_steps, delay 1D,
   then the 10D as below. `follow` is not needed: the delay is just one more
   axis, coupled to the translations only. Tests: `return_at_end=True`.

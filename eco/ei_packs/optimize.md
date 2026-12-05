@@ -41,6 +41,14 @@ words: [optimize, optimise, optimizer, optimiser, optimization, optimisation, ma
   miss is sent once more. `resume_tries=1` survives one failed step.
 - Afterwards: `s.optimizer.summary()`, `.landscape()`, `.points()`,
   `.predict({...})`, `.best()`; the stored file is printed at the end.
+- Which run: (a) new setup, steps unknown -> groups with find_steps, then
+  all together; (b) same setup, partly aligned (drift, other pump
+  configuration, a day later) -> all axes with `prior=` the last full run:
+  line searches along its directions, the sharp ones first, ~70-80 points
+  for 10 axes (the full run: ~400); (c) is there more elsewhere? ->
+  `explore=`. A cycle gaining < 0.5 % ends the run; with a prior only the
+  directions still gaining are searched again. A landscape usually has few
+  sharp directions and many flat ones: the flat ones cost little signal.
 - Strategy for many axes: optimise in groups that are physically
   separate (e.g. focusing optic first, then the collimating one), each with
   its own run, then once all together with `prior=` per group's steps.
