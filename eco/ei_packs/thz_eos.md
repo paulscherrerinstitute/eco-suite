@@ -25,6 +25,11 @@ words: [thz, terahertz, thc, eos, electro-optic, weighted_diff, diode1, diode2, 
   re-sends (move_tolerance), but each miss costs a ~10 s stall check, so
   moves take ~70 % of a run. Raising RDBD to ~1e-3 on these axes would make
   runs several times faster.
+- First 5D run of the focusing parabola (2026-12-05, 239 points, 40 min,
+  `.../p23620/res/run_data/tmp/2026-12-05_15:15:03.optimize.json`): 59.97 ->
+  63.77 (+6.4 %), mostly by rz (-0.50) and rx (-0.26); x +21 um, z -15 um,
+  ry -0.02. The sharpest direction mixes all five axes (x, z, ry, rx, rz
+  coupled), so single-axis tweaking converges slowly.
 - Recommended order: (1) focusing parabola, 5 axes, delay fixed at the
   waveform peak: `[t.x],[t.z],[t.ry],[t.rx],[t.rz]`; (2) cube 4 axes
   `[t.inc_ry],[t.inc_rz],[t.inc_x],[t.inc_z]` (expect smaller angular

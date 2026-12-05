@@ -573,7 +573,11 @@ def test_a_move_that_does_not_arrive_is_reported_not_raised_at_the_end(sim, caps
             return C()
 
     short = Short()
+    sent = []
+    orig = Short.set_target_value
+    Short.set_target_value = lambda self, v: (sent.append(v), orig(self, v))[1]
     report = optimize._move_all([short, t.par_x], [1.0, 0.01], ["short", "par_x"], raise_errors=False)
+    assert len(sent) == 2  # sent once more before it is reported
     assert set(report) == {"short"} and report["short"][1] == pytest.approx(1.0002)
     assert t.par_x.get_current_value() == pytest.approx(0.01)  # the other one moved anyway
     assert "off by" in capsys.readouterr().out

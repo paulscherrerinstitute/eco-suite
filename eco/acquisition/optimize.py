@@ -1734,23 +1734,30 @@ class Optimizer:
 # the driver
 
 
-def _move_all(adjustables, values, names, raise_errors=True):
+def _move_all(adjustables, values, names, raise_errors=True, retries=1):
     """Move every adjustable to its value, all at once, and wait for all of
     them. A move that fails (e.g. a stage stopping a few tenths of a micron
-    short) does not stop the others; afterwards each failed one is reported
-    with where it is and how far off. Returns {name: (target, now)} of the
-    failed ones; raises (after waiting for all) if `raise_errors`."""
-    changers, failed = [], {}
-    for adj, value, name in zip(adjustables, values, names):
-        try:
-            changers.append((adj, float(value), name, adj.set_target_value(float(value))))
-        except Exception as exc:
-            failed[name] = (float(value), exc)
-    for adj, value, name, ch in changers:
-        try:
-            ch.wait()
-        except Exception as exc:
-            failed[name] = (value, exc)
+    short) does not stop the others and is sent again (`retries` times);
+    afterwards each one still off is reported with where it is and how far
+    off. Returns {name: (target, now)} of those; raises (after waiting for
+    all) if `raise_errors`."""
+    todo = list(zip(adjustables, [float(v) for v in values], names))
+    failed = {}
+    for attempt in range(retries + 1):
+        changers, failed = [], {}
+        for adj, value, name in todo:
+            try:
+                changers.append((adj, value, name, adj.set_target_value(value)))
+            except Exception as exc:
+                failed[name] = (value, exc)
+        for adj, value, name, ch in changers:
+            try:
+                ch.wait()
+            except Exception as exc:
+                failed[name] = (value, exc)
+        todo = [(a, v, n) for a, v, n in todo if n in failed]
+        if not todo:
+            break
     report = {}
     for name, (value, exc) in failed.items():
         adj = adjustables[list(names).index(name)]
