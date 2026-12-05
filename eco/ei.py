@@ -44,6 +44,8 @@ excerpts, are sent to that endpoint -- nothing else leaves the machine.
                     first anyway (config "ask_back": "auto"); -d answers
                     directly. Points that should be the same for everyone
                     are logged for the maintainers: %ei --guidelines
+    %ei --flag ...  the last answer was not good enough (a note helps); weak
+                    answers are also logged by themselves: %ei --gaps
     %ei -b ...      answer in the browser   %ei -b       the last answer there
     %ei -m openai/gpt-oss-120b ...          another model (kept)
     %ei --paste     last answer's code to the next prompt
@@ -107,7 +109,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from eco import ei_reading, logs_ask, logs_sources
+from eco import ei_gaps, ei_reading, logs_ask, logs_sources
 
 CONFIG_PATH = Path.home() / ".eco" / "ei.json"
 KEY_PATH = Path.home() / ".eco" / "ei_api_key"
@@ -190,6 +192,11 @@ DEFAULT_CONFIG = {
     # "reading_tool_calls" lookups.
     "ask_back": "auto",
     "reading_tool_calls": 3,
+    # log answers that were probably weak, with the model's own assessment of
+    # what was missing, for eco's maintainers (eco.ei_gaps, `%ei --gaps`):
+    # "auto" assesses answers with a warning sign, true every answer,
+    # "signals" logs without the extra model call, false nothing
+    "gap_log": "auto",
     # previous question/answer pairs kept for follow-up questions
     "history_turns": 3,
     # rebuild the index at most this often (seconds; incremental, cheap)
@@ -1339,10 +1346,40 @@ class Assistant:
                 on_delta(note)
             text += note
         clarified = reading.summary() if reading is not None else ""
+        previous = self.last if self.history else None
         self.history.append((question + (f"\n(clarified: {clarified})" if clarified else ""), text))
         self.last = self.shown = Answer(question, text, hits, self.model, time.time() - t0, problems, revised, calls,
                                         reading=reading)
+        self._log_gaps(backend, previous)
         return self.last
+
+    def _log_gaps(self, backend, previous=None):
+        """The answer just given to the gap log if it looks weak (eco.ei_gaps),
+        and the one before if this question repeats it in other words."""
+        mode = self.config.get("gap_log", "auto")
+        if mode in (False, None, "off", "never"):
+            return
+        try:
+            background = self.config.get("gap_background", True)
+            if previous is not None and ei_gaps.similar(previous.question, self.last.question) >= 0.5:
+                ei_gaps.record(previous, ["asked again in other words: " + self.last.question[:150]],
+                               backend, self.model, mode, background=background)
+            budget = self.config.get("tool_calls")
+            sigs = ei_gaps.signals(self.last, budget=budget)
+            self.gap_thread = ei_gaps.record(self.last, sigs, backend, self.model, mode, background=background)
+        except Exception:
+            pass  # a log, never a reason for an answer to fail
+
+    def flag(self, note=""):
+        """Log the last answer as not good enough (`%ei --flag [note]`), with
+        the model's assessment of what was missing. False without an answer."""
+        if self.last is None:
+            return False
+        mode = self.config.get("gap_log", "auto")
+        mode = "signals" if mode == "signals" else True
+        ei_gaps.record(self.last, ["flagged by the user" + (f": {note}" if note else "")], self.backend(),
+                       self.model, mode, note=note, background=self.config.get("gap_background", True))
+        return True
 
     def read(self, question, hits, backend, stop=None, on_phase=None, report=None):
         """The question read before answering (eco.ei_reading.Reading), or
@@ -1962,6 +1999,16 @@ def ei_magic(line, cell=None):
     if opt == "--guidelines":
         print(ei_reading.guidelines_report(ei_reading.read_guidelines()))
         return None
+    if opt == "--gaps":
+        print(ei_gaps.report(ei_gaps.read()))
+        return None
+    if opt == "--flag":
+        if asst.flag(rest):
+            print("eco.ei: the last answer is logged as not good enough, with what was missing; "
+                  "`%ei --gaps` shows the log. Thanks.")
+        else:
+            print("eco.ei: no answer to flag yet.")
+        return None
     if opt in ("-t", "--tools"):  # the default now; kept so that old habits still work
         return _print_answer(asst, rest, tools=True)
     if opt in ("-q", "--quick", "--no-tools"):
@@ -2094,7 +2141,7 @@ def _status(asst, key_where):
         f"API key {'from ' + key_where if key_where else 'MISSING -- search only, `%ei --key` once you have one'}; "
         f"{len(asst.history)} earlier question(s) in this conversation.\n"
         "%ei <question> | -n new | -a read & ask back | -d direct | -t with lookups | -s search only | -b browser | "
-        "-m MODEL | --paste | --guidelines | --bad TEXT | --check-logs | "
+        "-m MODEL | --paste | --flag [NOTE] | --gaps | --guidelines | --bad TEXT | --check-logs | "
         "--scan FILES | --scan-image VAR | --webcam | --key | --index | --rebuild | --scilog [pgroup] | --notes PATH | "
         "--scilog-token | --scilog-logbooks | --scilog-index | --scilog-search TEXT | "
         "--examples PATH | --models | --config | --help"

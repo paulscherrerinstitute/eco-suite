@@ -94,6 +94,11 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
 
 ## December 2026
 
+- **`%ei` logs the answers it could not give well**, with the model's own
+  view of what was missing (a function, doc, guide, lookup, model), for
+  eco's maintainers: `%ei --gaps`; `%ei --flag [note]` adds the last
+  answer. A weak answer costs one more model call, in the background
+  ({doc}`ask_eco`, "the gap log").
 - **Scans can bin each step's shots by a second channel, live**: a
   rocking curve per beam-pointing bin with
   `BsStreamCounter([roi, i0, xpos], bin_by=dict(by=xpos, edges=..., value=roi, norm=i0))`,

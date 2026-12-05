@@ -481,6 +481,35 @@ into a guide (`eco/ei_packs/`, see below). The reading instruction says
 that a point a guide settles is not a question, so from then on the model
 follows the guide instead of asking.
 
+## When `%ei` falls short: the gap log
+
+`%ei` keeps a log of answers that were probably not good enough, so that
+eco's maintainers can see what to improve: a function eco lacks, a doc
+nobody finds, a guide that should settle a convention, a lookup the model
+needs, or a model that is not up to the question. An answer goes in when a
+warning sign fires while answering, at no cost:
+
+- nothing in the index matched;
+- its code still does not fit eco after the correction round;
+- lookups found nothing, or the lookup budget ran out;
+- reading the question found steps that are not possible today, or words
+  that map to nothing in eco;
+- the answer itself says something does not exist or is not possible;
+- you asked the same thing again in other words (the earlier answer goes
+  in);
+- you flagged it: `%ei --flag forgot the daq`.
+
+The model then assesses that answer once more, in the background after
+the answer is shown: how good it is, the main reason it fell short, what
+is missing (function, doc, guide, tool, data, model) and what to do first.
+`%ei --gaps` lists what is missing, the most frequent first, and the
+latest weak answers with the reason.
+
+The log is `~/.eco/ei_gaps.jsonl`, readable only by your account
+(`$ECO_EI_GAP_LOG` puts it elsewhere). `"gap_log"` in `~/.eco/ei.json`:
+`"auto"` (default), `true` (assess every answer), `"signals"` (log the
+warning signs without the extra model call), `false` (off).
+
 ## In a terminal
 
 From the moment you ask, a terminal shows a spinner with the step `%ei`
@@ -562,6 +591,8 @@ indexes a notes folder.
 | `%ei -a QUESTION`, `--ask-back` | Read the question first and ask back, even a simple one. |
 | `%ei -d QUESTION`, `--direct` | Answer directly, without reading the question first. |
 | `%ei --guidelines` | Open points %ei could not settle from the guides, for eco's maintainers. |
+| `%ei --flag [NOTE]` | Log the last answer as not good enough, with the model's view of what was missing. |
+| `%ei --gaps` | What %ei could not answer well and what was missing, for eco's maintainers. |
 | `%ei -q QUESTION`, `--quick`, `--no-tools` | Ask for one quick answer, without the model's lookups. |
 | `%ei -t QUESTION`, `--tools` | Ask with lookups (the default; matters only with `"tools": false`). |
 | `%ei -s WORDS`, `--search` | Only search, without the model: the matching docs, API, command history, logbook entries and notes. |
