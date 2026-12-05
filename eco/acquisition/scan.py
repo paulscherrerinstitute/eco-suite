@@ -2267,7 +2267,10 @@ class Scans(Assembly):
         explore_tol=0.1,
         prior=None,
         state_file="auto",
-        return_at_end="unfinished",
+        return_at_end="ask",
+        find_steps=False,
+        find_latency=False,
+        latency_exposure=10,
         **kwargs_callbacks,
     ):
         """Maximise a live signal over several adjustables, recorded as an
@@ -2320,12 +2323,24 @@ class Scans(Assembly):
         state_file: where data and model are written while it runs ("auto":
             next to the counters' data, the name is printed; None: nowhere).
             ``scans.load_optimization(file)`` reads it back.
-        return_at_end: "unfinished" (default): a complete run stays at the
-            best point; one that did not finish (Ctrl-C, an error, a stop)
-            asks to go back to the start and does so after 10 s without an
-            answer. True: always back to the start; False: never; "timeout"
-            and "question" as for the other scans. ``s.optimizer.
-            move_to_start()`` (also on a loaded result) goes there later.
+        return_at_end: "ask" (default): the signal at the start and at the
+            optimum is printed and plotted, then: a complete run is at the
+            optimum and stays there unless answered "n" within 10 s; one
+            that did not finish (Ctrl-C, an error, a stop) offers the
+            optimum, the start or staying, and goes back to the start after
+            10 s. True: always back to the start; False: never asks, stays.
+            ``s.optimizer.move_to_start()`` (also on a loaded result) later.
+        find_steps: each axis' step is only its order of magnitude: before
+            optimising, axis by axis, the step is searched upwards (1-2-5
+            per decade, up to 10^4 times the given one, or find_steps=<factor>)
+            for a clear (~10 %) change, and the limits where the signal falls
+            off; the run then uses those. An explicit range in an axis spec
+            stays the outer bound.
+        find_latency: time the signal's response to a move (True: along the
+            first axis, or give the adjustable): a point 2 steps away
+            measured `latency_exposure` times as long, its shots give dead
+            time and time constant; the settling time is raised by dead time
+            + 3 time constants. Needs a bs (shot-resolved) feedback.
         """
         exposure_def = self._exposure_def(exposure_def, kwargs_callbacks, "optimize", True)
         queued = self._route_to_queue(
@@ -2342,7 +2357,8 @@ class Scans(Assembly):
                 settling_time=settling_time, step_info=step_info,
                 explore=explore, explore_level=explore_level,
                 explore_tol=explore_tol, prior=prior, state_file=state_file,
-                return_at_end=return_at_end,
+                return_at_end=return_at_end, find_steps=find_steps,
+                find_latency=find_latency, latency_exposure=latency_exposure,
                 **kwargs_callbacks,
             ),
         )
@@ -2360,7 +2376,22 @@ class Scans(Assembly):
         if explore and budget is None and max_points is None:
             print("optimize: explore without budget= or max_points= runs until the region is mapped")
         prior_state = optimize.read_state(prior) if prior is not None else None
+        if find_steps and prior_state is not None:
+            raise ValueError("optimize: find_steps and prior= exclude each other (the prior has its steps)")
+        if find_steps:
+            # the search range, in given steps (an explicit range stays the bound)
+            limits = 1e4 if find_steps is True else float(find_steps)
         setup = optimize.parse_setup(axes, follow=follow, limits=limits, prior=prior_state)
+        latency_axis = None
+        if find_latency is True:
+            latency_axis = 0
+        elif find_latency not in (False, None):
+            latency_axis = next(
+                (i for i, a in enumerate(setup.adjustables[: len(setup.names)]) if a is resolve_lazy(find_latency)),
+                None,
+            )
+            if latency_axis is None:
+                raise ValueError("optimize: find_latency: give True or one of the axes")
         counters, feedback_fn = self._feedback_counters(feedback, counters, kwargs_callbacks)
         strategy = optimize.Optimizer(
             setup.start, setup.steps, setup.bounds, names=setup.names,
@@ -2370,11 +2401,14 @@ class Scans(Assembly):
             max_step=max_step, cycles=cycles, check=check, restarts=restarts,
             explore=bool(explore), explore_level=explore_level,
             explore_tol=explore_tol, prior=prior_state,
+            find_steps=bool(find_steps), find_latency=latency_axis,
+            latency_exposure=latency_exposure,
         )
         driver = optimize.OptimizeDriver(
             strategy, setup.adjustables, feedback_fn, exposure_def,
             budget=budget, max_points=max_points, plot=plot,
             state_file=state_file, description=description,
+            return_at_end=return_at_end,
         )
         steps = driver.initial_values()
 
@@ -2384,7 +2418,7 @@ class Scans(Assembly):
             counters=counters + [driver],  # last: reads the others' results
             Npulses=[n for _, n in steps],
             description=description,
-            return_at_end=return_at_end,  # complete: it ends at the best point
+            return_at_end=False,  # the driver asks (OptimizeDriver._end_question)
             settling_time=settling_time,
             callbacks_start_scan=self.callbacks_start_scan,
             callbacks_start_step=self.callbacks_start_step,

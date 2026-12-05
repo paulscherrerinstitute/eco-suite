@@ -111,6 +111,67 @@ def _match_key(name, mapping):
     return None if k is None else keys[k]
 
 
+PULSE_RATE = 100.0  # Hz: SwissFEL pulse ids count at 100 Hz
+
+
+def step_response(samples, pulse_ids=None, y_before=None, rate=PULSE_RATE):
+    """How the signal followed a move, from the shots of the point after it
+    (recorded from the end of the move on): dead time and time constant of
+    ``y = y_before`` until the dead time, then ``y_after + (y_before -
+    y_after) exp(-(t - dead time) / tau)``, ``y_after`` from the last third.
+    Times from the pulse ids (`rate` per second), else one shot per 1/rate.
+    Returns dict(clear, dead_time, tau, settling_time = dead time + 3 tau,
+    y_before, y_after, duration, n, note)."""
+    y = np.asarray(samples, float)
+    ok = np.isfinite(y)
+    t = (np.asarray(pulse_ids, float) if pulse_ids is not None and len(pulse_ids) == len(y)
+         else np.arange(len(y), dtype=float))
+    y, t = y[ok], t[ok]
+    out = dict(clear=False, dead_time=0.0, tau=0.0, settling_time=0.0, y_before=y_before,
+               y_after=None, duration=0.0, n=int(len(y)), note="")
+    if len(y) < 20 or y_before is None:
+        out["note"] = f"too few shots ({len(y)}) to see how the signal follows"
+        return out
+    t = (t - t[0]) / rate
+    out["duration"] = float(t[-1])
+    tail = y[int(len(y) * 2 / 3):]
+    y_after = float(np.mean(tail))
+    sem = float(np.std(tail) / math.sqrt(len(tail)))
+    noise = float(np.std(tail))
+    out["y_after"] = y_after
+    jump = y_before - y_after
+    if abs(jump) < 5 * max(sem, 1e-300) or abs(jump) < 0.5 * noise / math.sqrt(10):
+        out["note"] = (f"the move changed the signal too little ({y_before:.3g} -> {y_after:.3g}, "
+                       f"noise {noise:.2g}) to time it")
+        return out
+    # blocks of ~1/40 of the record against the noise of single shots
+    nb = max(len(y) // 40, 1)
+    m = len(y) // nb
+    tb = t[: m * nb].reshape(m, nb).mean(1)
+    yb = y[: m * nb].reshape(m, nb).mean(1)
+    best = None
+    T = t[-1] if t[-1] > 0 else 1.0
+    dt = T / max(len(y) - 1, 1)
+    for d in np.linspace(0, 0.7 * T, 50):
+        for tau in np.concatenate([[0.0], np.geomspace(dt, T / 2, 30)]):
+            after = tb >= d
+            decay = np.exp(-np.clip(tb - d, 0, None) / tau) if tau > 0 else np.zeros_like(tb)
+            model = np.where(after, y_after + jump * decay, y_before)
+            r = float(((yb - model) ** 2).sum())
+            if best is None or r < best[0]:
+                best = (r, d, tau)
+    _, d, tau = best
+    # already followed in the first block: faster than we can see
+    if d <= tb[0] and tau <= dt:
+        out.update(clear=True, note=f"the signal followed within the first shots (< {tb[0] + dt:.2g} s)")
+        out["settling_time"] = 0.0
+        return out
+    out.update(clear=True, dead_time=float(d), tau=float(tau), settling_time=float(d + 3 * tau))
+    if d + 3 * tau > 0.7 * T:
+        out["note"] = "the signal had not settled within the record; measure longer (latency_exposure)"
+    return out
+
+
 def _nearest_order(points, start):
     """`points` in an order that keeps the moves short (nearest neighbour
     from `start`, in steps)."""
@@ -374,7 +435,7 @@ class Optimizer:
         exposure=1, repeats=3, pairs=True, max_step=4.0, cycles=4, check=5,
         restarts=1, seed=0, verbose=True, follower_names=None,
         explore=False, explore_level=0.3, explore_tol=0.1, explore_batch=5,
-        prior=None,
+        prior=None, find_steps=False, find_latency=None, latency_exposure=10,
     ):
         self.start = np.asarray(start, float)
         self.steps = np.asarray(steps, float)
@@ -389,6 +450,13 @@ class Optimizer:
         self.explore_batch = max(int(explore_batch), 1)
         self.explore_result = None
         self.prior = prior
+        self.find_steps = bool(find_steps)
+        self.find_result = None  # per axis: what find_steps found
+        # index of the axis whose move is timed, or None
+        self.find_latency = find_latency
+        self.latency_exposure = float(latency_exposure)
+        self.latency = None  # what find_latency found
+        self.series_of = None  # driver: issued index -> (samples, pulse ids) or None
         self._quick_mode = False
         self._model_gp = None  # (n_points, GaussianProcess) for predict/landscape
         self.bounds = np.asarray(bounds, float).reshape(self.n, 2)
@@ -465,8 +533,15 @@ class Optimizer:
         # points are clipped and completed when the algorithm makes them
         self._issued.extend([[u, phase, None] for u, phase in take])
         return _Plan(
-            [self.absolute(u, complete=False) for u, _ in take], [self.exposure_base] * len(take), self.ndim
+            [self.absolute(u, complete=False) for u, _ in take],
+            [self._exposure_of(phase) for _, phase in take], self.ndim,
         )
+
+    def _exposure_of(self, phase):
+        if phase == "latency":
+            e = self.exposure_base * self.latency_exposure
+            return int(round(e)) if isinstance(self.exposure_base, int) else e
+        return self.exposure_base
 
     def add(self, x, y, yerr, exposure=None, refit=True):
         X = np.asarray(x, float).reshape(-1, self.ndim)
@@ -568,7 +643,7 @@ class Optimizer:
         least the typical error the feedback reports."""
         groups = {}
         for u, y, ph in zip(self._U, self.y, self.phase):
-            if ph in ("probe", "best") and np.isfinite(y):
+            if ph in ("probe", "best", "find") and np.isfinite(y):
                 groups.setdefault(tuple(np.round(u, 6)), []).append(y)
         ss, dof = 0.0, 0
         for v in groups.values():
@@ -690,6 +765,10 @@ class Optimizer:
     # -- the algorithm -------------------------------------------------------------
     def _algorithm(self):
         self._restarts_left = self.restarts
+        if self.find_steps:
+            yield from self._find_all_steps()
+        if self.find_latency is not None:
+            yield from self._find_latency()
         if self.prior is not None:
             center = yield from self._quick()
             optimise = False  # the prior's model already did that
@@ -716,6 +795,154 @@ class Optimizer:
         ys = ys[np.isfinite(ys)]
         if len(ys):
             self._say(f"best point measured {len(ys)}x: {np.mean(ys):.4g} +- {np.std(ys):.2g}")
+        self._store()
+
+    # -- find_steps: step and limits per axis ---------------------------------------
+    def _find_all_steps(self):
+        """Before the optimisation: the noise at the start, then axis by axis
+        the step (going up in decades from the given one, 1-2-5) and the
+        limits (going on until the signal falls off). The axes are then
+        counted in the steps found and limited to the limits found."""
+        center = np.zeros(self.n)
+        ys = yield from self._measure([center] * self.repeats, "find")
+        self._update_sigma()
+        ys = ys[np.isfinite(ys)]
+        if not len(ys):
+            self._say("find_steps: no signal at the start; keeping the given steps")
+            return
+        f0 = float(np.mean(ys))
+        self.best_u, self.best_y = center.copy(), f0
+        self._say(f"find_steps: start {f0:.4g}, noise {self.sigma:.2g}")
+        self.find_result = {}
+        found = []
+        for i in range(self.n):
+            res = yield from self._find_axis(i, f0)
+            self.find_result[self.names[i]] = res
+            found.append(res)
+        for i, res in enumerate(found):
+            self._rescale_axis(i, res["step"], res["low"], res["high"])
+        self._store()
+
+    def _find_axis(self, i, f0):
+        """One axis, in the given step's units around the start: returns
+        dict(step, low, high) in axis units (absolute low/high) and what
+        was seen."""
+        e = np.eye(self.n)[i]
+        hint = float(self.steps[i])
+        sigma = max(self.sigma, 1e-300)
+        signal = abs(f0)
+        target = max(4 * sigma, 0.1 * signal)  # "a clear change"
+        lo_b, hi_b = self.ubounds[i]
+        seen = []  # (t in given steps, value)
+        prev_h, prev_change, found_h, change = 0.0, 0.0, None, 0.0
+        k = 0
+        while True:
+            h = (1, 2, 5)[k % 3] * 10 ** (k // 3)
+            k += 1
+            if h > max(hi_b, -lo_b):
+                break
+            pts = [t for t in (h, -h) if lo_b <= t <= hi_b]
+            if not pts:
+                break
+            ys = yield from self._measure([t * e for t in pts], "find")
+            seen += [(t, y) for t, y in zip(pts, ys) if np.isfinite(y)]
+            ok = [abs(y - f0) for y in ys if np.isfinite(y)]
+            change = max(ok) if ok else 0.0
+            if change >= target:
+                found_h = h
+                break
+            prev_h, prev_change = h, change
+        name = self.names[i]
+        if found_h is None:
+            self._say(
+                f"find_steps: {name}: no clear change up to {prev_h * hint:.3g}; "
+                "keeping the given step and range"
+            )
+            return dict(step=hint, low=self.start[i] + lo_b * hint, high=self.start[i] + hi_b * hint,
+                        found=False, seen=seen)
+        # change ~ h^p between the last two: refine to a 10 % change
+        want = max(0.1 * signal, target) if signal > 4 * sigma else target
+        if prev_change > 2 * sigma and prev_h > 0:
+            p = math.log(change / prev_change) / math.log(found_h / prev_h)
+            p = min(max(p, 1.0), 2.0)
+        else:
+            p = 2.0  # near a maximum the change grows with the square
+        step_t = found_h * (want / change) ** (1 / p)
+        step_t = min(max(step_t, prev_h if prev_h else found_h / 2.5), found_h)
+        # limits: on each side until the signal falls off (or the range ends)
+        limits = {}
+        for side in (+1, -1):
+            peak, prev_y, t_end = f0, None, None
+            t = 2 * step_t
+            for _ in range(12):
+                tt = side * t
+                if not lo_b <= tt <= hi_b:
+                    break
+                (y,) = yield from self._measure([tt * e], "find")
+                if np.isfinite(y):
+                    seen.append((tt, y))
+                    peak = max(peak, y)
+                    fallen = y < self.explore_level * peak
+                    floor = prev_y is not None and abs(y - prev_y) < 3 * sigma and peak - y > 3 * target
+                    if fallen or floor:
+                        t_end = t
+                        break
+                    prev_y = y
+                t *= 2
+            reach = 1.5 * t_end if t_end is not None else (hi_b if side > 0 else -lo_b)
+            reach = max(reach, 3 * step_t)
+            limits[side] = min(reach, hi_b) if side > 0 else max(-reach, lo_b)
+        low = self.start[i] + limits[-1] * hint
+        high = self.start[i] + limits[+1] * hint
+        step = step_t * hint
+        self._say(f"find_steps: {name}: step {step:.3g}, range {low:.6g} .. {high:.6g}")
+        return dict(step=step, low=low, high=high, found=True, seen=seen)
+
+    def _rescale_axis(self, i, step, low, high):
+        """Count axis i in `step` from now on, within (low, high)."""
+        scale = step / self.steps[i]
+        self._U[:, i] = self._U[:, i] / scale
+        for rec in self._issued:
+            rec[0] = np.array(rec[0], float)
+            rec[0][i] /= scale
+        self.best_u[i] /= scale
+        self._L[i] /= scale
+        self.steps[i] = step
+        self.bounds[i] = (low, high)
+        self.ubounds[i] = ((low - self.start[i]) / step, (high - self.start[i]) / step)
+
+    # -- find_latency: how long after a move the signal follows ----------------------
+    def _find_latency(self):
+        """Measure the start, then a move along the latency axis that
+        changes the signal clearly (2 steps), measured `latency_exposure`
+        times as long; the shots of that point (driver: ``series_of``) give
+        the dead time and time constant after the move."""
+        i = int(self.find_latency)
+        center = np.zeros(self.n)
+        (y0,) = yield from self._measure([center], "latency_ref")
+        target = 2.0 * np.eye(self.n)[i]
+        lo, hi = self.ubounds[i]
+        if not lo <= target[i] <= hi:
+            target = -target
+        yield from self._measure([target], "latency")
+        k = max(j for j, rec in enumerate(self._issued) if rec[1] == "latency")
+        series = self.series_of(k) if self.series_of is not None else None
+        if series is None:
+            self._say("find_latency: needs shot-resolved (bs) feedback; skipped")
+            return
+        samples, ids = series
+        if not np.isfinite(y0):
+            self._say("find_latency: no value at the start; skipped")
+            return
+        self.latency = step_response(samples, ids, y_before=float(y0))
+        r = self.latency
+        if not r["clear"]:
+            self._say(f"find_latency: {r['note']}")
+        else:
+            self._say(
+                f"find_latency: dead time {r['dead_time']:.3g} s, time constant {r['tau']:.3g} s "
+                f"-> settling time {r['settling_time']:.3g} s"
+            )
         self._store()
 
     # -- quick: from a stored model ------------------------------------------------
@@ -1210,6 +1437,12 @@ class Optimizer:
             "noise": float(self.sigma),
             "check": self.check_result,
             "explore": self.explore_result,
+            "find_steps": None if not self.find_result else {
+                name: {"step": float(r["step"]), "low": float(r["low"]), "high": float(r["high"]),
+                       "found": bool(r["found"])}
+                for name, r in self.find_result.items()
+            },
+            "latency": self.latency,
             "points": {
                 "x": [floats(self.absolute(u, complete=False)) for u in self._U],
                 "y": floats(self.y),
@@ -1265,6 +1498,8 @@ class Optimizer:
         opt.best_y = st.get("best_value")
         opt.check_result = st.get("check")
         opt.explore_result = st.get("explore")
+        opt.find_result = st.get("find_steps")
+        opt.latency = st.get("latency")
         return opt
 
     # -- positions, model and the measured points ---------------------------------
@@ -1384,6 +1619,17 @@ class Optimizer:
             lines.append(f"  check: {self.check_result}")
         if self.explore_result:
             lines.append(f"  explore: {self.explore_result}")
+        if self.find_result:
+            lines.append("  find_steps (step, range):")
+            for name, r in self.find_result.items():
+                mark = "" if r["found"] else "   (no clear change: given step kept)"
+                lines.append(f"    {name:30s} {r['step']:.3g}   {r['low']:.6g} .. {r['high']:.6g}{mark}")
+        if self.latency:
+            r = self.latency
+            if r.get("clear") and not r.get("note"):
+                lines.append(f"  latency: dead time {r['dead_time']:.3g} s, time constant {r['tau']:.3g} s")
+            else:
+                lines.append(f"  latency: {r.get('note')}")
         return "\n".join(lines)
 
     # -- plots -----------------------------------------------------------------------
@@ -1581,7 +1827,7 @@ class OptimizeDriver(_Results, AdaptiveDriver):
     to the counters' data). After the scan: ``scan.optimizer``."""
 
     def __init__(self, strategy, adjustables, feedback, n_pulses, budget=None, max_points=None, plot=True,
-                 state_file="auto", description=""):
+                 state_file="auto", description="", return_at_end="ask"):
         steps = list(strategy.steps) + [0.0] * len(strategy.followers)
         super().__init__(
             strategy, adjustables, [[a] for a in strategy.absolute(np.zeros(strategy.n))],
@@ -1593,6 +1839,9 @@ class OptimizeDriver(_Results, AdaptiveDriver):
         self.state_file_spec = state_file
         self.state_file = None
         strategy.on_update = self._store
+        strategy.series_of = self._series_of
+        self.return_at_end = "ask" if return_at_end == "unfinished" else return_at_end
+        self._latency_applied = False
         self._final_added = False
 
     def _on_start(self, scan, **kwargs):
@@ -1631,6 +1880,7 @@ class OptimizeDriver(_Results, AdaptiveDriver):
                 scan.set_scan_parameter("optimize", params)
             except Exception:
                 pass
+        self._apply_latency(scan)
         if self.state_file is not None:
             try:
                 write_state(self.state_file, self.strategy.state(), description=self.scan_description)
@@ -1638,6 +1888,44 @@ class OptimizeDriver(_Results, AdaptiveDriver):
                 if not getattr(self, "_state_failed", False):
                     self._state_failed = True
                     print(f"optimize: could not store the state in {self.state_file} ({type(exc).__name__}: {exc})")
+
+    def _series_of(self, step):
+        """(samples, pulse ids) of the shots of scan step `step` from a bs
+        feedback counter, None if the feedback has no shots (EPICS)."""
+        counter = getattr(self._feedback, "counter", None)
+        scan = self._scan() if self._scan is not None else None
+        scan_bins = getattr(counter, "scan_bins", None)
+        if scan is None or scan_bins is None:
+            return None
+        try:
+            bins = scan_bins(scan)
+            if bins is None:
+                return None
+            name = getattr(self._feedback, "channel", None) or next(iter(bins.channels))
+            samples = [v for v in bins.bin(name, step)]
+            ids = [i for i in bins.eventids(name, step)]
+        except Exception:
+            return None
+        if not samples:
+            return None
+        samples = np.array([np.nan if v is None else float(np.mean(v)) for v in samples])
+        ids = np.array([np.nan if i is None else float(i) for i in ids]) if len(ids) == len(samples) else None
+        return samples, ids
+
+    def _apply_latency(self, scan):
+        """Once find_latency has a result: the scan's settling time is at
+        least what it found."""
+        r = self.strategy.latency
+        if self._latency_applied or r is None or scan is None:
+            return
+        self._latency_applied = True
+        if not r.get("clear"):
+            return
+        old = float(getattr(scan, "_settling_time", 0) or 0)
+        new = old + float(r["settling_time"])  # it was measured after the old settling time
+        if new > old:
+            scan._settling_time = new
+            print(f"optimize: settling time {old:.3g} s -> {new:.3g} s (find_latency)")
 
     def _refill(self, scan):
         super()._refill(scan)
@@ -1665,6 +1953,104 @@ class OptimizeDriver(_Results, AdaptiveDriver):
                 "r.landscape(), r.predict({...}), r.points(); "
                 f"scans.optimize(..., prior='{self.state_file}') to re-optimise quickly"
             )
+        outcome = (scan.scan_info.get("outcome") or {}).get("state", "complete")
+        result = self.result()
+        print(result["text"])
+        if self.plot:
+            from eco.utilities import mainthread
+
+            mainthread.on_main(self._draw_result)(result)
+        self._end_question(complete=outcome == "complete")
+
+    def result(self):
+        """dict(start, best, change, percent, text): the signal at the start
+        (its repeats) and at the optimum (the final repeats, else the
+        model's best), and the change."""
+        s = self.strategy
+        at_start = [y for u, y, ph in zip(s._U, s.y, s.phase)
+                    if ph in ("probe", "find", "latency_ref") and np.isfinite(y) and np.abs(u).max() < 1e-9]
+        start = float(np.mean(at_start[: s.repeats])) if at_start else None
+        finals = [y for y, ph in zip(s.y, s.phase) if ph == "best" and np.isfinite(y)][-s.repeats:]
+        best = float(np.mean(finals)) if finals else s.best_y
+        change = percent = None
+        if start is not None and best is not None:
+            change = best - start
+            if abs(start) > 3 * s.sigma:
+                percent = 100.0 * change / abs(start)
+        def fmt(v):
+            return "?" if v is None else f"{v:.4g}"
+        text = f"optimize: signal at the start {fmt(start)} -> at the optimum {fmt(best)}"
+        if change is not None:
+            text += f" ({percent:+.0f} %)" if percent is not None else f" ({change:+.3g})"
+        return dict(start=start, best=best, change=change, percent=percent, text=text)
+
+    def _draw_result(self, result):
+        try:
+            import matplotlib.pyplot as plt
+
+            fig = plt.figure(num="optimize result")
+            fig.clf()
+            self.strategy.plot_progress(fig)
+            ax = fig.axes[0]
+            if result["start"] is not None:
+                ax.axhline(result["start"], color="0.5", ls="--", lw=1, label="start")
+            if result["best"] is not None:
+                ax.axhline(result["best"], color="C2", ls="-", lw=1, label="optimum")
+            ax.legend(fontsize="small")
+            ax.set_title(result["text"].replace("optimize: ", ""), fontsize="small")
+            fig.canvas.draw_idle()
+            plt.show(block=False)
+        except Exception as exc:
+            print(f"optimize: result plot failed ({type(exc).__name__}: {exc})")
+
+    def _end_question(self, complete):
+        """Where to stay: `return_at_end` "ask" asks (complete: at the
+        optimum unless told otherwise; unfinished: back to the start unless
+        told otherwise), True goes back to the start, False stays."""
+        mode = self.return_at_end
+        if mode is False or mode is None:
+            print("optimize: staying " + ("at the optimum." if complete else "at the last point measured."))
+            return
+        if mode is True:
+            print("optimize: back to the start.")
+            self.move_to_start()
+            return
+        import inputimeout
+
+        from eco.acquisition.scan import _inputimeout_nonblocking
+
+        timeout = 10
+        has_best = self.strategy.best_y is not None
+        if complete:
+            prompt = (f"optimize: the adjustables are at the optimum. Stay there (y) or go back to the "
+                      f"start (n)? Staying in {timeout} seconds. ")
+            default, choices = "y", {"y": "stay", "n": "start"}
+        else:
+            prompt = ("optimize: the run did not finish -- the adjustables are at the last point measured, "
+                      "NOT at the optimum. Move to the optimum (o), back to the start (s) or stay here (n)? "
+                      f"Back to the start in {timeout} seconds. ")
+            default, choices = "s", {"o": "best", "s": "start", "n": "stay"}
+            if not has_best:
+                choices.pop("o")
+        try:
+            answer = _inputimeout_nonblocking(prompt=prompt, timeout=timeout).strip().lower()[:1] or default
+        except inputimeout.TimeoutOccurred:
+            answer = default
+        except KeyboardInterrupt:
+            print("optimize: leaving everything where it is.")
+            return
+        except Exception as exc:  # no way to ask: do not move
+            print(f"optimize: could not ask ({type(exc).__name__}: {exc}); leaving everything where it is.")
+            return
+        action = choices.get(answer, choices[default])
+        if action == "start":
+            print("optimize: back to the start.")
+            self.move_to_start()
+        elif action == "best":
+            print("optimize: moving to the optimum.")
+            self.move_to_best()
+        else:
+            print("optimize: staying " + ("at the optimum." if complete else "here."))
 
     def _draw(self):
         try:

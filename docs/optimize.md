@@ -84,7 +84,8 @@ scans.optimize(*axes, exposure_def=..., feedback=..., follow=None, limits=10,
                budget=None, max_points=None, repeats=3, pairs=True, max_step=4,
                cycles=4, check=5, restarts=1, plot=True,
                explore=False, explore_level=0.3, explore_tol=0.1,
-               prior=None, state_file="auto",
+               prior=None, state_file="auto", return_at_end="ask",
+               find_steps=False, find_latency=False, latency_exposure=10,
                counters=[], settling_time=0, description="", queue=None)
 ```
 
@@ -108,7 +109,9 @@ scans.optimize(*axes, exposure_def=..., feedback=..., follow=None, limits=10,
 | `explore_level`, `explore_tol` | the mapped region: where the model allows more than this share of the peak; mapped when the uncertainty is below this share of the signal |
 | `prior` | a stored optimisation or map (file, `scan.optimizer`, `scans.load_optimization(...)`): no probing, its directions and follow coefficients are used. Axes may be given as `[adjustable]` (stored step) |
 | `state_file` | where data and model are written (`"auto"`: next to the counters' data; `None`: nowhere) |
-| `return_at_end` | `"unfinished"` (default): a complete run stays at the best point, an unfinished one offers the way back to the start. `True`: always back; `False`: never. See [Back to the start](#back-to-the-start) |
+| `return_at_end` | `"ask"` (default): result printed and plotted, then stay at the optimum or go back. `True`: always back to the start; `False`: stay, no question. See [End of the run](#end-of-the-run) |
+| `find_steps` | the given steps are only orders of magnitude: step and limits per axis are found first. See [Steps and limits found](#steps-and-limits-found-find-steps-timing-find-latency) |
+| `find_latency`, `latency_exposure` | time the signal's response to a move and raise the settling time accordingly (bs feedback) |
 
 ## Delay that follows: `follow=`
 
@@ -200,28 +203,82 @@ maximum`, or `... N candidate(s) still allow a better maximum` if `check` ran
 out. In six dimensions a handful of check points cannot cover the space; the
 second answer is the honest one there, and `check=30` buys more certainty.
 
-## Back to the start
+## End of the run
 
-A complete run ends at the best point (with a budget too: running out of it
-is a normal end). A run that does not finish (Ctrl-C, an error, `stop`)
-asks, as other scans do:
+At the end, after the summary, the result is printed and plotted (window
+"optimize result": every point, the start and the optimum as lines):
 
 ```text
-Change back to initial values? (y/n) Changing back in 10 seconds.
+optimize: signal at the start 0.2131 -> at the optimum 1.004 (+371 %)
+optimize: the adjustables are at the optimum. Stay there (y) or go back to the start (n)? Staying in 10 seconds.
 ```
 
-Without an answer it moves all adjustables back to where they were before
-the scan, the delay included; `n` stays, Ctrl-C at the prompt leaves
-everything where it is (when moving again is not safe). `return_at_end=True`
-always goes back, also after a complete run; `False` never.
+A complete run (also one whose budget ran out) ends at the optimum: the best
+point is measured last. Without an answer it stays there; `n` moves
+everything, the delay included, back to where it was before the scan.
+
+A run that did not finish (Ctrl-C, an error, `stop`) is somewhere on its
+way, not at the optimum, and says so:
+
+```text
+optimize: the run did not finish -- the adjustables are at the last point measured, NOT at the optimum.
+Move to the optimum (o), back to the start (s) or stay here (n)? Back to the start in 10 seconds.
+```
+
+Ctrl-C at either question leaves everything where it is (when moving again
+is not safe). In a queue the default is taken at once. `return_at_end=True`
+always goes back to the start without asking, `False` never asks and stays.
 
 Later, also from another session: the start is in the stored state.
 
 ```python
+s.optimizer.result()                           # start, optimum, change, percent
 s.optimizer.start_values()                     # {adjustable: value} before the run
 s.optimizer.move_to_start()
 scans.load_optimization(file).move_to_start()  # after a crash of the session
 ```
+
+## Steps and limits found: `find_steps=`, timing: `find_latency=`
+
+When the right step is not known, give only its order of magnitude and let
+the run find it:
+
+```python
+s = t.eos.weighted_diff.scans.optimize(
+    [t.x, 1e-4], [t.z, 1e-4], [t.ry, 1e-4], [las.delay_eos, 1e-15],
+    exposure_def=200, follow={las.delay_eos: "calibrate"},
+    find_steps=True, find_latency=True,
+)
+```
+
+`find_steps=True`, before the optimisation:
+
+1. the start is measured `repeats` times: the signal and its noise;
+2. axis by axis, moves of 1, 2, 5, 10, 20, ... times the given step to both
+   sides, until the signal changes clearly (4 noise sigma, and 10 % of the
+   signal if that is more); the step is then interpolated to a change of
+   about 10 % (near a maximum the change grows with the square of the step);
+3. on, in doublings of that step to each side, until the signal falls below
+   `explore_level` (30 %) of the peak or stops changing (the background);
+   the limit is 1.5 times that far;
+4. the run then counts every axis in its step found and stays within the
+   limits found; they are printed, in the summary and stored.
+
+The search goes up to 10^4 times the given step (`find_steps=1e3`: 1000
+times), always within the adjustable's own limits and an explicit range in
+the axis spec. An axis where nothing changes keeps its given step, with a
+message. It needs signal at the start: from a dark start no step changes
+anything. On a simulated peak it took about 25 points per axis.
+
+`find_latency=True` (or the adjustable to move, default the first axis)
+times how the signal follows a move: the start is measured, then a point two
+steps away, `latency_exposure` (10) times as long. Its shots, counted from
+the end of the move, give a dead time and a time constant (a step response
+fitted to them), and the scan's settling time is raised by dead time + 3
+time constants (printed). This needs shot-resolved feedback, a bs detector
+such as `eos.weighted_diff`; with an EPICS counter it says so and skips.
+The time is measured after the settling time already given: start with
+`settling_time=0` to measure all of it.
 
 ## What is recorded
 

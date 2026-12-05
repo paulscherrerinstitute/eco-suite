@@ -22,6 +22,23 @@ NAMES = ["par_x", "par_z", "par_rx", "mir_rz", "mir_rx", "delay"]
 STEPS = np.array([0.03, 0.03, 0.1, 0.05, 0.05, 0.08])
 
 
+@pytest.fixture(autouse=True)
+def no_answer(monkeypatch):
+    """The end-of-run question gets no answer: its default is taken."""
+    import inputimeout
+
+    from eco.acquisition import scan as scan_module
+
+    asked = []
+
+    def timeout(prompt, timeout):
+        asked.append(prompt)
+        raise inputimeout.TimeoutOccurred()
+
+    monkeypatch.setattr(scan_module, "_inputimeout_nonblocking", timeout)
+    return asked
+
+
 @pytest.fixture
 def sim(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # the monitor counter stores its data here
@@ -359,17 +376,8 @@ def test_back_to_the_start(sim, monkeypatch):
     assert t.par_x.get_current_value() == pytest.approx(0.02)
 
 
-def test_unfinished_run_offers_the_way_back(sim, monkeypatch):
-    from eco.acquisition import scan as scan_module
-
+def test_unfinished_run_offers_the_way_back(sim, no_answer):
     t = _quiet(sim)
-    asked = []
-
-    def answer(prompt, timeout):
-        asked.append(prompt)
-        return "y"
-
-    monkeypatch.setattr(scan_module, "_inputimeout_nonblocking", answer)
     t.par_x.set_target_value(0.02).wait()
     s = Scans().optimize(
         [t.par_x, 0.03], exposure_def=0.05, feedback=t.signal, check=0,
@@ -385,13 +393,149 @@ def test_unfinished_run_offers_the_way_back(sim, monkeypatch):
     s.callbacks_end_step.append(stop_after_four)
     s.scan_all()
     assert any(x != pytest.approx(0.02) for x in calls)  # it did move
-    assert asked and t.par_x.get_current_value() == pytest.approx(0.02)
     assert s.scan_info["outcome"]["state"] == "stopped"
-    # a complete run is not asked and stays at the best point
-    asked.clear()
-    s2 = Scans().optimize(
+    # no answer: back to the start, and the question said where it was
+    assert "NOT at the optimum" in no_answer[-1]
+    assert t.par_x.get_current_value() == pytest.approx(0.02)
+
+
+def test_complete_run_says_it_is_at_the_optimum_and_stays(sim, no_answer, capsys):
+    t = _quiet(sim)
+    s = Scans().optimize(
         [t.par_x, 0.03], exposure_def=0.05, feedback=t.signal, check=0,
         settling_time=0.01, plot=False, state_file=None,
     )
-    assert not asked
-    assert t.par_x.get_current_value() == pytest.approx(s2.optimizer.best()["sim.thz_focus.par_x"])
+    assert "at the optimum" in no_answer[-1]
+    assert t.par_x.get_current_value() == pytest.approx(s.optimizer.best()["sim.thz_focus.par_x"])
+    r = s.optimizer.result()
+    assert r["best"] > r["start"] and r["percent"] > 0
+    assert "signal at the start" in capsys.readouterr().out
+
+
+def test_answer_n_after_a_complete_run_goes_back(sim, monkeypatch):
+    from eco.acquisition import scan as scan_module
+
+    monkeypatch.setattr(scan_module, "_inputimeout_nonblocking", lambda prompt, timeout: "n")
+    t = _quiet(sim)
+    t.par_x.set_target_value(0.02).wait()
+    Scans().optimize(
+        [t.par_x, 0.03], exposure_def=0.05, feedback=t.signal, check=0,
+        settling_time=0.01, plot=False, state_file=None,
+    )
+    assert t.par_x.get_current_value() == pytest.approx(0.02)
+
+
+# -- find_steps, find_latency ----------------------------------------------------
+
+
+def test_find_steps_goes_up_the_decades_to_the_step_and_limits():
+    w = np.array([0.002, 3e-13])  # peak widths: mm and s
+
+    def f(x):
+        return math.exp(-0.5 * ((x[0] / w[0]) ** 2 + (x[1] / w[1]) ** 2))
+
+    hints = [1e-6, 1e-15]
+    bounds = [(-h * 1e4, h * 1e4) for h in hints]
+    opt = Optimizer([0, 0], hints, bounds, names=["x", "delay"], find_steps=True, check=0, verbose=False)
+    drive(opt, f, 0.01)
+    # a 10 % drop of a Gaussian is at 0.46 widths
+    assert opt.steps == pytest.approx(0.46 * w, rel=0.25)
+    for i in range(2):
+        low, high = opt.bounds[i]
+        # the signal is below 30 % beyond 1.55 widths: limits a bit further
+        assert 1.5 * w[i] < high < 6 * w[i] and -6 * w[i] < low < -1.5 * w[i]
+    assert f(opt.absolute(opt.best_u)) > 0.97
+    st = opt.state()
+    assert st["find_steps"]["delay"]["found"]
+    assert "find_steps" in opt.summary()
+
+
+def test_find_steps_without_a_change_keeps_the_given_step():
+    opt = Optimizer([0], [1e-3], [(-1, 1)], find_steps=True, check=0, verbose=False)
+    drive(opt, lambda x: 1.0, 0.01)
+    assert not opt.find_result["axis0"]["found"] and opt.steps[0] == pytest.approx(1e-3)
+
+
+def test_step_response_dead_time_and_time_constant():
+    rng = np.random.default_rng(0)
+    t = np.arange(2000) / 100
+    y = np.where(t < 3.0, 1.0, 0.4 + 0.6 * np.exp(-(t - 3.0) / 1.5)) + 0.05 * rng.normal(size=t.size)
+    r = optimize.step_response(y, np.arange(2000) + 10**9, y_before=1.0)
+    assert r["clear"] and r["dead_time"] == pytest.approx(3.0, abs=0.4) and r["tau"] == pytest.approx(1.5, rel=0.25)
+    assert r["settling_time"] == pytest.approx(r["dead_time"] + 3 * r["tau"])
+    fast = optimize.step_response(0.4 + 0.05 * rng.normal(size=2000), None, y_before=1.0)
+    assert fast["clear"] and fast["settling_time"] == 0.0
+    none = optimize.step_response(1.0 + 0.05 * rng.normal(size=2000), None, y_before=1.0)
+    assert not none["clear"]
+
+
+def test_find_latency_uses_the_shots_of_the_long_point():
+    """The strategy alone, with a fake driver handing out shots: a signal that
+    follows a move along x with a 2 s dead time."""
+    rng = np.random.default_rng(1)
+
+    def f(x):
+        return math.exp(-0.5 * (x[0] / 0.05) ** 2)
+
+    opt = Optimizer([0.0], [0.03], [(-0.3, 0.3)], find_latency=0, check=0, verbose=False, exposure=200)
+    shots = {}
+
+    def series_of(k):
+        return shots.get(k)
+
+    opt.series_of = series_of
+    k = 0
+    previous = f([0.0])
+    while True:
+        plan = opt.plan(10**6)
+        if not len(plan):
+            break
+        for x, exposure in zip(plan.positions, plan.exposures):
+            value = f(x)
+            n = int(exposure)
+            t = np.arange(n) / 100
+            y = np.where(t < 2.0, previous, value) + 0.01 * rng.normal(size=n)
+            shots[k] = (y, np.arange(n) + 10**9)
+            opt.add([x], [float(np.mean(y[n // 2:]))], [0.01 / math.sqrt(n / 2)])
+            previous = value
+            k += 1
+    assert opt.latency["clear"] and opt.latency["dead_time"] == pytest.approx(2.0, abs=0.3)
+    assert opt.phase.count("latency") >= 1 and "latency" in opt.summary()
+
+
+def test_driver_hands_out_the_shots_of_a_step():
+    """OptimizeDriver._series_of reads a bs counter's bin of one step (the
+    interface of BsStreamCounter.scan_bins: channels, bin, eventids)."""
+    import weakref
+
+    class Bins:
+        channels = {"eos.weighted_diff": None}
+
+        def bin(self, name, idx):
+            return [float(idx), float(idx) + 1, None]
+
+        def eventids(self, name, idx):
+            return [100, 101, 102]
+
+    class Counter:
+        def scan_bins(self, scan):
+            return Bins()
+
+    def feedback(scan):
+        return (0.0, 1.0, 1)
+
+    feedback.counter, feedback.channel = Counter(), None
+
+    class Scan:
+        pass
+
+    opt = Optimizer([0.0], [1.0], [(-5, 5)], verbose=False)
+    driver = optimize.OptimizeDriver(opt, [object()], feedback, 10, plot=False, state_file=None)
+    scan = Scan()
+    driver._scan = weakref.ref(scan)
+    samples, ids = driver._series_of(3)
+    assert samples[:2] == pytest.approx([3.0, 4.0]) and np.isnan(samples[2])
+    assert ids == pytest.approx([100, 101, 102])
+    # an EPICS counter has no shots
+    feedback.counter = object()
+    assert driver._series_of(3) is None
