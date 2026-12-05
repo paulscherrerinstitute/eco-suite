@@ -2361,7 +2361,9 @@ class Scans(Assembly):
             calibrated axes are searched alone, then follow with the stored
             coefficients, and line searches run along the stored
             directions. Axes may be given without step (``[adj]``): the
-            stored one is used.
+            stored one is used. "last": the newest stored one over the same
+            axes (find_last), if any; with find_steps=True its steps replace
+            the given ones and find_steps runs only if there is none.
         state_file: where data and model are written while it runs ("auto":
             next to the counters' data, the name is printed; None: nowhere).
             ``scans.load_optimization(file)`` reads it back.
@@ -2422,6 +2424,20 @@ class Scans(Assembly):
         budget = adaptive.parse_duration(budget)
         if explore and budget is None and max_points is None:
             print("optimize: explore without budget= or max_points= runs until the region is mapped")
+        if isinstance(prior, str) and prior == "last":
+            from eco.elements.protocols import resolve_lazy
+
+            names = [optimize._name(resolve_lazy(a[0] if isinstance(a, (list, tuple)) else a)) for a in axes]
+            prior = optimize.find_last(names)
+            if prior is None:
+                print("optimize: prior='last': no stored optimisation of these axes"
+                      + ("; finding the steps" if find_steps else "; starting without"))
+            else:
+                print(f"optimize: prior='last': {prior}")
+                if find_steps:
+                    # what find_steps would find is in the prior: its steps
+                    find_steps = False
+                    axes = [[a[0], None, *a[2:]] if isinstance(a, (list, tuple)) else [a] for a in axes]
         prior_state = optimize.read_state(prior) if prior is not None else None
         if find_steps and prior_state is not None:
             raise ValueError("optimize: find_steps and prior= exclude each other (the prior has its steps)")

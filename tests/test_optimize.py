@@ -359,6 +359,16 @@ def test_scan_explores_stores_and_reloads(sim, tmp_path):
     assert q.optimizer.state_file is None
     assert q.optimizer.strategy.steps == pytest.approx([0.03, 0.05])
     assert q.optimizer.strategy.n_points < 40
+    # prior="last": the newest stored one over the same axes; with
+    # find_steps its steps replace the given ones, nothing is searched
+    assert optimize.find_last(["mir_rz", "par_x"]) == path
+    assert optimize.find_last(["par_x"]) is None
+    q2 = Scans().optimize(
+        [t.mir_rz, 1.0], [t.par_x, 1.0], exposure_def=0.05, feedback=t.signal, prior="last",
+        find_steps=True, check=0, settling_time=0.01, plot=False, state_file=None,
+    )
+    assert q2.optimizer.strategy.steps == pytest.approx([0.05, 0.03])
+    assert not q2.optimizer.strategy.find_result
 
 
 def test_back_to_the_start(sim, monkeypatch):

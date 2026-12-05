@@ -814,12 +814,11 @@ class Optimizer:
         self.best_u, self.best_y = center.copy(), f0
         self._say(f"find_steps: start {f0:.4g}, noise {self.sigma:.2g}")
         self.find_result = {}
-        found = []
         for i in range(self.n):
             res = yield from self._find_axis(i, f0)
             self.find_result[self.names[i]] = res
-            found.append(res)
-        for i, res in enumerate(found):
+            # at once: the axis sits at its centre (0 in either unit) while the
+            # others are searched, and its move tolerance follows the step found
             self._rescale_axis(i, res["step"], res["low"], res["high"])
         self._store()
 
@@ -1921,16 +1920,8 @@ class OptimizeDriver(_Results, AdaptiveDriver):
             return Path(spec)
         from datetime import datetime
 
-        from eco.acquisition import counters
-
-        directory = counters.DEFAULT_STORAGE_DIR
-        if callable(directory):
-            try:
-                directory = directory()
-            except Exception:
-                directory = "./"
         mode = self.strategy.state()["mode"]
-        return Path(directory) / f"{datetime.now():%Y-%m-%d_%H:%M:%S}.{mode}.json"
+        return storage_dir() / f"{datetime.now():%Y-%m-%d_%H:%M:%S}.{mode}.json"
 
     def _store(self):
         scan = self._scan() if self._scan is not None else None
@@ -2154,6 +2145,54 @@ def write_state(path, state, description=""):
         json.dump(data, f)
     os.replace(tmp, path)
     ensure_group_writable(path)
+
+
+def storage_dir():
+    """Where optimisations are stored by default (next to the counters'
+    data: ``counters.DEFAULT_STORAGE_DIR``)."""
+    from eco.acquisition import counters
+
+    directory = counters.DEFAULT_STORAGE_DIR
+    if callable(directory):
+        try:
+            directory = directory()
+        except Exception:
+            directory = "./"
+    return Path(directory)
+
+
+def find_last(names, directory=None, max_files=500):
+    """The newest stored optimisation or map (``*.optimize.json``,
+    ``*.quick.json``, ``*.explore.json`` in `directory`, default
+    storage_dir()) whose axes are the same as `names` (in any order;
+    names match as in load()) and that has a model (directions); None if
+    there is none."""
+    import json
+
+    directory = Path(directory) if directory is not None else storage_dir()
+    try:
+        files = [f for f in directory.glob("*.json")
+                 if f.name.endswith((".optimize.json", ".quick.json", ".explore.json"))]
+    except OSError:
+        return None
+    files.sort(key=lambda f: f.name, reverse=True)  # names start with the time
+    names = [str(n) for n in names]
+    for f in files[:max_files]:
+        try:
+            with open(f) as fh:
+                state = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(state, dict) or state.get("kind") != Optimizer.STATE_KIND:
+            continue
+        axes = [str(a) for a in state.get("axes", [])]
+        if len(axes) != len(names):
+            continue
+        hits = [_match_name(n, axes) for n in names]
+        # finished far enough to have a model (an aborted find_steps has none)
+        if None not in hits and len(set(hits)) == len(names) and state.get("directions"):
+            return f
+    return None
 
 
 def read_state(source):

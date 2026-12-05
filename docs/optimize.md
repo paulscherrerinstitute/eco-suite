@@ -108,7 +108,7 @@ scans.optimize(*axes, exposure_def=..., feedback=..., follow=None, limits=10,
 | `settling_time` | wait after each move. Give one if the detector reports with a delay. |
 | `explore` | map around the optimum afterwards instead of the check: `True`, or a time (`"30min"`) as budget. See [Mapping](#mapping-explore) |
 | `explore_level`, `explore_tol` | the mapped region: where the model allows more than this share of the peak; mapped when the uncertainty is below this share of the signal |
-| `prior` | a stored optimisation or map (file, `scan.optimizer`, `scans.load_optimization(...)`): no probing, its directions and follow coefficients are used. Axes may be given as `[adjustable]` (stored step) |
+| `prior` | a stored optimisation or map (file, `scan.optimizer`, `scans.load_optimization(...)`): no probing, its directions and follow coefficients are used. Axes may be given as `[adjustable]` (stored step). `"last"`: the newest stored run over the same axes |
 | `state_file` | where data and model are written (`"auto"`: next to the counters' data; `None`: nowhere) |
 | `return_at_end` | `"ask"` (default): result printed and plotted, then stay at the optimum or go back. `True`: always back to the start; `False`: stay, no question. See [End of the run](#end-of-the-run) |
 | `find_steps` | the given steps are only orders of magnitude: step and limits per axis are found first. See [Steps and limits found](#steps-and-limits-found-find-steps-timing-find-latency) |
@@ -386,6 +386,17 @@ searches along the stored directions. On the simulation, after a drift of
 points instead of 205. Axes may get their own step (`[t.par_x, 0.02]`); axes
 the stored run did not have are searched on their own. `explore=` works
 with a prior too.
+
+`prior="last"` takes the newest stored run over the same axes (in any
+order) from the storage directory, one that got as far as a model. Together
+with `find_steps=True` it is the automatic choice: the steps of the last run
+if there is one (the given steps are then ignored and nothing is searched),
+otherwise find them now:
+
+```python
+s = det.scans.optimize([t.x, 2e-3], [t.ry, 1e-3], exposure_def=200,
+                       find_steps=True, prior="last")
+```
 
 ## On the beamline
 
