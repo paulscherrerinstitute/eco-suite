@@ -26,6 +26,9 @@ namespace.append_obj(
     name="las",
     module_name="eco.loptics.bernina_laser",
     pvname="SLAAR21-LMOT",
+    # per experiment: {"delaystage_pump": "delaystage_beam1", ...} renames
+    # las components (see LaserBernina); no entry: the default names
+    names=NamespaceComponent(namespace, "config_bernina.las_names", get_current_value=True, default=None),
 )
 namespace.append_obj(
     "PositionMonitors",

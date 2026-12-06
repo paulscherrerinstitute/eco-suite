@@ -1174,10 +1174,59 @@ class Phaseshifter_MK2(Assembly):
         return self.target() * 1e-12
 
 
+def _rename_table(names):
+    """``{"default": "new"}`` from `names` (a dict, a lazy config entry or
+    None); entries that are not two different, valid identifiers are left out
+    with a message, so a typo in config_bernina never stops the laser from
+    initialising."""
+    from ..elements.protocols import resolve_lazy
+
+    try:
+        names = resolve_lazy(names)
+        if hasattr(names, "get_current_value"):
+            names = names.get_current_value()
+    except Exception as e:
+        print(f"las: could not read the component names ({e}); keeping the default names")
+        return {}
+    table = {}
+    for old, new in dict(names or {}).items():
+        if isinstance(old, str) and isinstance(new, str) and old.isidentifier() and new.isidentifier() and old != new:
+            table[old] = new
+        else:
+            print(f"las: ignoring the name entry {old!r}: {new!r} (two different Python names needed)")
+    return table
+
+
 class LaserBernina(Assembly):
-    def __init__(self, pvname, name=None):
+    """The Bernina laser: delay stages, attenuators, phase shifters, ...
+
+    `names` renames components for an experiment, ``{"default name": "new
+    name"}`` -- in Bernina from ``config_bernina.las_names``, e.g.
+    ``{"delaystage_pump": "delaystage_beam1", "delay_pump": "delay_beam1"}``
+    when that stage delays one beam of a double pump. A renamed component
+    shows, is memorised and recalled under its new name; the default name
+    stays an attribute pointing to the same object, so scripts and older
+    memories that use it keep working."""
+
+    def __init__(self, pvname, name=None, names=None):
         super().__init__(name=name)
         self.pvname = pvname
+        self._renames = _rename_table(names)
+        self._renamed = {}
+        self._build()
+        unused = sorted(set(self._renames) - set(self._renamed))
+        if unused:
+            print(f"las: config_bernina.las_names has unknown component(s) {unused}; known: see las.__dict__")
+
+    def _append(self, *args, name=None, **kwargs):
+        new = self._renames.get(name, name)
+        out = super()._append(*args, name=new, **kwargs)
+        if new != name and new in self.__dict__:
+            self.__dict__[name] = self.__dict__[new]  # the default name keeps working
+            self._renamed[name] = new
+        return out
+
+    def _build(self):
 
         self._append(
             PhaseshifterOrig,
