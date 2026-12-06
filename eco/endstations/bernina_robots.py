@@ -258,6 +258,18 @@ class StaeubliTx200(Assembly):
                         config_adj=jf_config,
                         name=robot_config.jf_name(),
                     )
+                    # which Jungfrau that is, in the robot's own display: the id
+                    # comes from config_bernina.robot_config.jf_id, and a stale
+                    # one (a detector no longer mounted) is otherwise invisible
+                    # until its streams fail
+                    jf_id = robot_config.jf_id()
+                    self._append(
+                        DetectorGet,
+                        lambda: jf_id,
+                        name=f"{robot_config.jf_name()}_jf_id",
+                        is_status=True,
+                        is_display=True,
+                    )
                     if "JF01" in robot_config.jf_id():
                         tool = "t_JF01T03"
                         if robot_config.jf_vertical():
