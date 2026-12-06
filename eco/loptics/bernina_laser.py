@@ -1174,10 +1174,17 @@ class Phaseshifter_MK2(Assembly):
         return self.target() * 1e-12
 
 
-def _rename_table(names):
-    """``{"default": "new"}`` from `names` (a dict, a lazy config entry or
-    None); entries that are not two different, valid identifiers are left out
-    with a message, so a typo in config_bernina never stops the laser from
+#: the pump delay stage; `las.delaystage_pump`, `delay_pump`, `advance_pump`
+#: unless config_bernina.las.delaystage_names says otherwise
+PUMP_STAGE_PV = "SLAAR21-LMOT-M522:MOTOR_1"
+DEFAULT_DELAYSTAGE_NAMES = {"pump": PUMP_STAGE_PV}
+
+
+def _delaystage_names(names):
+    """``{"key": "PV name of the motor record"}`` from `names` (a dict, a
+    lazy config entry or None -> DEFAULT_DELAYSTAGE_NAMES). Entries whose key
+    is not a Python name or whose PV is not a string are left out with a
+    message, so a typo in config_bernina never stops the laser from
     initialising."""
     from ..elements.protocols import resolve_lazy
 
@@ -1186,45 +1193,69 @@ def _rename_table(names):
         if hasattr(names, "get_current_value"):
             names = names.get_current_value()
     except Exception as e:
-        print(f"las: could not read the component names ({e}); keeping the default names")
-        return {}
+        print(f"las: could not read config_bernina.las.delaystage_names ({e}); using {DEFAULT_DELAYSTAGE_NAMES}")
+        names = None
+    if not names:
+        return dict(DEFAULT_DELAYSTAGE_NAMES)
     table = {}
-    for old, new in dict(names or {}).items():
-        if isinstance(old, str) and isinstance(new, str) and old.isidentifier() and new.isidentifier() and old != new:
-            table[old] = new
+    for key, pv in dict(names).items():
+        if isinstance(key, str) and key.isidentifier() and isinstance(pv, str) and pv.strip():
+            table[key] = pv.strip()
         else:
-            print(f"las: ignoring the name entry {old!r}: {new!r} (two different Python names needed)")
+            print(f"las: ignoring the delay stage entry {key!r}: {pv!r} (a Python name and a PV name needed)")
     return table
 
 
 class LaserBernina(Assembly):
     """The Bernina laser: delay stages, attenuators, phase shifters, ...
 
-    `names` renames components for an experiment, ``{"default name": "new
-    name"}`` -- in Bernina from ``config_bernina.las_names``, e.g.
-    ``{"delaystage_pump": "delaystage_beam1", "delay_pump": "delay_beam1"}``
-    when that stage delays one beam of a double pump. A renamed component
-    shows, is memorised and recalled under its new name; the default name
-    stays an attribute pointing to the same object, so scripts and older
-    memories that use it keep working."""
+    `delaystage_names`, in Bernina ``config_bernina.las.delaystage_names``,
+    lists the delay stages that change with the experiment's beam layout:
+    ``{"key": "PV of the motor record"}``, e.g. ``{"pulse2":
+    "SLAAR21-LMOT-M522:MOTOR_1"}`` gives ``las.delaystage_pulse2`` (mm),
+    ``las.delay_pulse2`` (s) and ``las.advance_pulse2`` (= -delay). Without it:
+    ``{"pump": PUMP_STAGE_PV}``, i.e. ``delaystage_pump``/``delay_pump``/
+    ``advance_pump`` as always. When the pump stage (PUMP_STAGE_PV) has
+    another key, its old names stay attributes pointing to the new objects, so
+    scripts and older memories using ``las.delay_pump`` keep working."""
 
-    def __init__(self, pvname, name=None, names=None):
+    def __init__(self, pvname, name=None, delaystage_names=None):
         super().__init__(name=name)
         self.pvname = pvname
-        self._renames = _rename_table(names)
-        self._renamed = {}
+        self._delaystage_names = _delaystage_names(delaystage_names)
         self._build()
-        unused = sorted(set(self._renames) - set(self._renamed))
-        if unused:
-            print(f"las: config_bernina.las_names has unknown component(s) {unused}; known: see las.__dict__")
 
-    def _append(self, *args, name=None, **kwargs):
-        new = self._renames.get(name, name)
-        out = super()._append(*args, name=new, **kwargs)
-        if new != name and new in self.__dict__:
-            self.__dict__[name] = self.__dict__[new]  # the default name keeps working
-            self._renamed[name] = new
-        return out
+    def _append_delaystage(self, key, pv):
+        self._append(MotorRecord, pv, name=f"delaystage_{key}", is_setting=True)
+        stage = self.__dict__[f"delaystage_{key}"]
+        self._append(DelayTime, stage, name=f"delay_{key}", is_setting=True)
+        delay = self.__dict__[f"delay_{key}"]
+        self._append(
+            AdjustableVirtual,
+            [delay],
+            lambda t: -t,
+            lambda t: [-t],
+            name=f"advance_{key}",
+            is_setting=False,
+            is_display=False,
+        )
+        return stage
+
+    def _append_delaystages(self):
+        """The delay stages of `delaystage_names` (see the class doc)."""
+        self._pump_stage = None
+        for key, pv in self._delaystage_names.items():
+            try:
+                stage = self._append_delaystage(key, pv)
+            except Exception as e:
+                print(f"las: delay stage {key} ({pv}) not added: {e}")
+                continue
+            if pv == PUMP_STAGE_PV and self._pump_stage is None:
+                self._pump_stage = stage
+                if key != "pump":  # old names keep working
+                    for kind in ("delaystage", "delay", "advance"):
+                        if f"{kind}_{key}" in self.__dict__:
+                            self.__dict__[f"{kind}_pump"] = self.__dict__[f"{kind}_{key}"]
 
     def _build(self):
 
@@ -1429,28 +1460,7 @@ class LaserBernina(Assembly):
             is_display=True,
         )
 
-        self._append(
-            MotorRecord,
-            "SLAAR21-LMOT-M522:MOTOR_1",
-            name="delaystage_pump",
-            is_setting=True,
-        )
-        self._append(
-            DelayTime,
-            self.delaystage_pump,
-            name="delay_pump",
-            is_setting=True,
-        )
-
-        self._append(
-            AdjustableVirtual,
-            [self.delay_pump],
-            lambda t: -t,
-            lambda t: [-t],
-            name="advance_pump",
-            is_setting=False,
-            is_display=False,
-        )
+        self._append_delaystages()  # config_bernina.las.delaystage_names
 
         self._append(
             SmaractRecord,
@@ -1491,12 +1501,13 @@ class LaserBernina(Assembly):
             name="delay_twin",
             is_setting=True,
         )
-        self._append(
-            DelayTime,
-            self.delaystage_pump,
-            name="delay_compensation",
-            is_setting=True,
-        )
+        if self._pump_stage is not None:  # built on the pump stage, wherever it is listed
+            self._append(
+                DelayTime,
+                self._pump_stage,
+                name="delay_compensation",
+                is_setting=True,
+            )
         self._append(
             MotorRecord,
             "SLAAR21-LMOT-M555:MOT",
@@ -1509,12 +1520,13 @@ class LaserBernina(Assembly):
             name="hwp_compressor",
             is_setting=True,
         )
-        self._append(
-            DelayTime,
-            self.delaystage_pump,
-            name="delay_m2",
-            is_setting=True,
-        )
+        if self._pump_stage is not None:  # built on the pump stage, wherever it is listed
+            self._append(
+                DelayTime,
+                self._pump_stage,
+                name="delay_m2",
+                is_setting=True,
+            )
         self._append(
             MotorRecord,
             "SLAAR21-LMOT-M521:MOTOR_1",
