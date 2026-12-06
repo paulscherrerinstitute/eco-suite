@@ -381,8 +381,9 @@ def test_parse_triple_as_people_write_it():
 
 
 def test_interactive_create_crystal(rs, monkeypatch):
-    answers = iter(["", "3", "", "", "", "", "",
+    answers = iter(["", "", "3", "", "", "", "", "",   # name, no CIF, lattice
                     "(1,1,1)",                        # surface normal
+                    "",                               # mount angles: all 0
                     "phi", "(0,0,1)", "phi",          # a lab word at the hkl question is explained, re-asked
                     "1,0,0", "up"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
@@ -401,7 +402,7 @@ def test_interactive_create_crystal(rs, monkeypatch):
 
 
 def test_interactive_crystal_without_surface(rs, monkeypatch):
-    answers = iter(["", "3", "", "", "", "", "", "none", "", "", "", ""])
+    answers = iter(["", "", "3", "", "", "", "", "", "none", "", "", "", "", ""])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     with contextlib.redirect_stdout(io.StringIO()):
         c = rs.create_crystal("bare")
@@ -618,3 +619,55 @@ def test_widget_energy_row(rs):
     assert rs.constraints._base_dict()["energy"] == [5000.0, 20000.0]
     app._load_preset(next(iter(app.presets)))                   # a setup holds the energy again
     assert app.energy_fix.value
+
+
+def test_new_ub_mount_angles_follow_the_constraints(rs, monkeypatch):
+    """On a surface diffractometer (chi held at 90) the mount is described at
+    chi = 90 by default: the phi axis is then vertical, and a direction given
+    there is stored with that position, so (001) "up" really is up at chi = 90."""
+    c = rs.create_crystal("sto", unit_cell=dict(a=3.905, b=3.905, c=3.905, alpha=90, beta=90, gamma=90))
+    _set(rs, mu=0, eta=0, chi=90)
+    # name, a..gamma, normal, mount angles, 1st hkl, its lab dir, 2nd hkl, its lab dir: all defaults
+    answers = iter([""] * 15)
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda p="": (prompts.append(p), next(answers))[1])
+    with contextlib.redirect_stdout(io.StringIO()):
+        c.new_ub()
+    mount = next(p for p in prompts if p.startswith("Mount angles"))
+    assert "[0 0 90 0]" in mount
+    first = next(p for p in prompts if "the phi axis is" in p)
+    assert "(the phi axis is y-)" in first and "[y+]" in first
+    assert c.orientations()[0]["position"] == rc.angles_to_position(
+        dict(mu=0, delta=0, gamma=0, eta=0, chi=90, phi=0))
+    # (001) points up with chi = 90, phi = 0
+    R = rc.GEOMETRY.sample_matrix(dict(chi=90))
+    q = R @ c._ub() @ [0, 0, 1]
+    assert np.allclose(q / np.linalg.norm(q), [0, 1, 0], atol=1e-9)
+    # (100) along the beam
+    q = R @ c._ub() @ [1, 0, 0]
+    assert np.allclose(q / np.linalg.norm(q), [0, 0, 1], atol=1e-9)
+
+
+def test_new_ub_without_constraints_keeps_all_zero(rs, monkeypatch):
+    c = rs.create_crystal("si2", unit_cell=dict(a=5.431, b=5.431, c=5.431, alpha=90, beta=90, gamma=90))
+    answers = iter([""] * 15)
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda p="": (prompts.append(p), next(answers))[1])
+    with contextlib.redirect_stdout(io.StringIO()):
+        c.new_ub()
+    assert any("(the phi axis is x-)" in p and "[x+]" in p for p in prompts)
+    assert c.orientations()[0]["position"] is None
+
+
+def test_new_ub_circle_names_at_the_mount_angles(rs, monkeypatch):
+    c = rs.create_crystal("sto2", unit_cell=dict(a=3.905, b=3.905, c=3.905, alpha=90, beta=90, gamma=90))
+    _set(rs, mu=0, eta=0, chi=90)
+    answers = iter([""] * 10 + ["", "phi", "", ""])   # name, CIF, lattice, normal, mount, 1st hkl, "phi", ...
+    monkeypatch.setattr("builtins.input", lambda p="": next(answers))
+    with contextlib.redirect_stdout(io.StringIO()):
+        c.new_ub()
+    R = rc.GEOMETRY.sample_matrix(dict(chi=90))
+    phi_axis = R @ np.asarray(rc.GEOMETRY.sample[-1].axis, float)
+    assert np.allclose(phi_axis, [0, -1, 0], atol=1e-12)
+    q = R @ c._ub() @ [0, 0, 1]
+    assert np.allclose(q / np.linalg.norm(q), phi_axis, atol=1e-9)

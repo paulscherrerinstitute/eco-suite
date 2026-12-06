@@ -453,7 +453,7 @@ class RecSpace(Assembly):
             except (ValueError, IndexError):
                 continue
 
-    def create_crystal(self, name=None, unit_cell=None, space_group=None):
+    def create_crystal(self, name=None, unit_cell=None, space_group=None, cif=None):
         """Create a new crystal on this diffractometer and return it.
 
         Without ``unit_cell`` everything is asked interactively (``new_ub``):
@@ -463,6 +463,8 @@ class RecSpace(Assembly):
         orientations or reflections and run ``calc_ub()`` next. The new
         crystal is then ``self.<name>``. See ``RecSpace`` for an example.
         ``space_group`` (optional, e.g. "Fd-3m"): see ``set_space_group``.
+        ``cif``: a CIF file for lattice, space group and atoms instead
+        (``load_cif``); without ``unit_cell`` the rest is still asked.
         """
         if name is None:
             name = self._ask_name()
@@ -470,8 +472,10 @@ class RecSpace(Assembly):
             raise ValueError(f"Crystal {name} already exists, use activate_crystal('{name}').")
         crystal = self._append_crystal(name)
         self._register(name)
+        if cif is not None:
+            crystal.load_cif(cif)
         if unit_cell is None:
-            crystal.new_ub()
+            crystal.new_ub(cif=cif)
         else:
             crystal.set_unit_cell(unit_cell.get("name", name), **{k: v for k, v in unit_cell.items() if k != "name"})
         if space_group is not None:
@@ -696,7 +700,9 @@ class RecSpaceCrystal(Assembly):
 
     Orientation (UB), with directions in the lab frame at all angles 0
     (``frame()``: z+ along the beam, y+ up, x+ = y x z, left looking along
-    the beam; the phi axis is x-):
+    the beam; the phi axis is x- at chi = 0, y- at chi = 90) or at given
+    mount angles (``add_orientation(..., position=...)``; ``new_ub()`` asks
+    for them, default the constrained values, e.g. chi = 90):
 
     - ``set_surface_normal(hkl)``: which lattice planes form the surface
       (for betain, betaout, bin_eq_bout), independent of the orientations
@@ -914,22 +920,40 @@ class RecSpaceCrystal(Assembly):
         self.u_matrix.set_target_value(U.tolist()).wait()
         self.ub_matrix.set_target_value((U @ rc.lattice_b(uc)).tolist()).wait()
 
-    def new_ub(self):
+    def new_ub(self, cif=None):
         """Set lattice, surface normal and two mounting directions
         interactively and calculate UB.
 
         The surface normal (which lattice planes form the surface) is asked
-        on its own; the mounting directions are given as they lie with all
-        diffractometer angles at 0, in the diffractometer's own frame
-        (``frame()``), e.g. (001) along "x+" and (110) along "beam".
+        on its own; the mounting directions are given as they lie with the
+        sample circles at the mount angles (asked first; default the values
+        the constraints hold them at, e.g. chi = 90 on gps, else 0), in the
+        lab frame (``frame()``), e.g. (001) along "x+" and (110) along "beam".
+        The lattice can come from a CIF file instead (``cif``, or a path
+        given at the first question; ``load_cif``).
         """
         crystal_name = input(f"Name of the crystal: ({self.name})") or str(self.name)
-        a = float(input("Lattice constant a (1): ") or 1)
-        b = float(input(f"Lattice constant b ({a}): ") or a)
-        c = float(input(f"Lattice constant c ({a}): ") or a)
-        alpha = float(input("Angle alpha (90): ") or 90)
-        beta = float(input(f"Angle beta ({alpha}): ") or alpha)
-        gamma = float(input(f"Angle gamma ({alpha}): ") or alpha)
+        if cif is None:
+            while True:
+                text = input("CIF file for lattice, space group and atoms (Enter: type the lattice): ").strip()
+                if not text:
+                    break
+                try:
+                    self.load_cif(text.strip("'\""))
+                    cif = text
+                    break
+                except Exception as e:
+                    print(f"  could not read it: {type(e).__name__}: {e}")
+        if cif is not None:
+            uc = self.unit_cell()
+            a, b, c, alpha, beta, gamma = (float(uc[k]) for k in ("a", "b", "c", "alpha", "beta", "gamma"))
+        else:
+            a = float(input("Lattice constant a (1): ") or 1)
+            b = float(input(f"Lattice constant b ({a}): ") or a)
+            c = float(input(f"Lattice constant c ({a}): ") or a)
+            alpha = float(input("Angle alpha (90): ") or 90)
+            beta = float(input(f"Angle beta ({alpha}): ") or alpha)
+            gamma = float(input(f"Angle gamma ({alpha}): ") or alpha)
 
         def ask_hkl(prompt, default, allow_none=False):
             while True:
@@ -950,14 +974,24 @@ class RecSpaceCrystal(Assembly):
             while True:
                 text = input(prompt).strip() or default
                 try:
-                    return rc.lab_direction(text)
+                    return circle_at_mount(text) or rc.lab_direction(text)
                 except ValueError as e:
                     print(f"  {e}")
+
+        def circle_at_mount(text):
+            # 'phi', '-chi', ...: that circle's axis with the sample circles at the mount angles
+            name = text.strip().lower().strip("+- ")
+            names = [c.name for c in rc.GEOMETRY.sample]
+            if name not in names:
+                return None
+            R = np.eye(3)
+            for c in rc.GEOMETRY.sample[:names.index(name)]:
+                R = R @ c.matrix(mount.get(c.name, 0.0))
+            return (R @ np.asarray(rc.lab_direction(text), float) + 0.0).tolist()
 
         def fmt(v):
             return " ".join(f"{x:g}" for x in v)
 
-        phi_axis = rc._axis_name(rc.GEOMETRY.sample[-1].axis)
         print()
         print(rc.frame_description())
         print(
@@ -971,21 +1005,30 @@ class RecSpaceCrystal(Assembly):
         )
         normal = ask_hkl("Surface normal in the crystal, h k l, or none [0 0 1]: ", [0, 0, 1], allow_none=True)
         print(
-            "\nOrientation: how the crystal is mounted, with all angles at 0, from two crystal\n"
-            "directions and where each points in the lab. The first is matched exactly; the\n"
-            "second only fixes the rotation about the first (its part perpendicular to the\n"
-            "first is used). The surface normal is a natural first direction, but any is fine."
+            "\nOrientation: how the crystal is mounted, from two crystal directions and where\n"
+            "each points in the lab (x+ left, y+ up, z+ = beam, the direction the X-rays\n"
+            "travel), with the sample circles at the mount angles asked first. The first\n"
+            "direction is matched exactly; the second only fixes the rotation about the first\n"
+            "(its part perpendicular to the first is used). The surface normal is a natural\n"
+            "first direction, but any is fine."
         )
+        mount = self._ask_mount_angles()
+        position = None if not any(mount.values()) else rc.angles_to_position(
+            {**{c: 0.0 for c in rc.POSITION_ORDER}, **mount})
+        R = rc.GEOMETRY.sample_matrix(mount)
+        phi_axis = rc._axis_name(np.round(R @ np.asarray(rc.GEOMETRY.sample[-1].axis, float), 12) + 0.0)
         first_default = normal if normal is not None else [0, 0, 1]
+        first_dir_default = "y+" if phi_axis in ("y+", "y-") else "x+"
         first = ask_hkl(f"1st direction in the crystal, h k l [{fmt(first_default)}]: ", first_default)
-        first_dir = ask_dir(f"  ... points in the lab along [x+] (the phi axis is {phi_axis}): ", "x+")
+        first_dir = ask_dir(f"  ... points in the lab along [{first_dir_default}] (the phi axis is {phi_axis}): ",
+                            first_dir_default)
         second_default = [0, 1, 0] if np.allclose(np.cross(first, [1, 0, 0]), 0) else [1, 0, 0]
         second = ask_hkl(f"2nd direction in the crystal, h k l [{fmt(second_default)}]: ", second_default)
-        second_dir = ask_dir("  ... points in the lab along [beam]: ", "beam")
+        second_dir = ask_dir("  ... points in the lab along [beam = z+, the X-ray direction]: ", "beam")
         self.set_unit_cell(crystal_name, a, b, c, alpha, beta, gamma)
         self.orientations.set_target_value([]).wait()
-        self.add_orientation(first, first_dir, tag="mount 1")
-        self.add_orientation(second, second_dir, tag="mount 2")
+        self.add_orientation(first, first_dir, position=position, tag="mount 1")
+        self.add_orientation(second, second_dir, position=position, tag="mount 2")
         if normal is None:
             self.del_surface_normal()
         else:
@@ -994,20 +1037,77 @@ class RecSpaceCrystal(Assembly):
         print(self.summary())
         print("UB was calculated - next please set the constraints (.constraints) and the limits of the diffractometer motors")
 
+    def _mount_angles_default(self) -> dict:
+        """The sample circles at which a mount is described: the values the
+        crystal's constraints hold them at (e.g. chi = 90 on a surface
+        diffractometer), the others 0."""
+        try:
+            cons = dict(self.constraints._base_dict())
+        except Exception:
+            cons = {}
+        out = {}
+        for c in rc.SAMPLE_CIRCLES:
+            try:
+                out[c] = float(cons.get(c)) + 0.0
+            except (TypeError, ValueError):
+                out[c] = 0.0
+        return out
+
+    def _ask_mount_angles(self) -> dict:
+        default = self._mount_angles_default()
+        names = " ".join(rc.SAMPLE_CIRCLES)
+        text = " ".join(f"{default[c]:g}" for c in rc.SAMPLE_CIRCLES)
+        while True:
+            answer = input(f"Mount angles {names} at which the directions below hold [{text}]: ").strip()
+            if not answer:
+                return default
+            parts = [x for x in answer.replace(",", " ").strip("()[] ").split() if x]
+            try:
+                values = [float(x) for x in parts]
+            except ValueError:
+                values = []
+            if len(values) == len(rc.SAMPLE_CIRCLES):
+                return dict(zip(rc.SAMPLE_CIRCLES, values))
+            print(f"  {len(rc.SAMPLE_CIRCLES)} numbers, {names}, e.g. {text}")
+
     def set_unit_cell(self, name_crystal, a=None, b=None, c=None, alpha=None, beta=None, gamma=None,
                       space_group=None):
         """Set the lattice. An existing U is kept and UB recalculated with the
         new lattice (diffcalc kept the old UB until the next calc_ub).
         ``space_group`` (name or number) as in ``set_space_group``; without
-        it the stored one is kept."""
+        it the stored one is kept, and so is a CIF's structure (``load_cif``)."""
         uc = {"name": name_crystal, "a": a, "b": b, "c": c, "alpha": alpha, "beta": beta, "gamma": gamma}
         if space_group is not None:
             uc["space_group"] = _space_group_name(space_group)
         elif self.unit_cell().get("space_group"):
             uc["space_group"] = self.unit_cell()["space_group"]
+        if self.unit_cell().get("structure"):
+            uc["structure"] = self.unit_cell()["structure"]
         self.unit_cell.set_target_value(uc).wait()
         if len(self.u_matrix()):
             self._set_u(self.u_matrix(), uc)
+
+    def load_cif(self, path, block=0):
+        """Lattice, space group and atom sites from a CIF file (path or its
+        text). An existing U is kept (UB follows the new lattice); the sites
+        are kept with the unit cell for the reflections app's structure
+        factors. Returns the hklforge ``Structure``."""
+        from hklforge.crystal.structure import read_cif
+
+        st = read_cif(path, block=block)
+        uc = {"name": st.name or self.name, **{k: float(st.cell[k]) for k in ("a", "b", "c", "alpha", "beta", "gamma")},
+              "structure": st.to_dict()}
+        if st.space_group is not None:
+            uc["space_group"] = st.space_group.name
+        self.unit_cell.set_target_value(uc).wait()
+        if len(self.u_matrix()):
+            self._set_u(self.u_matrix(), uc)
+        print(f"{self.name}: {st.name or 'CIF'}: a={uc['a']:g}, b={uc['b']:g}, c={uc['c']:g}, "
+              f"alpha={uc['alpha']:g}, beta={uc['beta']:g}, gamma={uc['gamma']:g}, "
+              f"space group {uc.get('space_group', 'unknown')}, {len(st.sites)} site(s)")
+        for note in st.notes:
+            print("  note:", note)
+        return st
 
     def set_space_group(self, space_group=None):
         """Space group of the crystal (name like "Fd-3m", "R-3m", "P6_3/mmc"
@@ -1405,19 +1505,35 @@ class RecSpaceCrystal(Assembly):
         return geom_page(self, hkl=None if h is None else (h, k, l), energy=energy, h2=h2,
                          detector=detector, open_browser=open_browser)
 
-    def widget_reflections(self, h=None, k=None, l=None, h2=None):
-        """Interactive solution browser: hkl, energy, constraints (with the
-        two-reflection mode, min/max solution filters and the stored setups),
-        the solution table with motor-limit check, an angle simulator (any
-        six angles -> hkl, virtual angles) and the 3D view. Inline ipywidgets in Jupyter; from a
-        terminal it opens ``widget_geom`` in the browser instead."""
+    def widget_reflections(self, h=None, k=None, l=None, h2=None, energy=None, app=None, distance=None):
+        """Interactive reflections app, inline ipywidgets in Jupyter; from a
+        terminal it opens ``widget_geom`` in the browser instead.
+
+        ``app="full"`` (default when the installed escape has it) is the
+        bernina-scripts / Binder app (``escape.bernina.apps.reflections``)
+        linked to this crystal: sample with CIF, orientations and mount
+        angles, constraints (the diffractometer's, else its setup: THC, GIC
+        or You-B), solutions, the 3D view, reflection tables, reachable
+        reflections, the detector map, grazing incidence; "current" buttons
+        for the energy, angles, detector and tdet (``distance`` overrides
+        it); "write to crystal ..." writes edits back after a confirm. See
+        ``eco.widgets.recspace_app``. ``app="simple"``: eco's own solution
+        browser (``eco.widgets.recspace_widget``). The hkl defaults to 0 0 0,
+        the energy to the beamline's."""
         from eco.utilities.utilities import is_notebook
 
         if not is_notebook():
-            return self.widget_geom(h, k, l, h2=h2)
+            return self.widget_geom(h, k, l, energy=energy, h2=h2)
+        hkl = None if h is None else (h, k, l)
+        from eco.widgets import recspace_app
+
+        if app is None:
+            app = "full" if recspace_app.app_available() else "simple"
+        if app == "full":
+            return recspace_app.open_app(self, hkl=hkl, energy=energy, h2=h2, distance=distance).ui
         from eco.widgets.recspace_widget import ReflectionsApp
 
-        return ReflectionsApp(self, hkl=None if h is None else (h, k, l), h2=h2).widget
+        return ReflectionsApp(self, hkl=hkl, h2=h2).widget
 
     def show_you_geometry(self):
         from PIL import Image

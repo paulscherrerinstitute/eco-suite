@@ -122,20 +122,29 @@ xrd.recspace.create_crystal()
 prints the frame and asks for a name (a Python name, it becomes
 `xrd.recspace.<name>`), the six lattice parameters (Enter keeps the default
 in brackets, so a cubic crystal needs only `a`), the surface normal (or
-`none`), then two mounting directions, each first in the crystal and then
-in the lab:
+`none`), the mount angles, then two mounting directions, each first in
+the crystal and then in the lab:
 
 ```
 Surface normal in the crystal, h k l, or none [0 0 1]: (001)
+Mount angles mu eta chi phi at which the directions below hold [0 0 90 0]:
 1st direction in the crystal, h k l [0 0 1]: (001)
-  ... points in the lab along [x+] (the phi axis is x-): x+
+  ... points in the lab along [y+] (the phi axis is y-): up
 2nd direction in the crystal, h k l [1 0 0]: 1 1 0
-  ... points in the lab along [beam]: beam
+  ... points in the lab along [beam = z+, the X-ray direction]: beam
 ```
 
-Enter takes the default in brackets; the first direction's default is the
-surface normal just entered, since that is the usual mount (`x+` lies on
-the phi axis line, opposite to its rotation vector). The first direction is matched exactly;
+Enter takes the default in brackets. The **mount angles** are the sample
+circles at which you describe the mount; their default is what the
+constraints hold them at, here a surface diffractometer with chi held at
+90 (`set_constraints("sd_horizontal")`, as on gps), so the phi axis is
+vertical and the surface normal points up. Without constrained circles
+the default is all 0, where the phi axis is `x-` and the default first
+direction is `x+` (on the phi axis line, opposite to its rotation vector).
+Circle names as directions (`phi`, `-chi`) mean that circle's axis at the
+mount angles. **beam** is the direction the X-rays travel, z+ = (0, 0, 1).
+The first direction's default is the surface normal just entered, since
+that is the usual mount. The first direction is matched exactly;
 the second only fixes the rotation about the first (its part perpendicular
 to the first is used), so it does not have to be exactly perpendicular.
 From the two it calculates a *nominal* UB: the crystal as mounted by design.
@@ -271,9 +280,37 @@ same for any set of reflections at any position.
 
 ## Seeing it
 
-`si.widget_reflections(1, 1, 1)` is the solution browser modelled on
-bernina-scripts' `apps/diffraction_reflections.ipynb`, working on the
-crystal's own UB:
+**The full app.** In Jupyter (`eco --ui lab`, or any notebook in the
+session), `si.widget_reflections(1, 1, 1)` opens the reflections app of
+bernina-scripts (the one on Binder), linked to the crystal. It is escape's
+`escape.bernina.apps.reflections`, so it needs an escape-fel that has it;
+with an older one you get eco's own browser described further down
+(`app="simple"` picks that one explicitly). What it starts from:
+
+| | from |
+|---|---|
+| sample | the crystal: lattice, space group, a CIF's atoms (`load_cif`), surface normal, reference, and its U, written as two orientation lines at the mount angles (those of its mount orientations, else the held circles: chi = 90 on gps) |
+| hkl, energy | the call (`widget_reflections(1, 0, 3, energy=8000)`), else 0 0 0 and the beamline energy |
+| constraints | the diffractometer's (`set_constraints`, `solution_ranges`) when any is held; else its setup: `thc` if the THC is configured, `gic` if the GIC is, else `sd` (You-B) |
+| detector, distance | the diffractometer's JUNGFRAU (JF01T03 / JF07T32 face with module gaps) and tdet (`distance=` overrides it) |
+
+The bar at the top ("linked to gps.recspace.sto") has **current state**
+(energy, the six circles, detector and tdet as they are now; also as
+single buttons beside the energy, on the angles tab and in the detector
+tool), **reload**, and **write to crystal ...**, which lists exactly what
+would change (lattice, space group, CIF structure, surface normal,
+reference, U from the app's orientation lines; optionally the constraints
+and min/max of the whole diffractometer) and writes only after
+**confirm**. Orientations written by the app are tagged `app 1`, `app 2`;
+stored reflections stay. The browser's remembered state does not replace
+the crystal here; it is kept as a snapshot (config tab).
+
+A CIF can also be given when the crystal is made:
+`gps.recspace.create_crystal("sto", cif="SrTiO3.cif")`, or as the first
+answer of the interactive `create_crystal()`.
+
+**eco's own browser** (`app="simple"`, or with an older escape) is the
+solution browser modelled on the same app, working on the crystal's own UB:
 
 - in Jupyter: hkl, energy, constraints with "fix" boxes (including the
   second reflection), a table of all solutions with a motor-limit row, and
