@@ -126,6 +126,9 @@ class Memory:
     # that window.
     DEADBAND_LOG_MAX_SAMPLES = 20
     DEADBAND_MULTIPLIER = 1.5
+    # a recall move counts as converged (and its miss as a deadband sample) only
+    # if it ended within this fraction of the distance it had to go
+    DEADBAND_CONVERGED_FRACTION = 0.1
 
     def __init__(
         self,
@@ -876,18 +879,32 @@ class Memory:
             print(f"Could not log deadband sample for {key}: {e}")
 
     def _log_convergence(self, change_meta):
-        """For every (key, target, adjustable) `recall()` just finished
+        """For every (key, target, adjustable, start) `recall()` just finished
         waiting on, compare the final readback to the requested target and
         log the miss (see `_log_deadband_sample`) -- learning, over repeated
         recalls, how far off a "successful" move for that specific
         component actually tends to land. Skipped per-item for anything
         unreadable or not subtractable; never raises into `recall()`.
+
+        Only a move that converged is a sample: a miss larger than
+        `DEADBAND_CONVERGED_FRACTION` of the distance the move had to go is a
+        failed move (stalled, blocked, moved by someone else meanwhile), not
+        the component's precision. Logging one of those once widened a
+        rotation stage's deadband to 0.84 deg, after which `recall()` treated
+        a 0.5 deg difference as "already there" and silently skipped it.
         """
-        for key, target, to in change_meta:
+        for key, target, to, *start in change_meta:
             try:
                 diff = abs(to.get_current_value() - target)
             except Exception:
                 continue
+            if start:
+                try:
+                    distance = abs(target - start[0])
+                except Exception:
+                    distance = None
+                if distance is not None and diff > self.DEADBAND_CONVERGED_FRACTION * distance:
+                    continue
             self._log_deadband_sample(key, diff)
 
     def _own_recall_status(self, keys=None):
@@ -1175,7 +1192,7 @@ class Memory:
                 return
 
         changes = []
-        change_meta = []  # (key, target, adjustable), parallel to changes
+        change_meta = []  # (key, target, adjustable, start value), parallel to changes
         for sel, (key, val) in zip(select, rec.items()):
             if sel:
                 to = name2obj(self.obj_parent(), key)
@@ -1189,7 +1206,7 @@ class Memory:
                     changes.append(to.set_target_value(val, check=check_limits))
                 else:
                     changes.append(to.set_target_value(val))
-                change_meta.append((key, val, to))
+                change_meta.append((key, val, to, current))
                 self._record_last_recall(key, val, mem)
                 if change_serially:
                     changes[-1].wait()
