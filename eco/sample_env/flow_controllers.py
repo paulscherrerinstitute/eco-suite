@@ -21,6 +21,8 @@ Minimal use::
 """
 
 from eco.elements.assembly import Assembly
+from eco.elements.detector import DetectorGet
+from eco.epics_utils.ca_tuning import make_pv
 from eco.epics_utils.adjustable import AdjustablePv, AdjustablePvEnum
 from eco.epics_utils.detector import DetectorPvData, DetectorPvEnum, DetectorPvString
 
@@ -139,11 +141,20 @@ class BronkhorstFlowController(Assembly):
 
         # --- instrument info -----------------------------------------------
         self._append(DetectorPvEnum, f"{b}-GET-SENSOR-TYPE", name="sensor_type", is_status=False)
-        self._append(DetectorPvEnum, f"{b}-GET-CAP-UNIT-IDX", name="capacity_unit", is_status=False)
-        self._append(DetectorPvEnum, f"{b}-GET-FLUID-NUM", name="fluid_number", is_status=False)
+        # GET-CAP-UNIT-IDX is an mbbi with gaps ('') in its state strings,
+        # which DetectorPvEnum's IntEnum refuses -- read it as a string
+        self._cap_unit_pv = make_pv(f"{b}-GET-CAP-UNIT-IDX")
+        self._append(
+            DetectorGet,
+            lambda: self._cap_unit_pv.get(as_string=True),
+            name="capacity_unit",
+            is_status=False,
+        )
+        # GET-FLUID-NUM is an mbbi without any states: a plain number
+        self._append(DetectorPvData, f"{b}-GET-FLUID-NUM", name="fluid_number", is_status=False)
         # write-only command record (mbbo), used by the reset_* methods
         self._append(
-            AdjustablePvEnum, f"{b}-RESET", name="_reset_command", is_status=False
+            AdjustablePvEnum, f"{b}-RESET", name="_reset_command", is_status=False, is_display=False
         )
 
     def get_current_value(self, *args, **kwargs):
