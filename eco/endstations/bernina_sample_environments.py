@@ -310,7 +310,17 @@ class High_field_thz_chamber(Assembly):
             camera_config=self.camera_configuration,
         )
 
-        ### lakeshore temperatures ####
+        ### Lakeshore 336 ####
+        from eco.sample_env.temperature_controller import Lakeshore336
+
+        self._append(
+            Lakeshore336,
+            "SARES20-LS336",
+            name="lakeshore",
+            is_setting=False,
+            is_display="recursive",
+        )
+        # older names, kept for scripts and memories; shown via lakeshore
         self._append(
             AdjustablePv,
             pvsetname="SARES20-LS336:LOOP1_SP",
@@ -318,6 +328,7 @@ class High_field_thz_chamber(Assembly):
             accuracy=0.1,
             name="temp_sample",
             is_setting=False,
+            is_display=False,
         )
         self._append(
             AdjustablePv,
@@ -326,6 +337,7 @@ class High_field_thz_chamber(Assembly):
             accuracy=0.1,
             name="temp_coldfinger",
             is_setting=False,
+            is_display=False,
         )
         self._append(
             AdjustablePv,
@@ -334,6 +346,7 @@ class High_field_thz_chamber(Assembly):
             accuracy=0.1,
             name="temp_gishield",
             is_setting=False,
+            is_display=False,
         )
 
         ### Bronkhorst flow meter/controller ####
