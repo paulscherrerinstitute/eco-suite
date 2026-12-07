@@ -425,3 +425,23 @@ class DetectorBsStream(Assembly):
                 print_output=print_output,
                 **kwargs,
             )
+
+
+class DetectorBsStreamScan(DetectorBsStream):
+    """A bs detector for shot-resolved channels that also exist as an EPICS
+    PV: ``.scans`` counts bs shots (``bs_scan_mode=True``, the default here),
+    while a plain ``get_current_value()`` reads the PV, as status and
+    settings do for every detector -- with bs_scan_mode alone every status
+    display would open a bs subscription. ``force_bsstream=True`` reads the
+    bs stream. (Was ``_EosBsDetector`` in
+    eco.endstations.bernina_sample_environments.)"""
+
+    def __init__(self, bs_channel, cachannel="same", name=None, bs_scan_mode=True):
+        super().__init__(
+            bs_channel, cachannel=cachannel, name=name, bs_scan_mode=bs_scan_mode
+        )
+
+    def get_current_value(self, force_bsstream=False):
+        if force_bsstream or not hasattr(self, "_pv"):
+            return self._get_bs_current_value()
+        return self._pv.get()

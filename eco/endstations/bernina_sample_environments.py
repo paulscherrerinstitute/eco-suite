@@ -1756,16 +1756,9 @@ class LiNbO3_crystal_breadboard:
         return self.get_adjustable_positions_str()
 
 
-class _EosBsDetector(DetectorBsStream):
-    """A bs detector whose ``.scans`` counts bs shots (``bs_scan_mode``) but
-    whose plain ``get_current_value()`` reads the EPICS PV, as status and
-    settings do for every detector: with bs_scan_mode alone every status
-    display would open a bs subscription."""
-
-    def get_current_value(self, force_bsstream=False):
-        if force_bsstream or not hasattr(self, "_pv"):
-            return self._get_bs_current_value()
-        return self._pv.get()
+# moved to eco.detector.detectors_psi (also used by las.energy_meter);
+# the old name stays for anything importing it
+from eco.detector.detectors_psi import DetectorBsStreamScan as _EosBsDetector
 
 
 class Eos(Assembly):

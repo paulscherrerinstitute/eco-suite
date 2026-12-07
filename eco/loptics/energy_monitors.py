@@ -24,7 +24,7 @@ import time
 import numpy as np
 
 from eco import Assembly
-from eco.epics_utils.adjustable import AdjustablePv, AdjustablePvEnum
+from eco.epics_utils.adjustable import AdjustablePv, AdjustablePvEnum, AdjustablePvString
 from eco.elements.detector import call_convenience
 from eco.epics_utils.detector import DetectorPvData, DetectorPvDataStream, DetectorPvString
 
@@ -72,7 +72,13 @@ class LabMaxFastChannel(Assembly):
         super().__init__(name=name)
         self.pvbase = pvbase
         b = pvbase
-        self._append(DetectorPvDataStream, f"{b}_VAL_GET", has_fields=True, name="value")
+        # shot resolved: bs shots in scans, the PV for status/display
+        from eco.detector.detectors_psi import DetectorBsStreamScan
+
+        self._append(DetectorBsStreamScan, f"{b}_VAL_GET", name="value")
+        self.value._append(
+            AdjustablePvString, f"{b}_VAL_GET.EGU", name="unit", is_setting=False, is_display=False
+        )
         self._append(
             AdjustablePvEnum, f"{b}_WHICH_CHAN", name="shown_value", is_setting=False
         )  # which boxcar output 'value' shows: Signal (AVE), Sig-Back (AVE), ...
