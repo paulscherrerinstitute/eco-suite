@@ -1543,6 +1543,16 @@ class LaserBernina(Assembly):
         self._append(White, "SLAAR21-LTOP-TOPNOPA", name="white")
         self._append(TwinsSeed, "SLAAR21-LTOP-TOPTWS", name="twins_seed")
         self._append(TwinsPump, "SLAAR21-LTOP-TOPTWP", name="twins_pump")
+        from eco.loptics.energy_monitors import LabMaxEnergyMonitor
+
+        self._append(
+            LabMaxEnergyMonitor,
+            "SLAAR21-LENG-LM1",
+            fast_channel="SLAAR21-L-BECKBS:PR1_CH0",
+            name="energy_meter",
+            is_setting=False,
+            is_display=True,
+        )  # "ESB Energy Meter 1" (caqtdm SLAAR-L-LABMAX1.ui)
         tmptime = time.time()
         while (time.time() - tmptime) < 10:
             try:
