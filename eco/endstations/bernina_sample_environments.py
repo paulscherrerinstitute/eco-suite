@@ -336,6 +336,18 @@ class High_field_thz_chamber(Assembly):
             is_setting=False,
         )
 
+        ### Bronkhorst flow meter/controller ####
+        from eco.sample_env.flow_controllers import BronkhorstFlowController
+
+        self._append(
+            BronkhorstFlowController,
+            "SARES20-BRKHF",
+            "FLMTR",
+            name="flowmeter",
+            is_setting=False,
+            is_display="recursive",
+        )
+
         for name, config in self.motor_configuration.items():
             self._append(
                 SmaractRecord,
