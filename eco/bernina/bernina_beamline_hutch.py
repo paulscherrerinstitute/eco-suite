@@ -2,8 +2,6 @@ from eco.bernina.bernina import namespace
 from eco.utilities.config import NamespaceComponent
 from eco.devices_general.motors import SmaractStreamdevice, SmaractRecord
 
-
-
 namespace.append_obj(
     "RefLaser_Aramis",
     "SAROP21-OLAS134",
@@ -30,8 +28,6 @@ namespace.append_obj(
 )
 
 
-
-
 namespace.append_obj(
     "Pprm",
     "SAROP21-PPRM133",
@@ -41,7 +37,6 @@ namespace.append_obj(
     in_target=3,
     lazy=True,
 )
-
 
 
 namespace.append_obj(
@@ -59,11 +54,10 @@ namespace.append_obj(
 )
 
 
-
 namespace.append_obj(
     "AttenuatorAramis",
     "SAROP21-OATT135",
-    shutter=NamespaceComponent(namespace,'xp'),
+    shutter=NamespaceComponent(namespace, "xp"),
     set_limits=[],
     module_name="eco.xoptics.attenuator_aramis",
     name="att",
@@ -105,7 +99,10 @@ namespace.append_obj(
     lazy=True,
 )
 namespace.mark_beamline(
-    "kb", types=("fel", "hutch"), z_source=139.0, kind="mirror",
+    "kb",
+    types=("fel", "hutch"),
+    z_source=139.0,
+    kind="mirror",
     description="KB mirror pair (ver focus @ -3350 mm, hor focus @ -2600 mm)",
 )
 
@@ -120,7 +117,10 @@ namespace.append_obj(
 
 
 namespace.mark_beamline(
-    "usd_table", types=("fel", "hutch"), z_source=140.4, kind="stage",
+    "usd_table",
+    types=("fel", "hutch"),
+    z_source=140.4,
+    kind="stage",
     description="upstream-diagnostics hexapod table (carries slit_kb/att_usd)",
 )
 
@@ -164,7 +164,6 @@ namespace.append_obj(
         "kwargs": {},
     },
     # # backup config 2026-10-01 broken drivers
-
     # def_blade_up={
     #     "args": [SmaractRecord, "SARES20-MCS1:MOT_14"],
     #     "kwargs": {},
@@ -185,7 +184,10 @@ namespace.append_obj(
     lazy=True,
 )
 namespace.mark_beamline(
-    "slit_kb", types=("fel", "hutch"), z_source=140.15, kind="slit",
+    "slit_kb",
+    types=("fel", "hutch"),
+    z_source=140.15,
+    kind="slit",
     description="slits upstream of the KB mirrors",
 )
 
@@ -214,7 +216,9 @@ namespace.append_obj(
     name="mon_kb",
     lazy=True,
 )
-namespace.mark_beamline("mon_kb", types=("fel", "hutch"), z_source=140.25, kind="diagnostic")
+namespace.mark_beamline(
+    "mon_kb", types=("fel", "hutch"), z_source=140.25, kind="diagnostic"
+)
 
 
 namespace.append_obj(
@@ -227,7 +231,6 @@ namespace.append_obj(
 )
 
 
-
 namespace.append_obj(
     "ProfKbBernina",
     module_name="eco.xdiagnostics.profile_monitors",
@@ -235,7 +238,9 @@ namespace.append_obj(
     pvname_mirror="SARES20-MCS1:MOT_11",
     lazy=True,
 )
-namespace.mark_beamline("prof_kb", types=("fel", "hutch"), z_source=140.25, kind="profile")
+namespace.mark_beamline(
+    "prof_kb", types=("fel", "hutch"), z_source=140.25, kind="profile"
+)
 
 
 namespace.append_obj(
@@ -277,7 +282,6 @@ namespace.append_obj(
         "kwargs": {},
     },
     # backup config 2026-10-01 broken drivers
-
     # def_blade_up={
     #     "args": [SmaractRecord, "SARES20-MCS2:MOT_3"],
     #     "kwargs": {},
@@ -298,7 +302,10 @@ namespace.append_obj(
     lazy=True,
 )
 namespace.mark_beamline(
-    "slit_cleanup", types=("fel", "hutch"), z_source=140.2, kind="slit",
+    "slit_cleanup",
+    types=("fel", "hutch"),
+    z_source=140.2,
+    kind="slit",
     description="cleanup slit, upstream diagnostics",
 )
 
@@ -311,26 +318,26 @@ namespace.append_obj(
     lazy=True,
 )
 namespace.mark_beamline(
-    "att_usd", types=("fel", "hutch"), z_source=140.58, kind="attenuator",
+    "att_usd",
+    types=("fel", "hutch"),
+    z_source=140.58,
+    kind="attenuator",
     description="upstream diagnostics attenuator",
 )
 
 
-
-
-
 namespace.append_obj(
     "Bernina_XEYE",
-    zoomstage_pv=NamespaceComponent(namespace,'config_bernina.xeye.zoomstage_pv._value'),
-    camera_pv=NamespaceComponent(namespace,'config_bernina.xeye.camera_pv._value'),
-    bshost=NamespaceComponent(namespace,'config_bernina.xeye.bshost._value'),
-    bsport=NamespaceComponent(namespace,'config_bernina.xeye.bsport._value'),
+    zoomstage_pv=NamespaceComponent(
+        namespace, "config_bernina.xeye.zoomstage_pv._value"
+    ),
+    camera_pv=NamespaceComponent(namespace, "config_bernina.xeye.camera_pv._value"),
+    bshost=NamespaceComponent(namespace, "config_bernina.xeye.bshost._value"),
+    bsport=NamespaceComponent(namespace, "config_bernina.xeye.bsport._value"),
     name="xeye",
     lazy=True,
     module_name="eco.xdiagnostics.profile_monitors",
 )
-
-
 
 
 namespace.append_obj(
@@ -338,9 +345,9 @@ namespace.append_obj(
     module_name="eco.endstations.bernina_diffractometers",
     name="gps",
     pvname="SARES22-GPS",
-    configuration=NamespaceComponent(namespace,'config_bernina.gps_config'),
-    pgroup_adj=NamespaceComponent(namespace,'config_bernina.pgroup'),
-    jf_config=NamespaceComponent(namespace,'config_JFs'),
+    configuration=NamespaceComponent(namespace, "config_bernina.gps_config"),
+    pgroup_adj=NamespaceComponent(namespace, "config_bernina.pgroup"),
+    jf_config=NamespaceComponent(namespace, "config_JFs"),
     fina_hex_angle_offset="/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/hex_pi_angle_offset.json",
     xp=NamespaceComponent(namespace, "xp"),
     helium_control_valve={
@@ -350,7 +357,7 @@ namespace.append_obj(
     illumination_mpod=[
         {
             "pvbase": "SARES20-MPD1",
-            "channel_number": 5,
+            "channel_number": 3,
             "module_string": "1",
             "name": "illumination",
         }
@@ -374,9 +381,9 @@ namespace.append_obj(
     name="rob",
     #    pshell_url="http://PC14742:8080/",
     pshell_url="http://saresb-robot:8080/",
-    robot_config=NamespaceComponent(namespace,'config_bernina.robot_config'),
-    pgroup_adj=NamespaceComponent(namespace,'config_bernina.pgroup'),
-    jf_config=NamespaceComponent(namespace,'config_JFs'),
+    robot_config=NamespaceComponent(namespace, "config_bernina.robot_config"),
+    pgroup_adj=NamespaceComponent(namespace, "config_bernina.pgroup"),
+    jf_config=NamespaceComponent(namespace, "config_JFs"),
     lazy=True,
 )
 
@@ -394,10 +401,12 @@ namespace.append_obj(
     "XRDYou",
     module_name="eco.endstations.bernina_diffractometers",
     Id="SARES21-XRD",
-    configuration=NamespaceComponent(namespace,'config_bernina.xrd_config'),
-    pgroup_adj=NamespaceComponent(namespace,'config_bernina.pgroup'),
-    jf_config=NamespaceComponent(namespace,'config_JFs'),
-    invert_kappa_ellbow=NamespaceComponent(namespace,'config_bernina.invert_kappa_ellbow._value'),
+    configuration=NamespaceComponent(namespace, "config_bernina.xrd_config"),
+    pgroup_adj=NamespaceComponent(namespace, "config_bernina.pgroup"),
+    jf_config=NamespaceComponent(namespace, "config_JFs"),
+    invert_kappa_ellbow=NamespaceComponent(
+        namespace, "config_bernina.invert_kappa_ellbow._value"
+    ),
     fina_hex_angle_offset="/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/hex_pi_angle_offset.json",
     xp=NamespaceComponent(namespace, "xp"),
     helium_control_valve={
@@ -434,14 +443,15 @@ namespace.append_obj(
 )
 
 
-
 namespace.append_obj(
     "DownstreamDiagnostic",
     name="dsd_table",
     module_name="eco.xdiagnostics.dsd",
     lazy=True,
 )
-namespace.mark_beamline("dsd_table", types=("fel", "hutch"), z_source=145.15, kind="stage")
+namespace.mark_beamline(
+    "dsd_table", types=("fel", "hutch"), z_source=145.15, kind="stage"
+)
 
 
 namespace.append_obj(
@@ -452,7 +462,9 @@ namespace.append_obj(
     name="prof_dsd",
     lazy=True,
 )
-namespace.mark_beamline("prof_dsd", types=("fel", "hutch"), z_source=145.72, kind="profile")
+namespace.mark_beamline(
+    "prof_dsd", types=("fel", "hutch"), z_source=145.72, kind="profile"
+)
 # namespace.append_obj(
 #    "SolidTargetDetectorPBPS",
 #    "SARES20-DSDPBPS",
@@ -466,26 +478,3 @@ namespace.mark_beamline("prof_dsd", types=("fel", "hutch"), z_source=145.72, kin
 #    name="mon_dsd",
 #    lazy=True,
 # )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
