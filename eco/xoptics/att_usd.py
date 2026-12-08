@@ -29,8 +29,14 @@ import pylab as plt
 class Att_usd(Assembly):
     """This is an adjusted smaract record compatible version of the original att_usd by roman."""
 
-    def __init__(self, name=None, Id=None, alias_namespace=None, xp=None):
+    def __init__(
+        self, name=None, Id=None, alias_namespace=None, xp=None, restore_xp_state=True
+    ):
         super().__init__(name=name)
+        # True: after a move the pulse picker goes back to the state it had
+        # before (closed stays closed). False: it is always opened after a
+        # move (the old behaviour). Can be changed at runtime.
+        self.restore_xp_state = restore_xp_state
         self.Id = Id
         self.E = None
         self.E_min = 1500
@@ -243,7 +249,7 @@ class Att_usd(Assembly):
         self._calc_transmission()
         idx, t = self._find_nearest(self.transmissions["t"], value)
         p1, p2 = self.transmissions["pos"][idx]
-        self._xp.close()
+        xp_was_open = self._close_xp()
         self.transl_1.set_target_value(p1)
         self.transl_2.set_target_value(p2)
         print(f"Set transmission to {t:0.2E} | Moving to pos {[p1, p2]}")
@@ -252,7 +258,29 @@ class Att_usd(Assembly):
         ):
             sleep(0.1)
         print("transmission changed")
-        self._xp.open()
+        self._reopen_xp(xp_was_open)
+
+    def _close_xp(self):
+        """Close the pulse picker for a move; returns whether to open it again afterwards."""
+        was_open = True
+        if self.restore_xp_state:
+            try:
+                # open, closed or unknown (enabled with a source other than
+                # 62, i.e. pulse selection); only "closed" stays closed.
+                was_open = int(self._xp.get_current_value()) != 0
+            except Exception as e:
+                print(
+                    f"att_usd: could not read the pulse picker state ({e}), "
+                    "it will be opened after the move"
+                )
+        self._xp.close()
+        return was_open
+
+    def _reopen_xp(self, was_open):
+        if was_open:
+            self._xp.open()
+        else:
+            print("att_usd: pulse picker was closed before the move and stays closed")
 
     def get_current_value(self):
         self._updateE()
@@ -352,7 +380,7 @@ class Att_usd(Assembly):
         self._calc_transmission()
         idx, t = self._find_nearest(self.transmissions["t"], value)
         p1, p2 = self.transmissions["pos"][idx]
-        self._xp.close()
+        xp_was_open = self._close_xp()
         print(f"Set transmission to {t:0.2E} | Moving to pos {[p1, p2]}")
         self.transl_1.set_target_value(p1)
         self.transl_2.set_target_value(p2)
@@ -363,7 +391,7 @@ class Att_usd(Assembly):
                 if (time.time() - t_start) > timeout:
                     raise AdjustableError(f"motion timeout reached in att_usd motion")
                 time.sleep(update_value_time)
-            self._xp.open()
+            self._reopen_xp(xp_was_open)
 
     def set_target_value(self, value, hold=False, check=True):
         changer = lambda value: self.move(value, check=check, wait=True)
