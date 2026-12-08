@@ -825,7 +825,8 @@ class RecSpaceCrystal(Assembly):
         self._append(
             AdjustableVirtual,
             targets,
-            lambda *args, **kwargs: self._current_hkl(),
+            # a list, not an ndarray: memories/status are written as JSON
+            lambda *args, **kwargs: [float(v) for v in self._current_hkl()],
             self._calc_angles_unique_diffractometer,
             name="hkl",
         )
