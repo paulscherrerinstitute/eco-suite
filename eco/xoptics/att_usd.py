@@ -29,14 +29,8 @@ import pylab as plt
 class Att_usd(Assembly):
     """This is an adjusted smaract record compatible version of the original att_usd by roman."""
 
-    def __init__(
-        self, name=None, Id=None, alias_namespace=None, xp=None, restore_xp_state=True
-    ):
+    def __init__(self, name=None, Id=None, alias_namespace=None, xp=None):
         super().__init__(name=name)
-        # True: after a move the pulse picker goes back to the state it had
-        # before (closed stays closed). False: it is always opened after a
-        # move (the old behaviour). Can be changed at runtime.
-        self.restore_xp_state = restore_xp_state
         self.Id = Id
         self.E = None
         self.E_min = 1500
@@ -196,6 +190,35 @@ class Att_usd(Assembly):
             ),
         }
 
+        # status rows; appended after the target tables they read
+        self._append(
+            AdjustableFS,
+            f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/{name}_restore_xp_state.json",
+            default_value=True,
+            name="restore_xp_state",
+            is_setting=True,
+            is_display=True,
+        )
+        if xp is not None:
+            self._append(
+                DetectorGet, self._get_xp_state, name="xp_state", is_display=True
+            )
+        self._append(
+            DetectorGet, self._get_energy_now, name="photon_energy", is_display=True
+        )
+        self._append(
+            DetectorGet,
+            lambda: self._get_filter_str(1),
+            name="filter_1",
+            is_display=True,
+        )
+        self._append(
+            DetectorGet,
+            lambda: self._get_filter_str(2),
+            name="filter_2",
+            is_display=True,
+        )
+
     def _updateE(self, energy=None, check_times=2):
         n = 0
         while not energy:
@@ -260,10 +283,53 @@ class Att_usd(Assembly):
         print("transmission changed")
         self._reopen_xp(xp_was_open)
 
+    def _get_energy_now(self):
+        """Photon energy in eV as _updateE reads it, without waiting; None below E_min."""
+        try:
+            energy = PV("SAROP21-ARAMIS:ENERGY").value
+            if energy is None or np.isnan(energy):
+                energy = PV("SARUN:FELPHOTENE").value * 1000
+        except Exception:
+            return None
+        if energy is None or energy < self.E_min:
+            return None
+        return float(energy)
+
+    def _get_filter_str(self, stage):
+        """Which target stage 1/2 sits on, its transmission and how far off it is."""
+        targets = self.targets_1 if stage == 1 else self.targets_2
+        mot = self.transl_1 if stage == 1 else self.transl_2
+        pos = mot.get_current_value()
+        if pos is None:
+            return "position unknown"
+        idx, p = self._find_nearest(targets["pos"], pos)
+        mat = targets["mat"][idx]
+        d = targets["d"][idx]
+        s = "empty" if d == 0 else f"{d} um {mat.name}"
+        energy = self._get_energy_now()
+        if energy is not None:
+            t = np.exp(-d / mat.absorption_length(energy))
+            s += f", T={t:0.2E}"
+        if abs(pos - p) > 0.05:
+            s += f", OFF target ({p}) by {pos - p:+.3f}"
+        return s
+
+    def _get_xp_state(self):
+        try:
+            st = self._xp.get_current_value()
+            return st.name if hasattr(st, "name") else st
+        except Exception as e:
+            return f"unreadable ({e})"
+
     def _close_xp(self):
         """Close the pulse picker for a move; returns whether to open it again afterwards."""
         was_open = True
-        if self.restore_xp_state:
+        try:
+            restore = bool(self.restore_xp_state.get_current_value())
+        except Exception as e:
+            print(f"att_usd: could not read restore_xp_state ({e}), restoring anyway")
+            restore = True
+        if restore:
             try:
                 # open, closed or unknown (enabled with a source other than
                 # 62, i.e. pulse selection); only "closed" stays closed.
