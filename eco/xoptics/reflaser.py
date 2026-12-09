@@ -40,11 +40,37 @@ class RefLaser_BerninaUSD(Assembly):
             AdjustableTrigger, self.moveout, name="moveout", button_label="Move Out"
         )
 
+    def _mirror_is_moving(self):
+        """True if the mirror stage is moving, or if that cannot be read.
+
+        DMOV/MOVN of the motor record; an unreadable value counts as moving,
+        so that an uncertain position is never stored."""
+        try:
+            dmov = self.x_mirror._motor.get("DMOV")
+            movn = self.x_mirror._motor.get("MOVN")
+        except Exception:
+            return True
+        if dmov is None or movn is None:
+            return True
+        return (not dmov) or bool(movn)
+
     def movein(self, wait=False):
         if (not self.isin()) and self.last_out_position:
-            self.last_out_position.set_target_value(
-                self.x_mirror.get_current_value()
-            ).wait()
+            # The stage is shared (mon_kb uses the same translation), so the
+            # position it has before moving in is restored on moveout. Store
+            # it only from a standing stage: a movein issued while a moveout
+            # is still travelling would otherwise store a point in between,
+            # and the next moveout would go there. Keep the previous stored
+            # position in that case.
+            if self._mirror_is_moving():
+                print(
+                    "Mirror stage is moving: keeping the stored out position "
+                    f"{self.last_out_position.get_current_value()}."
+                )
+            else:
+                self.last_out_position.set_target_value(
+                    self.x_mirror.get_current_value()
+                ).wait()
         try:
             self.presets.movein()
         except:
