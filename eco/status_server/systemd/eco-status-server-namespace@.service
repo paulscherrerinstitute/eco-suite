@@ -32,8 +32,15 @@ Group=daq-bernina
 # pgroup write access), and several bernina components authenticate to
 # auxiliary machines over SSH during __init__ (so its SSH credentials have
 # to be in place, non-interactively).
-ExecStart=/sf/bernina/applications/python/.pixi/envs/bpy312/bin/python -m eco.status_server --mode namespace --config /etc/eco-status-server/%i_namespace.json
+# --handover costs nothing at boot (with nothing on the port it is an
+# ordinary start) and makes a hand-started replacement possible later:
+# see DESIGN.md section 16. Note that `systemctl restart` is still a gap -
+# it stops this process before starting the new one, so there is no
+# incumbent left to hand over from. The gapless recipe is in 16.7.
+ExecStart=/sf/bernina/applications/python/.pixi/envs/bpy312/bin/python -m eco.status_server --mode namespace --config /etc/eco-status-server/%i_namespace.json --handover
 
+# on-failure, not always: a server that retired in favour of a newer
+# instance exits 0, and must not be restarted on top of its successor.
 Restart=on-failure
 RestartSec=5
 

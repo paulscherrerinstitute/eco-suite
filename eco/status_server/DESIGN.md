@@ -1045,3 +1045,130 @@ either way.
   tries to `caput` the IOC's `.MDEL` field, changing the record for every
   client at the facility, and only falls back to a local filter if that write
   is refused.
+
+## 16. Restarting without an outage (`handover.py`, implemented and tested)
+
+### 16.1 What a restart costs today
+
+`POST /admin/restart` re-execs the process. The port is back within a
+second — and then `init_all()` runs for *minutes*. `__main__` binds before
+starting it on purpose, so `/health` can report progress instead of
+refusing connections, but the consequence is a long window in which the
+port answers and the server cannot serve status. A run acquired in that
+window loses its namespace monitor.
+
+Measured on the live bernina server (saresb-cons-04, 2026-12-09): 1007 MB
+RSS, 92 threads, 13 % of one core averaged over 6.8 h of uptime, on a host
+with 62 GB of RAM and 8 cores. Two instances side by side are therefore
+cheap — which is what makes the approach below possible at all.
+
+### 16.2 The sequence
+
+1. The new instance initializes fully **without binding anything**.
+2. Its `connection_report()` is compared with the incumbent's `/health`
+   (`handover.health_verdict`): same namespace, ready, at least as many
+   components initialized, no *required* component failing that the
+   incumbent managed to build. It refuses to take over otherwise, leaving
+   the running server untouched, unless `--force-handover`.
+3. Only then does it bind the same port with `SO_REUSEPORT`. Both
+   listeners now coexist and the kernel gives new connections to either —
+   both are ready, so either answer is correct.
+4. It asks the incumbent to retire (`POST /admin/retire`).
+
+`eco-status-server`'s own `--handover` flag does all four.
+
+### 16.3 Why the incumbent decides when it goes
+
+`/admin/retire` answers **409** while the process still holds state no
+other instance can serve, and `handover.retire_incumbent` simply keeps
+asking (default: up to an hour):
+
+- a **running recording** — its buffers are in that process's memory, its
+  channels are attached to its monitors, and the run's
+  `namespace_monitor.ixp.h5` is written when it stops. Exiting under one
+  loses the run's monitor data outright. This is the case the gate exists
+  for; a recording that outlasts a long scan postpones the handover
+  rather than breaking it.
+- an **unfinished async job** (`/status/job/<id>` would 404 on the new
+  instance),
+- an **uncollected handoff slot** in client-write mode — the session
+  waiting for it would never get its data.
+
+`force=true` overrides all three, and the 202 reply lists what it ran
+over.
+
+### 16.4 Why it does not close the listener at once
+
+`SO_REUSEPORT` does not redistribute the connections already queued on a
+socket: closing it resets them. So a retiring instance instead raises a
+refusal gate (`ECO_RETIRING`) that 503s only the POSTs which would leave
+state behind — `/recording/start`, `/recording/capture`, the
+`/*/capture` and `/handoff/*` routes, `/admin/reinit`, `/admin/restart`
+— keeps answering everything else, including every read, for a grace
+period (default 5 s), and only then stops and exits.
+
+The 503 is deliberate rather than a 409: the client's `_post` already
+turns 503 into `StatusServerNotReady`, whose meaning is "ask again or use
+the local path". It now also retries a 503 that carries `retiring: true`,
+which turns the handover from "one run falls back to the local path" into
+something no session notices.
+
+### 16.5 Bootstrap, and the error you will actually see
+
+`SO_REUSEPORT` only works if *every* socket bound to the port set it, so
+the incumbent has to be running this code already. `_make_server` sets it
+on every start (it costs nothing on its own) — but deploying it still
+costs **one ordinary restart**; every restart after that is seamless.
+`bind_listening_socket` says exactly that when the bind fails with
+`EADDRINUSE`, because that error is otherwise read as "handover is
+broken".
+
+If the incumbent cannot be retired at all, the new instance **steps back
+down**: it closes its listener and exits 75 (`EX_TEMPFAIL`), leaving the
+old one exactly as it was. Two instances splitting one port indefinitely
+would be worse than not having restarted — a recording started on one and
+stopped through the other would 404.
+
+### 16.6 Rejected alternatives
+
+- **Passing the listening fd over `SCM_RIGHTS`.** Avoids the window in
+  which both are bound, but needs the same one-time deploy *plus* a
+  handover protocol of its own.
+- **systemd socket activation.** Holds the port permanently, which sounds
+  better and is worse: during init, client connections queue in the
+  backlog instead of being refused, so sessions block rather than falling
+  back to their local namespace.
+- **A reverse proxy.** Another process that can fail on its own, on a
+  machine where the point of the exercise is fewer outages.
+
+### 16.7 Doing it under systemd
+
+The unit's `ExecStart` carries `--handover`, which costs nothing at boot.
+But `systemctl restart` is *still* a gap: it stops the process before
+starting the new one, so there is no incumbent left to hand over from.
+
+To replace a running server without one, start the new instance as its own
+transient unit and let it take the port:
+
+```bash
+systemd-run --user --unit=eco-status-server-handover \
+  /sf/bernina/applications/python/.pixi/envs/bpy312/bin/python \
+  -m eco.status_server --mode namespace \
+  --config /etc/eco-status-server/bernina_namespace.json --handover
+journalctl --user -u eco-status-server-handover -f     # watch it
+```
+
+It initializes (minutes) while the old one keeps serving, takes the port,
+and the old one exits 0 — so `Restart=on-failure` correctly does *not*
+bring it back, and its unit simply goes inactive.
+
+To hand service back to the permanent unit afterwards, start it the same
+way: it has `--handover` too, so it takes the port from the transient one,
+which then exits.
+
+What this does not do is let systemd follow the handover as one service
+(that needs `Type=notify` and an `sd_notify MAINPID=` from the new
+process, nginx-style). Until then the permanent unit is inactive for as
+long as a hand-started instance is serving, which is visible in
+`systemctl --user status` and worth knowing before someone concludes the
+server is down.

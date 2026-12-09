@@ -149,12 +149,14 @@ class StatusServerClient:
         r.raise_for_status()
         return r.json()
 
-    def _post(self, path, body=None, timeout=None, ok_codes=(200, 202)):
+    def _post(self, path, body=None, timeout=None, ok_codes=(200, 202),
+              retries=6, retry_delay=2.0):
         # data=json.dumps(..., default=_json_default), not json=body: the
         # latter serializes with plain stdlib json.dumps and no encoder
         # hook, which raises TypeError outright on a datetime, a numpy
         # scalar, or anything else `requests` does not already know -
         # confirmed live, see _json_default's docstring.
+        body_in = body
         r = requests.post(
             f"{self.base_url}{path}",
             data=json.dumps(body or {}, default=_json_default),
@@ -162,7 +164,19 @@ class StatusServerClient:
             timeout=timeout or self.timeout,
         )
         if r.status_code == 503:
-            raise StatusServerNotReady(r.json())
+            body = r.json()
+            # A *retiring* server is a special 503: another instance is
+            # already bound and ready on this same port (see
+            # status_server/handover.py), and the kernel sends the next
+            # connection to one of the two. Retrying for a few seconds
+            # turns a handover from "one run falls back to the local
+            # path" into something no session notices at all.
+            if body.get("retiring") and retries > 0:
+                time.sleep(retry_delay)
+                return self._post(path, body=body_in, timeout=timeout,
+                                  ok_codes=ok_codes, retries=retries - 1,
+                                  retry_delay=retry_delay)
+            raise StatusServerNotReady(body)
         if r.status_code not in ok_codes:
             r.raise_for_status()
         return r.json()
@@ -760,6 +774,30 @@ class StatusServerClient:
             progress=progress,
             min_generation=(before.get("generation") or 0) + 1,
         )
+
+    def retire(self, force=False, grace=5.0):
+        """Ask the server to stop serving and exit.
+
+        Only useful once another instance is already bound and ready on
+        the same port - that is what a handover does for you (start the
+        new process with `--handover` and it calls this itself). On its
+        own this just stops the server.
+
+        Refuses with 409 while the server still holds state no other
+        instance can serve (a running recording above all); `force=True`
+        overrides that and loses the run's monitor data.
+        """
+        r = requests.post(
+            f"{self.base_url}/admin/retire",
+            json={"force": force, "grace": grace},
+            timeout=self.timeout,
+        )
+        if r.status_code == 409:
+            raise StatusServerError(
+                "the server will not retire yet: " + r.json().get("message", "")
+            )
+        r.raise_for_status()
+        return r.json()
 
     def restart(self, wait=False, timeout=1800, progress=False, delay=0.5):
         """Re-exec the server process - the only way to pick up edits to

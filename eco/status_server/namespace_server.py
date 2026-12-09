@@ -152,6 +152,11 @@ def create_namespace_app(
     # change to know the new process is up, which state/generation alone
     # cannot tell it (a restarted process starts again at generation 0).
     app.config["ECO_INSTANCE_ID"] = uuid.uuid4().hex
+    # Set by /admin/retire: this process is handing the port to a new
+    # instance that is already bound and ready (see handover.py). It keeps
+    # answering reads until its listener closes, but refuses to take on
+    # anything only it could serve afterwards.
+    app.config["ECO_RETIRING"] = False
     jobs = {}
     jobs_lock = threading.Lock()
     # Recent /status/snapshot and /status/capture operations, for the CLI's
@@ -252,6 +257,7 @@ def create_namespace_app(
             **_process_stats(),
             **{k: v for k, v in report.items() if k not in ("state", "ready")},
             "handoff": handoffs.stats(),
+            "retiring": bool(app.config.get("ECO_RETIRING")),
             "eco": _eco_provenance(),
         }
 
@@ -1497,6 +1503,172 @@ def create_namespace_app(
                     "pid": os.getpid(),
                 }
             ),
+            202,
+        )
+
+    # -- handover (see handover.py) ----------------------------------------
+
+    #: POSTs that leave state only *this* process can serve afterwards: a
+    #: recording's in-memory buffers, an async job's result, a parked
+    #: handoff slot. They are refused while retiring, so the incoming
+    #: instance - already bound and ready on this same port - takes them
+    #: instead. Everything else, every read included, keeps being answered
+    #: until the listener actually closes.
+    RETIRE_REFUSED_PATHS = frozenset({
+        "/recording/start",
+        "/recording/capture",
+        "/status/capture",
+        "/aliases/capture",
+        "/handoff/status",
+        "/handoff/aliases",
+        "/handoff/recording",
+        "/admin/reinit",
+        "/admin/restart",
+    })
+
+    @app.before_request
+    def _refuse_while_retiring():
+        if not app.config.get("ECO_RETIRING"):
+            return None
+        if request.method != "POST" or request.path not in RETIRE_REFUSED_PATHS:
+            return None
+        # 503 and not 409: the client's _post already turns 503 into
+        # StatusServerNotReady, whose whole meaning is "ask again or use
+        # the local path", which is exactly right here.
+        return (
+            jsonify({
+                "status": "error",
+                "state": "retiring",
+                "retiring": True,
+                "busy_reason": "handing this port to a new instance",
+                "message": ("this instance is retiring; retry - the instance "
+                            "taking over is already bound to this port"),
+                "instance_id": app.config["ECO_INSTANCE_ID"],
+            }),
+            503,
+        )
+
+    def _retire_blockers():
+        """Everything this process still holds that no other instance can
+        serve - the reason /admin/retire refuses rather than exits.
+
+        A running recording is the one that matters: its buffers are in
+        this process's memory, its channels are attached to this
+        process's monitors, and the run's namespace_monitor file is
+        written when it stops. Exiting under it loses the run's monitor
+        data outright, which is far worse than postponing a restart.
+        """
+        blockers = []
+        try:
+            running = [r for r in store.list_recordings(timeout=5.0)
+                       if r.get("running")]
+        except TimeoutError:
+            blockers.append("the recordings lock is busy (a capture is "
+                            "attaching or stopping right now)")
+        else:
+            for rec in running:
+                blockers.append(
+                    "recording {} is running (pgroup {}, run {})".format(
+                        rec.get("recording_id"), rec.get("pgroup"),
+                        rec.get("run_number"),
+                    )
+                )
+        with jobs_lock:
+            unfinished = [job_id for job_id, job in jobs.items()
+                          if job.get("state") == "running"]
+        for job_id in unfinished:
+            blockers.append(f"job {job_id} has not finished")
+        pending = handoffs.stats()
+        n_waiting = (pending.get("n_pending", 0) or 0) + (pending.get("n_ready", 0) or 0)
+        if n_waiting:
+            blockers.append(
+                f"{n_waiting} handoff slot(s) not collected yet - the "
+                "sessions waiting for them would never get their data"
+            )
+        return blockers
+
+    @app.post("/admin/retire")
+    def admin_retire():
+        """Stop serving and exit, so an instance that is already bound and
+        ready on this port takes over without a gap.
+
+        Refuses with 409 while _retire_blockers() finds anything, unless
+        asked with force=true. The caller (handover.py's
+        retire_incumbent) simply keeps asking, which is why a recording
+        that outlasts a long scan postpones the handover instead of
+        breaking it.
+
+        The listener is not closed immediately: SO_REUSEPORT does not
+        redistribute the connections already queued on *this* socket, so
+        closing it at once resets them. Instead the refusal gate above
+        goes up, this process keeps answering for `grace` seconds so
+        those queued connections are served, and only then does it stop.
+        """
+        body = request.get_json(force=True, silent=True) or {}
+        force = bool(body.get("force", False))
+        grace = float(body.get("grace", 5.0))
+        delay = float(body.get("delay", 0.5))
+
+        blockers = _retire_blockers()
+        if blockers and not force:
+            return (
+                jsonify({
+                    "status": "busy",
+                    "state": "busy",
+                    "retiring": False,
+                    "blockers": blockers,
+                    "message": "; ".join(blockers),
+                    "instance_id": app.config["ECO_INSTANCE_ID"],
+                    "pid": os.getpid(),
+                }),
+                409,
+            )
+
+        app.config["ECO_RETIRING"] = True
+
+        def _retire():
+            time.sleep(delay)  # let this response flush first
+            logger.warning(
+                "retiring on request%s: no longer accepting work, closing "
+                "the listener in %.1f s",
+                " (forced over: " + "; ".join(blockers) + ")" if blockers else "",
+                grace,
+            )
+            time.sleep(grace)
+            server = app.config.get("ECO_WSGI_SERVER")
+            if server is not None:
+                try:
+                    server.shutdown()
+                except Exception:
+                    logger.warning("could not stop serve_forever", exc_info=True)
+                try:
+                    server.server_close()
+                except Exception:
+                    logger.warning("could not close the listening socket",
+                                   exc_info=True)
+            try:
+                handoffs.close()
+            except Exception:
+                logger.warning("could not release handoff slots", exc_info=True)
+            logger.warning("retired; exiting")
+            # os._exit, not sys.exit: this is a daemon thread, and the
+            # process holds thousands of CA subscriptions plus werkzeug's
+            # worker threads. There is nothing left to flush that matters
+            # (the blockers check above is what guarantees that), and a
+            # tidy interpreter shutdown here has no upside and several
+            # ways to hang.
+            os._exit(0)
+
+        threading.Thread(target=_retire, name="retire", daemon=True).start()
+        return (
+            jsonify({
+                "status": "ok",
+                "retiring": True,
+                "forced_over": blockers,
+                "message": f"no longer accepting work; exiting in {grace + delay:.1f} s",
+                "instance_id": app.config["ECO_INSTANCE_ID"],
+                "pid": os.getpid(),
+            }),
             202,
         )
 
