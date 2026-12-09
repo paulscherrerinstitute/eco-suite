@@ -266,6 +266,7 @@ class Jungfrau(Assembly):
         chiller_thermotek="SARES20-CHIL",
         event_master=None,
         detectors_event_code=None,
+        stream_address=None,
         name=None,
     ):
         super().__init__(name=name)
@@ -402,6 +403,17 @@ class Jungfrau(Assembly):
             self._detector_settings,
             is_setting_children=True,
             name="settings_detector",
+        )
+
+        # live frames from the visualisation stream (the one streamvis shows),
+        # with ROIs and reciprocal-space projections: see
+        # eco.detector.jungfrau_live and docs/jungfrau_live.md
+        from .jungfrau_live import JungfrauLive
+
+        self.live = JungfrauLive(
+            self,
+            stream_address=stream_address,
+            settings_file=f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/jf_live_{self.jf_id:s}.json",
         )
 
         if config_adj:

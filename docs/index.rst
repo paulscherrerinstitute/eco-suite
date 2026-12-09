@@ -186,6 +186,7 @@ scientific Python libraries.
    tab_completion
    recspace
    recspace_crystals
+   jungfrau_live
    status_server
    alarms
    alarm_phones

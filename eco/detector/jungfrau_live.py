@@ -1,0 +1,837 @@
+"""Live JUNGFRAU images in eco, from the stream that streamvis shows.
+
+``jf.live`` (on every :class:`eco.detector.jungfrau.Jungfrau`) subscribes to
+the detector's visualisation stream the same way streamvis does
+(``streamvis --stream-format sf-daq-jf``): a ZMQ SUB socket receiving
+two-part messages, JSON metadata (``type``, ``shape``, ``detector_name``,
+``gain_file``, ``pedestal_file``, ``module_map``, ``daq_rec``,
+``pulse_id``, ...) followed by the raw image bytes. Raw JUNGFRAU frames
+(uint16) are converted to keV with geometry and pixel mask exactly as
+streamvis does, with ``jungfrau_utils.JFDataHandler``; without
+``jungfrau_utils`` the frames are used as they come.
+
+On top of the images, eco adds:
+
+- **ROIs** in image pixels (``jf.live.add_roi``, or drawn with the mouse:
+  ``jf.live.select_roi("peak")``), read as sums/means/projections from live
+  frames, and copied to the DAP online processing with
+  ``jf.live.rois_to_dap()``.
+- **Coordinates for every pixel** from the detector geometry (distance,
+  beam centre, pixel size) and the diffractometer: scattering angle 2theta,
+  azimuth, ``|q|``, q in the lab and sample frames and, with a recspace
+  crystal (UB), ``h, k, l`` -- the same Bernina geometry (hklforge) as
+  ``xrd.recspace`` / ``rob.recspace``.
+- **Projections** of an image (or of a ROI) onto any one or two of these
+  coordinates: ``jf.live.project("q")``, ``jf.live.project("h", "k",
+  crystal=rob.recspace.si)``.
+
+Everything except the receiver thread is plain numpy and works on any image
+(``project(..., image=my_array)``), also offline.
+
+Frames
+------
+Lab frame as in recspace: z+ along the beam, y+ up, x+ to the left looking
+downstream. With all detector circles at 0 the detector face is
+perpendicular to the beam at ``distance`` mm from the sample. The image
+column index runs along ``fast_axis`` and the row index along ``slow_axis``
+(defaults: columns to the right as seen from the sample, i.e. x-, rows up,
+y+). Check these once with a known reflection or the direct beam; they are
+settings, not constants.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+import warnings
+from collections import deque
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+JF_PIXEL_SIZE_MM = 0.075
+
+LABELS = {
+    "tth": "2theta (deg)", "azimuth": "azimuth (deg)", "q": "|q| (1/A)",
+    "qx_lab": "q_x lab (1/A)", "qy_lab": "q_y lab (1/A)", "qz_lab": "q_z lab (1/A)",
+    "qx": "q_x sample (1/A)", "qy": "q_y sample (1/A)", "qz": "q_z sample (1/A)",
+    "h": "h (r.l.u.)", "k": "k (r.l.u.)", "l": "l (r.l.u.)", "row": "row", "col": "column",
+}
+
+COORDINATES = {
+    "tth": "scattering angle 2theta (deg)",
+    "azimuth": "azimuth around the beam, 0 up, 90 towards lab x+ (deg)",
+    "q": "|q| (1/A, 2 pi convention)",
+    "qx_lab": "q along lab x (1/A)",
+    "qy_lab": "q along lab y (1/A)",
+    "qz_lab": "q along lab z (1/A)",
+    "qx": "q along x of the sample (phi) frame (1/A)",
+    "qy": "q along y of the sample (phi) frame (1/A)",
+    "qz": "q along z of the sample (phi) frame (1/A)",
+    "h": "Miller index h (needs a crystal / UB)",
+    "k": "Miller index k (needs a crystal / UB)",
+    "l": "Miller index l (needs a crystal / UB)",
+    "row": "image row (pixel)",
+    "col": "image column (pixel)",
+}
+
+
+# --- stream ------------------------------------------------------------------------------
+
+
+class JFImageProcessor:
+    """Raw JUNGFRAU frame -> keV with geometry and mask, as streamvis' JFAdapter.
+
+    Uses ``jungfrau_utils.JFDataHandler`` configured from the stream metadata
+    (detector_name, gain_file, pedestal_file, module_map, daq_rec). Frames
+    that are not raw JUNGFRAU (not uint16, no JF detector_name) or a missing
+    ``jungfrau_utils`` give the image as float32.
+    """
+
+    def __init__(self, mask=True, gap_pixels=True, geometry=True):
+        self.mask = mask
+        self.gap_pixels = gap_pixels
+        self.geometry = geometry
+        self.handler = None
+        self._warned = False
+
+    def _update_handler(self, metadata):
+        detector_name = metadata.get("detector_name")
+        if not (detector_name and detector_name.startswith("JF")):
+            self.handler = None
+            return
+        try:
+            from jungfrau_utils import JFDataHandler
+        except ImportError:
+            if not self._warned:
+                logger.warning("jungfrau_utils not installed: JF frames are used without conversion")
+                self._warned = True
+            self.handler = None
+            return
+        if self.handler is None or self.handler.detector_name != detector_name:
+            try:
+                self.handler = JFDataHandler(detector_name)
+            except ValueError:
+                logger.exception(f"cannot create a data handler for {detector_name}")
+                self.handler = None
+                return
+        for key in ("gain_file", "pedestal_file"):
+            value = metadata.get(key, "")
+            try:
+                setattr(self.handler, key, value)
+            except Exception:
+                logger.exception(f"cannot load {key} {value}")
+                setattr(self.handler, key, "")
+        module_map = metadata.get("module_map")
+        self.handler.module_map = None if module_map is None else np.array(module_map)
+        daq_rec = metadata.get("daq_rec")
+        self.handler.highgain = False if daq_rec is None else bool(daq_rec & 0b1)
+
+    def __call__(self, image, metadata):
+        detector_name = metadata.get("detector_name") or ""
+        if re.match("(^[A-Za-z]*).EG([0-9A-Za-z]*)", detector_name):  # Eiger, as streamvis
+            return np.flipud(image).astype(np.float32)
+        self._update_handler(metadata)
+        if self.handler is None or image.dtype != np.uint16:
+            return image.astype(np.float32, copy=True)
+        out = self.handler.process(
+            image,
+            conversion=self.handler.can_convert(),
+            mask=False,
+            gap_pixels=self.gap_pixels,
+            geometry=self.geometry,
+        ).astype(np.float32, copy=False)
+        if self.mask and self.handler.pixel_mask is not None:
+            m = self.handler.get_pixel_mask(gap_pixels=self.gap_pixels, geometry=self.geometry)
+            if m.shape == out.shape:
+                out[~m.astype(bool)] = np.nan
+        return out
+
+
+class JFStreamReceiver:
+    """Background ZMQ SUB receiver for the sf-daq JF visualisation stream.
+
+    Keeps the last ``buffer_size`` frames as ``(metadata, raw_image)``;
+    processing (keV, geometry, mask) happens only when a frame is asked for.
+    A second subscriber next to streamvis does not disturb it (PUB/SUB).
+    """
+
+    def __init__(self, address, buffer_size=100, connection_mode="connect", processor=None):
+        self.address = address
+        self.connection_mode = connection_mode
+        self.buffer = deque(maxlen=buffer_size)
+        self.processor = processor if processor is not None else JFImageProcessor()
+        self.state = "stopped"
+        self.n_received = 0
+        self.last_error = None
+        self._times = deque(maxlen=50)
+        self._cond = threading.Condition()
+        self._stop = threading.Event()
+        self._thread = None
+
+    # lifecycle
+    def start(self):
+        if self.running:
+            return self
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name=f"jf-live {self.address}", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self, timeout=3):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+        self._thread = None
+        self.state = "stopped"
+
+    @property
+    def running(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def _run(self):
+        import zmq
+
+        ctx = zmq.Context.instance()
+        sock = ctx.socket(zmq.SUB)
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.setsockopt(zmq.RCVHWM, 10)
+        sock.setsockopt_string(zmq.SUBSCRIBE, "")
+        try:
+            if self.connection_mode == "bind":
+                sock.bind(self.address)
+            else:
+                sock.connect(self.address)
+            poller = zmq.Poller()
+            poller.register(sock, zmq.POLLIN)
+            self.state = "polling"
+            while not self._stop.is_set():
+                if sock not in dict(poller.poll(200)):
+                    if self._times and time.time() - self._times[-1] > 2:
+                        self.state = "polling"
+                    continue
+                parts = sock.recv_multipart(copy=False)
+                if len(parts) < 2:
+                    continue
+                try:
+                    metadata = json.loads(bytes(parts[0].buffer))
+                    image = np.frombuffer(parts[1].buffer, dtype=metadata["type"]).reshape(metadata["shape"])
+                except Exception as e:
+                    self.last_error = e
+                    continue
+                if image.shape == (2, 2):  # sf-daq's dummy frames between real ones
+                    continue
+                metadata["time_recv"] = datetime.now().isoformat()
+                with self._cond:
+                    self.buffer.append((metadata, image))
+                    self.n_received += 1
+                    self._times.append(time.time())
+                    self.state = "receiving"
+                    self._cond.notify_all()
+        except Exception as e:
+            self.last_error = e
+            self.state = f"error: {e}"
+            logger.exception("jf live receiver stopped")
+        finally:
+            sock.close()
+
+    # access
+    @property
+    def rate(self):
+        """Received frames per second, over the last frames."""
+        t = list(self._times)
+        if len(t) < 2 or time.time() - t[-1] > 2:
+            return 0.0
+        return (len(t) - 1) / (t[-1] - t[0]) if t[-1] > t[0] else 0.0
+
+    def wait_new(self, n=1, timeout=10.0):
+        """The next ``n`` frames received from now on, as [(metadata, raw)]."""
+        if not self.running:
+            raise RuntimeError("the receiver is not running (start() / jf.live.connect())")
+        with self._cond:
+            start = self.n_received
+            ok = self._cond.wait_for(lambda: self.n_received - start >= n, timeout)
+            got = min(self.n_received - start, len(self.buffer))
+            frames = list(self.buffer)[len(self.buffer) - got:]
+        if not ok:
+            raise TimeoutError(f"{len(frames)} of {n} frames from {self.address} within {timeout} s "
+                               f"(state: {self.state})")
+        return frames
+
+    def latest(self, n=1):
+        """The last ``n`` frames in the buffer, as [(metadata, raw)]."""
+        with self._cond:
+            return list(self.buffer)[-n:]
+
+    def process(self, frames):
+        return [self.processor(raw, md) for md, raw in frames]
+
+
+# --- ROIs ----------------------------------------------------------------------------------
+
+
+@dataclass
+class Roi:
+    """Rectangle in image pixels: columns x1..x2-1, rows y1..y2-1.
+
+    Same order as the DAP settings (roi_x1, roi_x2, roi_y1, roi_y2) and
+    ``Jungfrau.set_dap_rois``.
+    """
+
+    x1: int
+    x2: int
+    y1: int
+    y2: int
+    name: str = "roi"
+
+    def __post_init__(self):
+        self.x1, self.x2 = sorted((int(round(self.x1)), int(round(self.x2))))
+        self.y1, self.y2 = sorted((int(round(self.y1)), int(round(self.y2))))
+
+    @property
+    def slices(self):
+        return (slice(self.y1, self.y2), slice(self.x1, self.x2))
+
+    @property
+    def shape(self):
+        return (self.y2 - self.y1, self.x2 - self.x1)
+
+    def cut(self, image):
+        return np.asarray(image)[(...,) + self.slices]
+
+    def sum(self, image):
+        return float(np.nansum(self.cut(image)))
+
+    def mean(self, image):
+        return float(np.nanmean(self.cut(image)))
+
+    def projection_x(self, image):
+        """Sum over rows: one value per column x1..x2-1."""
+        return np.nansum(self.cut(image), axis=-2)
+
+    def projection_y(self, image):
+        """Sum over columns: one value per row y1..y2-1."""
+        return np.nansum(self.cut(image), axis=-1)
+
+    def mask(self, shape):
+        m = np.zeros(shape, bool)
+        m[self.slices] = True
+        return m
+
+    def as_dap(self):
+        return (self.x1, self.x2, self.y1, self.y2)
+
+    def __repr__(self):
+        return f"Roi({self.name!r}: x {self.x1}:{self.x2}, y {self.y1}:{self.y2})"
+
+
+# --- geometry ----------------------------------------------------------------------------
+
+
+@dataclass
+class DetectorGeometry:
+    """Where the image pixels are, on the diffractometer's detector arm.
+
+    distance       sample to detector face (mm), along the arm
+    center         (col, row) of the pixel the arm points at (the direct beam
+                   with all detector circles at 0), in image pixels
+    pixel_size     mm, 0.075 for JUNGFRAU (geometry-corrected images)
+    fast_axis      lab direction of increasing column, detector circles at 0
+    slow_axis      lab direction of increasing row, detector circles at 0
+    """
+
+    distance: float = 500.0
+    center: tuple = (0.0, 0.0)
+    pixel_size: float = JF_PIXEL_SIZE_MM
+    fast_axis: tuple = (-1.0, 0.0, 0.0)
+    slow_axis: tuple = (0.0, 1.0, 0.0)
+
+    def pixel_vectors(self, shape, rows=None, cols=None):
+        """Sample->pixel vectors (mm), detector circles at 0: shape (..., 3)."""
+        if rows is None or cols is None:
+            rows, cols = np.indices(shape[-2:], dtype=float)
+        rows, cols = np.asarray(rows, float), np.asarray(cols, float)
+        f = np.asarray(self.fast_axis, float)
+        s = np.asarray(self.slow_axis, float)
+        n = np.cross(f, s)
+        if n[2] < 0:  # the face normal points away from the sample, along the beam
+            n = -n
+        cx, cy = self.center
+        return (
+            self.distance * n
+            + ((cols - cx) * self.pixel_size)[..., None] * f
+            + ((rows - cy) * self.pixel_size)[..., None] * s
+        )
+
+    def to_dict(self):
+        return {k: list(v) if isinstance(v, tuple) else v for k, v in asdict(self).items()}
+
+
+def _geometry():
+    from eco.utilities.recspace_calc import GEOMETRY
+
+    return GEOMETRY
+
+
+def _wavevector(energy_eV):
+    from hklforge.geometry import wavevector
+
+    return wavevector(energy_eV)
+
+
+def pixel_coordinates(shape, geometry: DetectorGeometry, angles: dict, energy, ub=None, rows=None, cols=None):
+    """Coordinates of every pixel (see ``COORDINATES``) as a dict of arrays.
+
+    angles  diffractometer circles in degrees: mu, eta, chi, phi, gamma, delta
+            (missing ones are 0)
+    energy  eV
+    ub      UB (2 pi convention, sample frame), e.g. ``crystal._ub()``, for
+            qx/qy/qz and h/k/l
+    """
+    G = _geometry()
+    a = {n: 0.0 for n in ("mu", "delta", "gamma", "eta", "chi", "phi")}
+    a.update({k: float(v) for k, v in angles.items() if k in a})
+    k = _wavevector(energy)
+    if rows is None or cols is None:
+        rows, cols = np.indices(shape[-2:], dtype=float)
+    v = geometry.pixel_vectors(shape, rows, cols)
+    D = G.detector_matrix(a)
+    kout = v @ D.T
+    kout /= np.linalg.norm(kout, axis=-1, keepdims=True)
+    beam = np.asarray(G.beam, float)
+    q_lab = k * (kout - beam)
+    out = {"row": rows, "col": cols}
+    out["tth"] = np.degrees(np.arccos(np.clip(kout @ beam, -1, 1)))
+    # azimuth around the incoming beam (powder "cake"): 0 up, +90 towards lab x+
+    out["azimuth"] = np.degrees(np.arctan2(kout[..., 0], kout[..., 1]))
+    out["q"] = np.linalg.norm(q_lab, axis=-1)
+    for i, c in enumerate("xyz"):
+        out[f"q{c}_lab"] = q_lab[..., i]
+    S = G.sample_matrix(a)
+    q_phi = q_lab @ S  # S.T @ q for every pixel
+    for i, c in enumerate("xyz"):
+        out[f"q{c}"] = q_phi[..., i]
+    if ub is not None:
+        hkl = q_phi @ np.linalg.inv(np.asarray(ub, float)).T
+        for i, c in enumerate("hkl"):
+            out[c] = hkl[..., i]
+    return out
+
+
+# --- projections ---------------------------------------------------------------------------
+
+
+@dataclass
+class Projection:
+    """Intensity binned onto one or two pixel coordinates.
+
+    ``mean`` is the intensity per pixel in each bin (NaN where no pixel
+    fell), ``sum`` the summed intensity, ``counts`` the number of pixels.
+    """
+
+    axes: tuple
+    edges: tuple
+    sum: np.ndarray
+    counts: np.ndarray
+    info: dict = field(default_factory=dict)
+
+    @property
+    def mean(self):
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.where(self.counts > 0, self.sum / np.maximum(self.counts, 1), np.nan)
+
+    @property
+    def centers(self):
+        return tuple(0.5 * (e[1:] + e[:-1]) for e in self.edges)
+
+    def to_xarray(self):
+        import xarray as xr
+
+        return xr.DataArray(self.mean, coords={a: c for a, c in zip(self.axes, self.centers)},
+                            dims=self.axes, attrs=dict(self.info))
+
+    def plot(self, ax=None, log=False, **kw):
+        import matplotlib.pyplot as plt
+
+        if ax is None:
+            _, ax = plt.subplots()
+        if len(self.axes) == 1:
+            ax.plot(self.centers[0], self.mean, **kw)
+            ax.set_xlabel(LABELS.get(self.axes[0], self.axes[0]))
+            ax.set_ylabel("intensity / pixel")
+            if log:
+                ax.set_yscale("log")
+        else:
+            from matplotlib.colors import LogNorm
+
+            m = self.mean.T
+            norm = LogNorm() if log else None
+            ex = self.edges
+            im = ax.pcolormesh(ex[0], ex[1], m, norm=norm, shading="flat", **kw)
+            ax.set_xlabel(LABELS.get(self.axes[0], self.axes[0]))
+            ax.set_ylabel(LABELS.get(self.axes[1], self.axes[1]))
+            ax.figure.colorbar(im, ax=ax, label="intensity / pixel")
+        title = self.info.get("title")
+        if title:
+            ax.set_title(title)
+        return ax
+
+
+def project(image, coords: dict, axes, bins=200, ranges=None, mask=None):
+    """Bin ``image`` onto ``axes`` (one or two keys of ``coords``).
+
+    bins    one number per axis (or one for all) or explicit edges
+    ranges  (lo, hi) per axis, default the span of the valid pixels
+    mask    bool array, True = use the pixel (e.g. a ``Roi.mask``)
+    """
+    if isinstance(axes, str):
+        axes = (axes,)
+    axes = tuple(axes)
+    if not 1 <= len(axes) <= 2:
+        raise ValueError("one or two axes")
+    missing = [a for a in axes if a not in coords]
+    if missing:
+        hint = " (a crystal / UB is needed for h, k, l)" if set(missing) & set("hkl") else ""
+        raise KeyError(f"no coordinate {missing}{hint}; available: {sorted(coords)}")
+    image = np.asarray(image, float)
+    valid = np.isfinite(image)
+    if mask is not None:
+        valid &= np.asarray(mask, bool)
+    sample = [np.asarray(coords[a])[valid] for a in axes]
+    w = image[valid]
+    if np.ndim(bins) == 0:
+        bins = [bins] * len(axes)
+    elif len(axes) == 1 and np.ndim(bins) == 1 and len(bins) > 2:
+        bins = [bins]  # explicit edges for the one axis
+    if ranges is not None and np.ndim(ranges) == 1:
+        ranges = [ranges]
+    if ranges is None:
+        ranges = [(float(np.min(s)), float(np.max(s))) if s.size else (0.0, 1.0) for s in sample]
+    pts = np.stack(sample, -1) if sample[0].size else np.zeros((0, len(axes)))
+    s, edges = np.histogramdd(pts, bins=bins, range=ranges, weights=w)
+    c, _ = np.histogramdd(pts, bins=edges)
+    return Projection(axes=axes, edges=tuple(edges), sum=s, counts=c)
+
+
+# --- the eco side: jf.live ----------------------------------------------------------------
+
+
+class JungfrauLive:
+    """Live frames of one Jungfrau, with ROIs and reciprocal-space projections.
+
+    Typical use::
+
+        jf = rob.det_diff                      # any eco Jungfrau
+        jf.live.connect("tcp://sf-daq-x:9010")    # the stream streamvis listens to
+        jf.live.show()                         # one image, with the ROIs
+        jf.live.select_roi("peak")             # draw it with the mouse
+        jf.live.roi_values(n=50)               # sums over 50 new frames
+        jf.live.rois_to_dap()                  # the same ROIs for DAP / the data files
+
+        jf.live.set_geometry(distance=480, center=(520, 260))
+        jf.live.project("tth", n=100).plot()
+        jf.live.project("h", "l", crystal=rob.recspace.si, n=100).plot(log=True)
+
+    ``angles`` and ``energy`` for the projections come from the crystal (its
+    diffractometer readbacks and energy source), or are given explicitly.
+    """
+
+    def __init__(self, jungfrau=None, stream_address=None, settings_file=None, buffer_size=100):
+        self._jf = jungfrau
+        self.stream_address = stream_address
+        self.buffer_size = buffer_size
+        self.receiver = None
+        self.rois = {}
+        self.geometry = DetectorGeometry()
+        self._coord_cache = (None, None)
+        self.settings_file = Path(settings_file) if settings_file else None
+        self._load()
+
+    # settings persistence (rois, geometry, address)
+    def _load(self):
+        if not (self.settings_file and self.settings_file.exists()):
+            return
+        try:
+            d = json.loads(self.settings_file.read_text())
+        except Exception:
+            logger.exception(f"cannot read {self.settings_file}")
+            return
+        self.stream_address = self.stream_address or d.get("stream_address")
+        self.rois = {n: Roi(*r, name=n) for n, r in d.get("rois", {}).items()}
+        if "geometry" in d:
+            g = d["geometry"]
+            self.geometry = DetectorGeometry(**{k: tuple(v) if isinstance(v, list) else v for k, v in g.items()})
+
+    def save(self):
+        """Store address, ROIs and geometry (done after every change)."""
+        if not self.settings_file:
+            return
+        d = {
+            "stream_address": self.stream_address,
+            "rois": {n: list(r.as_dap()) for n, r in self.rois.items()},
+            "geometry": self.geometry.to_dict(),
+        }
+        try:
+            self.settings_file.parent.mkdir(parents=True, exist_ok=True)
+            self.settings_file.write_text(json.dumps(d, indent=2))
+        except Exception:
+            logger.exception(f"cannot write {self.settings_file}")
+
+    # stream
+    def connect(self, address=None, buffer_size=None):
+        """Subscribe to the JF stream (``tcp://host:port``) in the background."""
+        if address:
+            self.stream_address = address
+            self.save()
+        if not self.stream_address:
+            raise ValueError("no stream address: connect('tcp://<host>:<port>'), the address streamvis "
+                             "uses for this detector (its --address)")
+        if self.receiver is not None:
+            if self.receiver.address == self.stream_address and self.receiver.running:
+                return self
+            self.receiver.stop()
+        self.receiver = JFStreamReceiver(self.stream_address, buffer_size or self.buffer_size).start()
+        return self
+
+    def disconnect(self):
+        if self.receiver is not None:
+            self.receiver.stop()
+
+    @property
+    def status(self):
+        r = self.receiver
+        if r is None:
+            return f"not connected ({self.stream_address or 'no address'})"
+        md = r.latest(1)
+        last = md[0][0] if md else {}
+        return (f"{r.state} from {r.address}: {r.n_received} frames, {r.rate:.1f} Hz"
+                + (f", last pulse_id {last.get('pulse_id')}, shape {last.get('shape')}" if last else ""))
+
+    def _ensure(self):
+        if self.receiver is None or not self.receiver.running:
+            self.connect()
+
+    def frames(self, n=1, new=True, timeout=10.0):
+        """``n`` processed frames (keV, geometry, mask), new ones by default."""
+        self._ensure()
+        raw = self.receiver.wait_new(n, timeout) if new else self.receiver.latest(n)
+        if not raw:
+            raise RuntimeError(f"no frame received yet ({self.status})")
+        return self.receiver.process(raw)
+
+    def metadata(self, n=1):
+        self._ensure()
+        return [md for md, _ in self.receiver.latest(n)]
+
+    def image(self, n=1, new=True, timeout=10.0):
+        """Mean of ``n`` processed frames."""
+        f = self.frames(n, new, timeout)
+        if len(f) == 1:
+            return f[0]
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # masked pixels: all NaN
+            return np.nanmean(np.stack(f), axis=0)
+
+    # ROIs
+    def add_roi(self, name, x1, x2, y1, y2):
+        self.rois[name] = Roi(x1, x2, y1, y2, name=name)
+        self.save()
+        return self.rois[name]
+
+    def remove_roi(self, name):
+        self.rois.pop(name)
+        self.save()
+
+    def roi_values(self, n=1, what="sum", new=True, timeout=10.0, per_frame=False):
+        """{roi name: value} of the mean of ``n`` frames (or per frame:
+        ``per_frame=True`` gives arrays of n values). ``what``: sum, mean,
+        projection_x, projection_y."""
+        if not self.rois:
+            raise ValueError("no ROIs yet: add_roi(...) or select_roi(...)")
+        if per_frame:
+            fr = self.frames(n, new, timeout)
+            return {k: np.array([getattr(r, what)(f) for f in fr]) for k, r in self.rois.items()}
+        img = self.image(n, new, timeout)
+        return {k: getattr(r, what)(img) for k, r in self.rois.items()}
+
+    def rois_to_dap(self, names=None):
+        """Use these ROIs in DAP (roi_intensities, data_online_processing_roiN)."""
+        if self._jf is None:
+            raise RuntimeError("not attached to a Jungfrau")
+        names = names or list(self.rois)
+        self._jf.set_dap_rois(*(self.rois[n].as_dap() for n in names))
+        return {i: n for i, n in enumerate(names)}
+
+    def rois_from_dap(self):
+        """The ROIs DAP uses now, as dap0, dap1, ..."""
+        d = self._jf.settings_dap._base_dict()
+        for i, r in enumerate(zip(d.get("roi_x1", []), d.get("roi_x2", []), d.get("roi_y1", []), d.get("roi_y2", []))):
+            self.rois[f"dap{i}"] = Roi(*r, name=f"dap{i}")
+        self.save()
+        return dict(self.rois)
+
+    # display
+    def show(self, image=None, n=1, ax=None, log=True, vmin=None, vmax=None, rois=True):
+        """Image (default: mean of ``n`` new frames) with the ROIs drawn in."""
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import LogNorm
+        from matplotlib.patches import Rectangle
+
+        if image is None:
+            image = self.image(n)
+        if ax is None:
+            _, ax = plt.subplots(num=f"{self._name()} live", clear=True)
+        finite = image[np.isfinite(image)]
+        if log and finite.size and np.nanmax(finite) > 0:
+            lo = vmin or max(np.nanpercentile(finite[finite > 0], 1) if (finite > 0).any() else 1e-3, 1e-3)
+            norm = LogNorm(lo, vmax or np.nanmax(finite))
+            im = ax.imshow(image, origin="lower", norm=norm, interpolation="nearest")
+        else:
+            im = ax.imshow(image, origin="lower", vmin=vmin, vmax=vmax, interpolation="nearest")
+        if rois:
+            for r in self.rois.values():
+                ax.add_patch(Rectangle((r.x1 - 0.5, r.y1 - 0.5), r.x2 - r.x1, r.y2 - r.y1,
+                                       fill=False, ec="r", lw=1))
+                ax.text(r.x1, r.y2, r.name, color="r", va="bottom", fontsize=8)
+        ax.set_xlabel("column")
+        ax.set_ylabel("row")
+        ax.figure.colorbar(im, ax=ax, label="keV" if self.receiver and self.receiver.processor.handler else "")
+        return ax
+
+    def select_roi(self, name="roi", image=None, n=1):
+        """Draw a rectangle with the mouse, then close the window (or press
+        Enter): it is stored as ROI ``name``."""
+        import matplotlib.pyplot as plt
+        from matplotlib.widgets import RectangleSelector
+
+        ax = self.show(image=image, n=n)
+        ax.set_title(f"drag a rectangle for ROI {name!r}, then close the window or press Enter")
+        box = {}
+
+        def on_select(e_press, e_release):
+            box["xy"] = (e_press.xdata, e_release.xdata, e_press.ydata, e_release.ydata)
+
+        sel = RectangleSelector(ax, on_select, useblit=True, interactive=True, button=[1])
+        done = threading.Event()
+        ax.figure.canvas.mpl_connect("close_event", lambda e: done.set())
+        ax.figure.canvas.mpl_connect("key_press_event", lambda e: e.key == "enter" and done.set())
+        plt.show(block=False)
+        while not done.is_set() and plt.fignum_exists(ax.figure.number):
+            plt.pause(0.1)
+        sel.set_active(False)
+        if "xy" not in box:
+            print("no rectangle drawn, nothing stored")
+            return None
+        x1, x2, y1, y2 = box["xy"]
+        (x1, x2), (y1, y2) = sorted((x1, x2)), sorted((y1, y2))
+        # pixel i covers i-0.5..i+0.5; x2/y2 are exclusive
+        roi = self.add_roi(name, np.floor(x1 + 0.5), np.floor(x2 + 0.5) + 1, np.floor(y1 + 0.5), np.floor(y2 + 0.5) + 1)
+        print(f"stored {roi}")
+        return roi
+
+    def watch(self, interval=1.0, n=1, log=True):
+        """Image updated every ``interval`` s until the window is closed."""
+        import matplotlib.pyplot as plt
+
+        ax = self.show(n=n, log=log)
+        while plt.fignum_exists(ax.figure.number):
+            plt.pause(interval)
+            try:
+                img = self.image(n, new=True, timeout=max(2 * interval, 5))
+            except TimeoutError:
+                ax.set_title(self.status)
+                continue
+            ax.images[0].set_data(img)
+            ax.set_title(self.status)
+
+    # geometry and projections
+    def set_geometry(self, distance=None, center=None, pixel_size=None, fast_axis=None, slow_axis=None):
+        """Detector distance (mm), beam centre (col, row), pixel size (mm)
+        and the lab directions of columns/rows at detector circles 0."""
+        g = self.geometry
+        self.geometry = DetectorGeometry(
+            distance=g.distance if distance is None else float(distance),
+            center=g.center if center is None else tuple(float(c) for c in center),
+            pixel_size=g.pixel_size if pixel_size is None else float(pixel_size),
+            fast_axis=g.fast_axis if fast_axis is None else tuple(fast_axis),
+            slow_axis=g.slow_axis if slow_axis is None else tuple(slow_axis),
+        )
+        self._coord_cache = (None, None)
+        self.save()
+        return self.geometry
+
+    def coordinates(self, shape=None, crystal=None, angles=None, energy=None, ub=None):
+        """Pixel coordinates (dict of arrays, see ``COORDINATES``).
+
+        crystal  a recspace crystal (``rob.recspace.si``): gives UB, the
+                 current diffractometer angles and the energy, unless
+                 ``angles`` / ``energy`` / ``ub`` are given
+        """
+        if shape is None:
+            shape = self.image(1, new=False).shape
+        if crystal is not None:
+            if ub is None:
+                ub = crystal._ub()
+            if energy is None:
+                energy = crystal.get_energy()
+            if angles is None:
+                angles = crystal._angles()
+        if angles is None or energy is None:
+            raise ValueError("angles and energy are needed (or a recspace crystal)")
+        key = (tuple(shape), json.dumps(self.geometry.to_dict()), tuple(sorted(angles.items())), float(energy),
+               None if ub is None else np.asarray(ub).tobytes())
+        if self._coord_cache[0] == key:
+            return self._coord_cache[1]
+        c = pixel_coordinates(shape, self.geometry, angles, energy, ub)
+        self._coord_cache = (key, c)
+        return c
+
+    def project(self, *axes, n=1, image=None, crystal=None, angles=None, energy=None, ub=None,
+                bins=200, ranges=None, roi=None, new=True):
+        """Bin an image (default: mean of ``n`` new frames) onto one or two
+        coordinates, e.g. ``project("q")``, ``project("tth", "azimuth")``,
+        ``project("h", "k", crystal=rob.recspace.si)``. ``roi``: name(s)
+        of ROIs to restrict to."""
+        if not axes:
+            axes = ("q",)
+        if image is None:
+            image = self.image(n, new=new)
+        coords = self.coordinates(np.shape(image), crystal, angles, energy, ub)
+        mask = None
+        if roi is not None:
+            names = [roi] if isinstance(roi, str) else list(roi)
+            mask = np.zeros(np.shape(image), bool)
+            for nme in names:
+                mask |= self.rois[nme].mask(np.shape(image))
+        p = project(image, coords, axes, bins=bins, ranges=ranges, mask=mask)
+        p.info.update(title=f"{self._name()}: {' vs '.join(axes)}" + (f" in {roi}" if roi else ""),
+                      geometry=self.geometry.to_dict(), n_frames=n)
+        return p
+
+    def roi_center(self, name, crystal=None, angles=None, energy=None, ub=None):
+        """Intensity-weighted mean coordinates (tth, q, h, k, l, ...) of a ROI
+        in the current image: where a peak in the ROI sits in reciprocal space."""
+        img = self.image(1)
+        coords = self.coordinates(img.shape, crystal, angles, energy, ub)
+        r = self.rois[name]
+        w = np.clip(np.nan_to_num(r.cut(img)), 0, None)
+        if w.sum() == 0:
+            raise ValueError(f"no intensity in {r}")
+        return {k: float((r.cut(v) * w).sum() / w.sum()) for k, v in coords.items()}
+
+    # display in eco
+    def _name(self):
+        return getattr(self._jf, "jf_id", None) or "jungfrau"
+
+    def __repr__(self):
+        rois = ", ".join(repr(r) for r in self.rois.values()) or "none"
+        g = self.geometry
+        return (f"<JungfrauLive {self._name()}: {self.status}\n  ROIs: {rois}\n"
+                f"  geometry: distance {g.distance} mm, centre {g.center}, pixel {g.pixel_size} mm>")
