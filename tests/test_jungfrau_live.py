@@ -116,6 +116,11 @@ def test_receive_frames_and_rois(stream, tmp_path):
         per = live.roi_values(4, what="mean", per_frame=True)["peak"]
         assert per.shape == (4,) and np.all(per >= 100)
 
+        # DAP is never written unless explicitly enabled
+        with pytest.raises(PermissionError, match="allow_dap_write"):
+            live.rois_to_dap()
+        assert jf.dap_rois is None
+        live.allow_dap_write = True
         assert live.rois_to_dap() == {0: "peak"}
         assert jf.dap_rois == ((30, 40, 10, 20),)
     finally:
@@ -154,9 +159,23 @@ def test_single_stream_address_from_the_buffer_config(tmp_path, monkeypatch):
     assert live.resolve("dap") == "tcp://dap-host:9999"
     live.stream_address = "tcp://elsewhere:1"
     assert live.resolve() == "tcp://elsewhere:1" and live.resolve("single") == "tcp://sf-daq-12:9007"
+    # no buffer config readable: sf-daq's 9000 + JF number on the streamvis host
     JF.jf_id = "JF99T01V01"
+    assert JungfrauLive(JF()).resolve("single") == "tcp://sf-daq-12:9099"
+    # ... and without a streamvis host the error explains what to do
+    JF.get_vis_url = lambda self: (_ for _ in ()).throw(OSError("broker unreachable"))
     with pytest.raises(ValueError, match="streamvis_stream"):
         JungfrauLive(JF()).resolve("single")
+
+
+def test_receiver_socks_proxy_from_environment(monkeypatch):
+    from eco.detector.jungfrau_live import JFStreamReceiver
+
+    monkeypatch.delenv("ECO_JF_SOCKS_PROXY", raising=False)
+    assert JFStreamReceiver("tcp://h:1").socks_proxy is None
+    monkeypatch.setenv("ECO_JF_SOCKS_PROXY", "127.0.0.1:8787")
+    assert JFStreamReceiver("tcp://h:1").socks_proxy == "127.0.0.1:8787"
+    assert JFStreamReceiver("tcp://h:1", socks_proxy="").socks_proxy == ""
 
 
 def test_roi_projections():

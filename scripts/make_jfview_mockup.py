@@ -34,7 +34,7 @@ from eco.jfview.client import position_message  # noqa: E402
 from eco.jfview.server import JFViewServer  # noqa: E402
 from eco.jfview.simulate import SimBeamline  # noqa: E402
 
-META = ('<meta name="claude:search" content="Interactive replay of a live X-ray area-detector viewer, '
+META = ('<meta name="description" content="Interactive replay of a live X-ray area-detector viewer, '
         'driven by a simulated silicon rocking scan. Shows the detector image, a 3D reciprocal-space view with stored '
         'Ewald-sphere patches and draggable hkl planes, plane cuts, gamma/delta and polar angular maps, '
         'and ROI traces with pump-probe on/off curves. Dark dashboard with a control sidebar.">')

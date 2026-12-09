@@ -408,13 +408,18 @@ class Jungfrau(Assembly):
         # live frames from the visualisation stream (the one streamvis shows),
         # with ROIs and reciprocal-space projections: see
         # eco.detector.jungfrau_live and docs/jungfrau_live.md
-        from .jungfrau_live import JungfrauLive
+        # (optional add-on: a failure here must never break the detector)
+        try:
+            from .jungfrau_live import JungfrauLive
 
-        self.live = JungfrauLive(
-            self,
-            stream_address=stream_address,
-            settings_file=f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/jf_live_{self.jf_id:s}.json",
-        )
+            self.live = JungfrauLive(
+                self,
+                stream_address=stream_address,
+                settings_file=f"/sf/bernina/code/gac-bernina/eco_cnf_bernina/reference_values/jf_live_{self.jf_id:s}.json",
+            )
+        except Exception as e:
+            self.live = None
+            print(f"jf.live not available for {self.jf_id}: {e}")
 
         if config_adj:
             self._append(

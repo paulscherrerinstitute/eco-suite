@@ -25,8 +25,11 @@ to find the missing ones: [jungfrau_streams](jungfrau_streams.md)):
   but images reduced to `streamvis_rate`. Its address is `streamvis_stream`
   in sf-daq's buffer config `/gpfs/photonics/swissfel/buffer/config/<JF id>.json`;
   a bind address there (`tcp://*:port`) gets the DAQ host of the streamvis
-  page (`jf.visulization_url`, `sf-daq-<daq>:<5000 + JF number>`). Any
-  number of subscribers is fine.
+  page (`jf.visulization_url`, `sf-daq-<daq>:<5000 + JF number>`). Where
+  that file is not readable, the port is `9000 + JF number` on the same
+  host (checked 2026-12-09: JF01, JF03, JF04 on `sf-daq-12:9001/9003/9004`,
+  all PUB). Any number of subscribers is fine; they do not count against
+  the browser-connection limit of the streamvis page.
 - **dap**: the DAP streamvis, fed by the DAP workers, which get every frame.
   Its address is not in any repository readable from here (dap lives on
   gitlab.psi.ch); once known: `jf.live.add_source("dap", "tcp://host:port")`,
@@ -35,6 +38,11 @@ to find the missing ones: [jungfrau_streams](jungfrau_streams.md)):
   socket feeding DAP, and a second consumer would take frames away from DAP.
 
 `connect("tcp://host:port")` uses any address and keeps it as the default.
+
+Away from the beamline network, through an `ssh -D` SOCKS forward to a
+console (e.g. `DynamicForward 8787`), set `ECO_JF_SOCKS_PROXY=127.0.0.1:8787`
+before connecting; the receiver (and the jfview server process) then
+connect through it. A 1.5M stream at ~5 Hz is ~15 MB/s through the tunnel.
 The address, named sources, ROIs and geometry are stored in
 `eco_cnf_bernina/reference_values/jf_live_<JF id>.json`.
 
@@ -46,6 +54,7 @@ jf.live.select_roi("peak")           # draw it with the mouse, close the window 
 jf.live.add_roi("bg", 100, 140, 20, 60)   # x1, x2, y1, y2 (columns, rows), as DAP
 jf.live.roi_values(n=50)             # {name: sum} of the mean of 50 new frames
 jf.live.roi_values(n=50, per_frame=True, what="mean")
+jf.live.allow_dap_write = True       # off by default: jf.live never changes DAP otherwise
 jf.live.rois_to_dap()                # same ROIs in DAP online processing (roi_intensities)
 jf.live.rois_from_dap()              # the other way around
 jf.live.watch()                      # updating image until the window is closed

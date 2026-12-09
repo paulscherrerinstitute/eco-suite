@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -163,8 +164,11 @@ class JFStreamReceiver:
     A second subscriber next to streamvis does not disturb it (PUB/SUB).
     """
 
-    def __init__(self, address, buffer_size=100, connection_mode="connect", processor=None):
+    def __init__(self, address, buffer_size=100, connection_mode="connect", processor=None, socks_proxy=None):
         self.address = address
+        # "host:port" of a SOCKS5 proxy, e.g. an ``ssh -D`` forward when working
+        # away from the beamline network; default from $ECO_JF_SOCKS_PROXY
+        self.socks_proxy = socks_proxy if socks_proxy is not None else os.environ.get("ECO_JF_SOCKS_PROXY")
         self.connection_mode = connection_mode
         self.buffer = deque(maxlen=buffer_size)
         self.processor = processor if processor is not None else JFImageProcessor()
@@ -207,6 +211,8 @@ class JFStreamReceiver:
         sock.setsockopt(zmq.LINGER, 0)
         sock.setsockopt(zmq.RCVHWM, 10)
         sock.setsockopt_string(zmq.SUBSCRIBE, "")
+        if self.socks_proxy and self.connection_mode != "bind":
+            sock.setsockopt_string(zmq.SOCKS_PROXY, self.socks_proxy)
         try:
             if self.connection_mode == "bind":
                 sock.bind(self.address)
@@ -590,6 +596,10 @@ class JungfrauLive:
     diffractometer readbacks and energy source), or are given explicitly.
     """
 
+    # rois_to_dap() is the only path from jf.live to the detector's DAP
+    # settings; off until explicitly switched on (read-only add-on)
+    allow_dap_write = False
+
     def __init__(self, jungfrau=None, stream_address=None, settings_file=None, buffer_size=100):
         self._jf = jungfrau
         self.stream_address = stream_address  # explicit address, overrides "single"
@@ -630,8 +640,10 @@ class JungfrauLive:
             "geometry": self.geometry.to_dict(),
         }
         try:
-            self.settings_file.parent.mkdir(parents=True, exist_ok=True)
-            self.settings_file.write_text(json.dumps(d, indent=2))
+            from eco.utilities.datafiles import open_group_writable
+
+            with open_group_writable(self.settings_file) as f:
+                f.write(json.dumps(d, indent=2))
         except Exception:
             logger.exception(f"cannot write {self.settings_file}")
 
@@ -658,6 +670,13 @@ class JungfrauLive:
             try:
                 return streamvis_stream_address(jf_id, vis_host)
             except (OSError, KeyError, ValueError) as e:
+                if vis_host:
+                    # the buffer config is not readable everywhere; sf-daq's
+                    # convention (9000 + JF number on the streamvis host) was
+                    # confirmed for JF01/03/04 on sf-daq-12 (PUB sockets)
+                    addr = f"tcp://{vis_host}:{9000 + detector_number(jf_id)}"
+                    logger.info(f"{SF_BUFFER_CONFIG.format(jf_id=jf_id)} not readable ({e}); using {addr}")
+                    return addr
                 raise ValueError(
                     f"no streamvis stream address for {jf_id} ({e}). Give it once: "
                     f"connect('tcp://<host>:<port>'), it is 'streamvis_stream' in "
@@ -749,7 +768,14 @@ class JungfrauLive:
         return {k: getattr(r, what)(img) for k, r in self.rois.items()}
 
     def rois_to_dap(self, names=None):
-        """Use these ROIs in DAP (roi_intensities, data_online_processing_roiN)."""
+        """Use these ROIs in DAP (roi_intensities, data_online_processing_roiN).
+
+        Changes the DAP settings of the running detector, so it is refused
+        unless ``JungfrauLive.allow_dap_write`` is set to True first."""
+        if not self.allow_dap_write:
+            raise PermissionError(
+                "jf.live does not change DAP settings by default. To copy these ROIs to DAP, "
+                "set JungfrauLive.allow_dap_write = True (or use jf.set_dap_rois directly).")
         if self._jf is None:
             raise RuntimeError("not attached to a Jungfrau")
         names = names or list(self.rois)

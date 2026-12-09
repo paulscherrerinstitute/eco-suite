@@ -22,8 +22,12 @@ which streamvis also skips). DAP adds its results to the metadata
 (`roi_intensities`, `is_hit_frame`, `radint_I`, `laser_on`, ... as parsed by
 `streamvis/jf_adapter.py::StatisticsHandler.parse`).
 
-Older convention, **commented out** in `sf_daq_broker/detector/detector_config.py`
-(so possibly stale, but a good first guess):
+Older convention, **commented out** in `sf_daq_broker/detector/detector_config.py`,
+but for the streamvis stream **still valid** (checked 2026-12-09 from outside
+the DAQ nodes, by the ZMQ handshake alone: `sf-daq-12` has PUB sockets on
+9001, 9003, 9004 -- Bernina's JF01, JF03, JF04 -- and 9002, 9006, 9012;
+nothing answers on 9100-9115 of that interface). `jf.live` uses it when the
+buffer config is not readable:
 
 - streamvis stream: `tcp://<DAQ public IP>:<9000 + JF number>`
 - live (DAP) stream: `tcp://<DAQ data IP>:<9100 + JF number>`

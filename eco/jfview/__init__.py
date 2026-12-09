@@ -39,6 +39,6 @@ detector stream and scans).
 
 def open_viewer(live, crystal=None, **kwargs):
     """Start the viewer for a ``JungfrauLive`` (see ``JFViewServer``)."""
-    from .server import JFViewServer
+    from .client import JFView
 
-    return JFViewServer(live, crystal=crystal, **kwargs).start()
+    return JFView(live, crystal=crystal, **kwargs).start()
