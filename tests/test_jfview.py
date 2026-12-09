@@ -167,6 +167,57 @@ def test_client_feeder_counter_and_config_sync(server, tmp_path):
         v._stop.set()
 
 
+def _until(cond, timeout=3.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_roi_sync_status_and_buttons(server, tmp_path):
+    u = server.url
+    sync = lambda: json.loads(get(u + "api/state")[0])["roi_sync"]
+    # no eco session yet: nothing to compare with
+    assert sync()["connected"] is False and sync()["in_sync"] is False
+    # frames counted per ROI since it was set
+    feed(server, 3)
+    assert sync()["frames"] == {"r": 3} and sync()["last"]["r"] is not None
+
+    live = JungfrauLive(settings_file=tmp_path / "l.json")
+    live.add_roi("r", 0, 4, 0, 4)
+    v = JFView(live, angles=lambda: {"delta": 20}, energy=lambda: 9000, interval=0.05)
+    from eco.jfview.client import _Http
+
+    v.http = _Http(u)
+    threading.Thread(target=v._feed, daemon=True).start()
+    try:
+        assert _until(lambda: sync()["connected"] and sync()["in_sync"])
+
+        # auto off: a ROI drawn in the page is reported, not taken by eco
+        post(u + "api/roi_sync", {"auto": False})
+        post(u + "api/roi", {"name": "page", "x1": 1, "x2": 3, "y1": 1, "y2": 2})
+        assert sync()["frames"]["page"] == 0 and sync()["frames"]["r"] == 3  # unchanged ROI keeps its count
+        assert _until(lambda: sync()["only_viewer"] == ["page"])
+        time.sleep(0.2)
+        assert "page" not in live.rois
+        # "-> eco"
+        post(u + "api/roi_sync", {"direction": "to_eco"})
+        assert _until(lambda: "page" in live.rois and sync()["in_sync"])
+        assert live.rois["page"].as_dap() == (1, 3, 1, 2)
+
+        # a ROI changed in eco shows as different; "<- eco" takes it into the viewer
+        live.add_roi("r", 0, 8, 0, 4)
+        assert _until(lambda: sync()["different"] == ["r"])
+        st = post(u + "api/roi_sync", {"direction": "from_eco"})
+        assert server.rois["r"].as_dap() == (0, 8, 0, 4) and st["frames"]["r"] == 0
+        assert _until(lambda: sync()["in_sync"])
+        assert live.rois["r"].as_dap() == (0, 8, 0, 4)   # eco kept its own
+    finally:
+        v._stop.set()
+
+
 def test_subprocess_lifecycle():
     v = JFView(None, angles=lambda: {"delta": 10}, energy=lambda: 9000, interval=0.1, title="t")
     v.start(open_browser=False)

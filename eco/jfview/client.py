@@ -187,7 +187,10 @@ class JFView:
             self.watched.pop(n, None)
 
     def _read(self, src):
-        return src() if callable(src) and not hasattr(src, "get_current_value") else src.get_current_value()
+        """A source: eco Detector/Adjustable, a callable, or a fixed value."""
+        if hasattr(src, "get_current_value"):
+            return src.get_current_value()
+        return src() if callable(src) else src
 
     def current_position(self):
         c = self.crystal
@@ -216,22 +219,29 @@ class JFView:
             self._stop.wait(self.interval)
 
     def _sync_config(self):
-        """ROIs and geometry changed in the page -> jf.live."""
+        """Report jf.live's ROIs to the viewer (it shows whether they agree)
+        and take over the viewer's changes: geometry always, ROIs when the
+        page has auto-sync on or asked for it ("-> eco")."""
         if self.live is None:
             return
-        st = self.http.get("/api/state")
-        if self._config_version is None:
-            self._config_version = st["config_version"]
-            return
-        if st["config_version"] == self._config_version:
-            return
-        self._config_version = st["config_version"]
         live = self.live
-        Roi = _roi_cls()
-        live.rois = {n: Roi(*r, name=n) for n, r in st["rois"].items()}
-        g = st["geometry"]
-        live.set_geometry(g["distance"], g["center"], g["pixel_size"], g["fast_axis"], g["slow_axis"])
-        live.save()
+        rep = self.http.post("/api/eco", {"rois": {n: list(r.as_dap()) for n, r in live.rois.items()},
+                                          "applied_version": self._config_version})
+        if self._config_version is None:  # the viewer was started from jf.live's config
+            self._config_version = rep["config_version"]
+            return
+        changed = rep["config_version"] != self._config_version
+        take_rois = rep.get("request") == "to_eco" or (changed and rep.get("auto", True))
+        if not (changed or take_rois):
+            return
+        self._config_version = rep["config_version"]
+        if changed:
+            g = rep["geometry"]
+            live.set_geometry(g["distance"], g["center"], g["pixel_size"], g["fast_axis"], g["slow_axis"])
+        if take_rois:
+            Roi = _roi_cls()
+            live.rois = {n: Roi(*r, name=n) for n, r in rep["rois"].items()}
+            live.save()
 
     def push_config(self):
         """jf.live's ROIs and geometry -> the page."""

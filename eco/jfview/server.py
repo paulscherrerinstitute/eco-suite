@@ -217,6 +217,13 @@ class JFViewServer:
         self.n_dropped = 0
         self.full_shape = None
         self.httpd = None
+        # ROI sync with eco (jf.live): what eco reported last, and when
+        self.roi_auto_sync = True  # page -> eco without a click
+        self.eco_rois = None
+        self.eco_applied_version = None
+        self.eco_time = 0.0
+        self._eco_request = None  # "to_eco": eco should take the viewer's ROIs
+        self._roi_since = {n: 0 for n in self.rois}  # n_processed when each ROI was set
 
     # lifecycle
     def start(self):
@@ -352,8 +359,7 @@ class JFViewServer:
             if "geometry" in msg and msg["geometry"]:
                 self.geometry = {**self.geometry, **msg["geometry"]}
             if "rois" in msg and msg["rois"] is not None:
-                self.rois = {n: self._live.Roi(*r, name=n) for n, r in msg["rois"].items()}
-                self._pos_stats = RoiStats(list(self.rois))
+                self._set_rois({n: self._live.Roi(*r, name=n) for n, r in msg["rois"].items()})
             if msg.get("planes"):
                 self.planes = msg["planes"]
             if msg.get("bin"):
@@ -368,12 +374,68 @@ class JFViewServer:
     def set_roi(self, msg):
         with self._lock:
             name = msg["name"]
+            rois = dict(self.rois)
             if msg.get("remove"):
-                self.rois.pop(name, None)
+                rois.pop(name, None)
             else:
-                self.rois[name] = self._live.Roi(msg["x1"], msg["x2"], msg["y1"], msg["y2"], name=name)
-            self._pos_stats = RoiStats(list(self.rois))
+                rois[name] = self._live.Roi(msg["x1"], msg["x2"], msg["y1"], msg["y2"], name=name)
+            self._set_rois(rois)
             self.config_version += 1
+
+    def _set_rois(self, rois):
+        """Replace the ROIs (lock held); evaluation counts restart for changed ones."""
+        old = {n: r.as_dap() for n, r in self.rois.items()}
+        self.rois = rois
+        self._roi_since = {n: (self._roi_since.get(n, 0) if old.get(n) == r.as_dap() else self.n_processed)
+                           for n, r in rois.items()}
+        self._pos_stats = RoiStats(list(self.rois))
+
+    # ROI sync with eco
+    def eco_report(self, msg):
+        """eco (JFView's feeder) reports jf.live's ROIs and the config version
+        it applied; the answer says what the viewer has and what eco should do."""
+        with self._lock:
+            self.eco_rois = {n: list(r) for n, r in (msg.get("rois") or {}).items()}
+            self.eco_applied_version = msg.get("applied_version")
+            self.eco_time = time.time()
+            request, self._eco_request = self._eco_request, None
+            return {"config_version": self.config_version, "request": request, "auto": self.roi_auto_sync,
+                    "rois": {n: list(r.as_dap()) for n, r in self.rois.items()}, "geometry": self.geometry}
+
+    def roi_sync(self, msg):
+        """From the page: direction "to_eco" (eco takes the viewer's ROIs at its
+        next report), "from_eco" (the viewer takes eco's), or {"auto": bool}."""
+        with self._lock:
+            if "auto" in msg:
+                self.roi_auto_sync = bool(msg["auto"])
+            d = msg.get("direction")
+            if d == "to_eco":
+                self._eco_request = "to_eco"
+            elif d == "from_eco":
+                if self.eco_rois is None:
+                    raise ValueError("no ROIs reported by eco yet")
+                self._set_rois({n: self._live.Roi(*r, name=n) for n, r in self.eco_rois.items()})
+                self.config_version += 1
+            return self.roi_sync_state()
+
+    def roi_sync_state(self):
+        mine = {n: list(r.as_dap()) for n, r in self.rois.items()}
+        connected = self.eco_time > 0 and time.time() - self.eco_time < 5
+        eco = self.eco_rois if connected else None
+        last = self.trace[-1] if self.trace else {}
+        return {
+            "connected": connected,
+            "age": (time.time() - self.eco_time) if self.eco_time else None,
+            "auto": self.roi_auto_sync,
+            "pending_request": self._eco_request,
+            "eco_rois": eco,
+            "in_sync": eco is not None and eco == mine,
+            "only_viewer": sorted(set(mine) - set(eco or {})),
+            "only_eco": sorted(set(eco or {}) - set(mine)),
+            "different": sorted(n for n in set(mine) & set(eco or {}) if mine[n] != eco[n]),
+            "frames": {n: self.n_processed - self._roi_since.get(n, 0) for n in self.rois},
+            "last": {n: last.get(n) for n in self.rois},
+        }
 
     def reset(self, what="accumulation"):
         with self._lock:
@@ -435,6 +497,7 @@ class JFViewServer:
                 "bin": frame.binner.b if frame.binner else None,
                 "geometry": self.geometry,
                 "rois": {n: list(r.as_dap()) for n, r in self.rois.items()},
+                "roi_sync": self.roi_sync_state(),
                 "history_len": len(self.history),
                 "trace_index": self._trace_index,
             }
@@ -521,6 +584,10 @@ class _Handler(BaseHTTPRequestHandler):
             elif u.path == "/api/config":
                 s.set_config(msg)
                 self._json({"ok": True})
+            elif u.path == "/api/eco":
+                self._json(s.eco_report(msg))
+            elif u.path == "/api/roi_sync":
+                self._json(s.roi_sync(msg))
             elif u.path == "/api/roi":
                 s.set_roi(msg)
                 self._json({"ok": True, "rois": {k: list(r.as_dap()) for k, r in s.rois.items()}})

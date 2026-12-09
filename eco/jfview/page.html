@@ -44,6 +44,9 @@ table.kv td:last-child { text-align:right; }
 .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--muted); margin-right:4px; }
 .dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); } .dot.bad { background:var(--bad); }
 .small { color:var(--muted); font-size:11px; }
+.sync { font-size:11px; padding:1px 6px; border-radius:3px; cursor:pointer; white-space:nowrap; border:1px solid transparent; }
+.sync.ok { color:var(--ok); border-color:var(--ok); } .sync.warn { color:#111; background:var(--warn); }
+.sync.off { color:var(--muted); border-color:var(--muted); cursor:default; }
 .plane { border:1px solid var(--line); border-radius:3px; padding:3px; margin:3px 0; }
 .plane.active { border-color:var(--acc); }
 .sw { width:12px; height:12px; border-radius:2px; display:inline-block; }
@@ -152,9 +155,13 @@ table.kv td:last-child { text-align:right; }
     <div class="row"><label class="w"><input type="checkbox" id="aStored" checked> stored patches</label><label class="w"><input type="checkbox" id="aLive" checked> live</label></div>
   </details>
 
-  <details><summary>ROIs, traces, history</summary>
-    <div class="small">ROIs: <b>shift-drag</b> on the detector image draws one (stored in jf.live).</div>
+  <details open><summary>ROIs, traces, history</summary>
+    <div class="small">ROIs: <b>shift-drag</b> on the detector image draws one. Dashed = sent, not confirmed yet.</div>
     <div id="roiList"></div>
+    <div class="row"><span id="roiSync" class="small">eco: –</span></div>
+    <div class="row"><button id="roiToEco" title="eco (jf.live) takes the viewer's ROIs">→ eco</button>
+      <button id="roiFromEco" title="the viewer takes eco's (jf.live) ROIs">← eco</button>
+      <label class="w"><input type="checkbox" id="roiAuto" checked> auto → eco</label></div>
     <div class="row"><label>trace ROI</label><select id="trRoi"></select><label class="w">avg</label><input id="trAvg" class="s" type="number" value="1" min="1"></div>
     <div class="row"><label>history x</label><select id="hX"></select></div>
     <div class="row"><label>history y</label><select id="hY"></select></div>
@@ -165,7 +172,7 @@ table.kv td:last-child { text-align:right; }
 
 <main id="main">
   <section class="pane" id="pDet" data-name="detector"><div class="ph"><b>Detector</b><span class="sp"></span>
-    <label class="small"><input type="checkbox" id="dRoi" checked> ROIs</label><button class="mx">⤢</button></div>
+    <label class="small"><input type="checkbox" id="dRoi" checked> ROIs</label><span id="roiBadge" class="sync off" title="ROIs: viewer vs eco (jf.live)">eco –</span><button class="mx">⤢</button></div>
     <div class="pb"><canvas id="cDet"></canvas></div><div class="pf" id="fDet"></div></section>
 
   <section class="pane tall" id="p3d" data-name="3D"><div class="ph"><b>3D</b><span class="small" id="f3dInfo"></span><span class="sp"></span>
@@ -443,11 +450,14 @@ const det = {
     ctx.imageSmoothingEnabled = false; ctx.drawImage(o, ox, oy, w * s, h * s);
     if ($("dRoi").checked && ST.state) {
       ctx.lineWidth = 1.5; ctx.font = `${11 * (window.devicePixelRatio || 1)}px sans-serif`;
-      for (const [name, r] of Object.entries(ST.state.rois)) {
+      const pend = ST.pendingRois || {};
+      for (const [name, r] of [...Object.entries(ST.state.rois), ...Object.entries(pend)]) {
         const b = ST.meta.bin, x0 = ox + (r[0] / b) * s, x1 = ox + (r[1] / b) * s;
         const y0 = oy + (h - r[3] / b) * s, y1 = oy + (h - r[2] / b) * s;
-        ctx.strokeStyle = "#ff5a5a"; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
-        ctx.fillStyle = "#ff8080"; ctx.fillText(name, x0 + 2, y0 - 3);
+        const p = name in pend && !(name in ST.state.rois && ST.state.rois[name].join() === r.join());
+        if (p) ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = p ? "#ffd166" : "#ff5a5a"; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0); ctx.setLineDash([]);
+        ctx.fillStyle = p ? "#ffd166" : "#ff8080"; ctx.fillText(p ? name + " …" : name, x0 + 2, y0 - 3);
       }
     }
     if (this.drag) {
@@ -485,8 +495,11 @@ window.addEventListener("mouseup", async ev => {
   if (!p || p.out || Math.abs(d.x1 - d.x0) < 3) { det.draw(); return; }
   const n = Object.keys(ST.state.rois).length;
   const name = prompt("ROI name", `roi${n}`); if (!name) { det.draw(); return; }
-  await post("/api/roi", { name, x1: Math.round(Math.min(d.c0, p.col) + 0.5), x2: Math.round(Math.max(d.c0, p.col) + 0.5) + 1,
-    y1: Math.round(Math.min(d.r0, p.row) + 0.5), y2: Math.round(Math.max(d.r0, p.row) + 0.5) + 1 });
+  const r = [Math.round(Math.min(d.c0, p.col) + 0.5), Math.round(Math.max(d.c0, p.col) + 0.5) + 1,
+             Math.round(Math.min(d.r0, p.row) + 0.5), Math.round(Math.max(d.r0, p.row) + 0.5) + 1];
+  ST.pendingRois = { ...(ST.pendingRois || {}), [name]: r }; det.draw();   // shown at once, dashed
+  try { await post("/api/roi", { name, x1: r[0], x2: r[1], y1: r[2], y2: r[3] }); }
+  catch (e) { delete ST.pendingRois[name]; alert(`ROI ${name} not stored: ${e}`); }
   pollState();
 });
 
@@ -1210,6 +1223,36 @@ function storeLive(force) {
   while (ST.patches.length > +$("tMax").value) three.remove(ST.patches.shift());
   refreshDerived();
 }
+function showRoiSync(rs) {
+  const b = $("roiBadge"), t = $("roiSync");
+  $("roiAuto").checked = rs.auto !== false;
+  if (!rs.connected) {
+    b.className = "sync off"; b.textContent = "eco –";
+    t.textContent = "eco: no session attached (ROIs stay in this viewer)";
+    $("roiToEco").disabled = $("roiFromEco").disabled = true; return;
+  }
+  $("roiToEco").disabled = $("roiFromEco").disabled = false;
+  if (rs.in_sync) {
+    b.className = "sync ok"; b.textContent = "eco ✓"; t.textContent = "eco: ROIs in sync with jf.live";
+  } else {
+    const parts = [];
+    if (rs.only_viewer.length) parts.push(`only here: ${rs.only_viewer.join(", ")}`);
+    if (rs.only_eco.length) parts.push(`only in eco: ${rs.only_eco.join(", ")}`);
+    if (rs.different.length) parts.push(`different: ${rs.different.join(", ")}`);
+    const wait = rs.pending_request ? " (→ eco requested, waiting for eco)" : "";
+    b.className = "sync warn"; b.textContent = "eco ≠ sync"; b.title = "click: eco takes the viewer's ROIs\n" + parts.join("\n");
+    t.textContent = `eco: out of sync — ${parts.join("; ")}${wait}`;
+  }
+}
+async function roiSync(msg) {
+  try { const r = await post("/api/roi_sync", msg); if (r.error) alert(r.error); } catch (e) { alert(e); }
+  pollState();
+}
+$("roiToEco").onclick = () => roiSync({ direction: "to_eco" });
+$("roiFromEco").onclick = () => roiSync({ direction: "from_eco" });
+$("roiAuto").onchange = ev => roiSync({ auto: ev.target.checked });
+$("roiBadge").onclick = () => { if ($("roiBadge").classList.contains("warn")) roiSync({ direction: "to_eco" }); };
+
 async function pollState() {
   let s;
   try { s = await getJSON("/api/state"); } catch (e) { $("sdot").className = "dot bad"; $("sline").textContent = "no answer from the server"; return; }
@@ -1227,7 +1270,15 @@ async function pollState() {
   if (!ST.geom || JSON.stringify(ST.geomServer) !== JSON.stringify(s.geometry)) { ST.geomServer = s.geometry; ST.geom = JSON.parse(JSON.stringify(s.geometry)); geomToUI(); if (ST.pos) regridAll(); }
   // ROIs
   const names = Object.keys(s.rois);
-  $("roiList").innerHTML = names.map(n => `<div class="row"><span>${n}</span><span class="small">${s.rois[n].join(", ")}</span><span style="flex:1"></span><button data-roi="${n}">✕</button></div>`).join("") || '<div class="small">no ROIs</div>';
+  const rs = s.roi_sync || {};
+  for (const n of Object.keys(ST.pendingRois || {}))   // confirmed by the server: no longer pending
+    if (s.rois[n] && s.rois[n].join() === ST.pendingRois[n].join()) delete ST.pendingRois[n];
+  $("roiList").innerHTML = names.map(n => {
+    const f = (rs.frames || {})[n], v = (rs.last || {})[n];
+    const ev = f ? `${f} fr, last ${fmtg(v)}` : "no frame yet";
+    return `<div class="row"><span>${n}</span><span class="small">${s.rois[n].join(", ")}</span><span style="flex:1"></span><span class="small">${ev}</span><button data-roi="${n}">✕</button></div>`;
+  }).join("") || '<div class="small">no ROIs</div>';
+  showRoiSync(rs);
   $("roiList").querySelectorAll("button").forEach(b => b.onclick = async () => { await post("/api/roi", { name: b.dataset.roi, remove: true }); pollState(); });
   const sel = $("trRoi"), cur = sel.value;
   if ([...sel.options].map(o => o.value).join() !== names.join()) { sel.innerHTML = names.map(n => `<option>${n}</option>`).join(""); if (names.includes(cur)) sel.value = cur; }
