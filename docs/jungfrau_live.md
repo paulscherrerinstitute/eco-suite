@@ -18,7 +18,8 @@ jf.live                    # status: receiving, rate, last pulse_id, ROIs, geome
 img = jf.live.image(n=20)  # mean of the next 20 frames (numpy, keV)
 ```
 
-Where the streams are (from sf_daq_broker / sf_daq_buffer):
+Where the streams are (from sf_daq_broker / sf_daq_buffer; details and how
+to find the missing ones: [jungfrau_streams](jungfrau_streams.md)):
 
 - **single** (default): sf-stream's PUB socket for streamvis, all metadata
   but images reduced to `streamvis_rate`. Its address is `streamvis_stream`

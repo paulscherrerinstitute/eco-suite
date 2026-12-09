@@ -172,6 +172,9 @@ class JFStreamReceiver:
         self.n_received = 0
         self.last_error = None
         self._times = deque(maxlen=50)
+        # callables (metadata, raw_image) run in the receiver thread for every
+        # frame: keep them short (e.g. put into a queue), see eco.jfview
+        self.listeners = []
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._thread = None
@@ -237,6 +240,11 @@ class JFStreamReceiver:
                     self._times.append(time.time())
                     self.state = "receiving"
                     self._cond.notify_all()
+                for listener in list(self.listeners):
+                    try:
+                        listener(metadata, image)
+                    except Exception:
+                        logger.exception("jf live listener failed")
         except Exception as e:
             self.last_error = e
             self.state = f"error: {e}"
@@ -528,7 +536,9 @@ def project(image, coords: dict, axes, bins=200, ranges=None, mask=None):
 # writes it, sf_daq_buffer's sf-stream reads it): "streamvis_stream" is the PUB
 # socket (all metadata, images reduced to "streamvis_rate") that streamvis
 # subscribes to. "live_stream" next to it is the full-rate PUSH socket feeding
-# DAP: one consumer only, never connect to that one.
+# DAP: one consumer only, never connect to that one. The DAP streamvis address
+# is not known yet: docs/jungfrau_streams.md lists what is known and how to
+# find it on the beamline; the rule then belongs in JungfrauLive.resolve().
 SF_BUFFER_CONFIG = "/gpfs/photonics/swissfel/buffer/config/{jf_id}.json"
 
 

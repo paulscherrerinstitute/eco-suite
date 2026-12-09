@@ -187,6 +187,7 @@ scientific Python libraries.
    recspace
    recspace_crystals
    jungfrau_live
+   jungfrau_streams
    status_server
    alarms
    alarm_phones
