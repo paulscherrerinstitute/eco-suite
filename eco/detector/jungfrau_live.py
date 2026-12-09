@@ -913,6 +913,19 @@ class JungfrauLive:
             raise ValueError(f"no intensity in {r}")
         return {k: float((r.cut(v) * w).sum() / w.sum()) for k, v in coords.items()}
 
+    # the optional browser playground (eco.jfview)
+    def viewer(self, crystal=None, open_browser=True, **kwargs):
+        """Browser playground for this detector's live data in reciprocal
+        space (eco.jfview, an optional add-on loaded only here): detector
+        image, gamma/delta and polar maps, 3D Ewald-sphere patches building
+        up as the diffractometer moves, cutting planes in h k l, ROI traces,
+        pump-probe. Runs in its own process; returns the ``JFView``
+        (``.url``, ``.counter()`` for scans, ``.history()``,
+        ``.watch(delay=...)``, ``.stop()``)."""
+        from eco.jfview.client import JFView
+
+        return JFView(self, crystal=crystal, **kwargs).start(open_browser=open_browser)
+
     # display in eco
     def _name(self):
         return getattr(self._jf, "jf_id", None) or "jungfrau"
@@ -922,3 +935,4 @@ class JungfrauLive:
         g = self.geometry
         return (f"<JungfrauLive {self._name()}: {self.status}\n  ROIs: {rois}\n"
                 f"  geometry: distance {g.distance} mm, centre {g.center}, pixel {g.pixel_size} mm>")
+

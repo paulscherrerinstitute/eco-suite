@@ -1,0 +1,359 @@
+"""eco's side of jfview: starts the frame process, feeds it the
+diffractometer, and brings ROI results back into eco (scan counter).
+
+``JFView`` (made by ``jf.live.viewer()``):
+
+- starts ``eco/jfview/server.py`` as a subprocess (or a thread with
+  ``inprocess=True``) on the stream of ``jf.live``, with its geometry and
+  ROIs;
+- a feeder thread reads the crystal's diffractometer angles, energy and UB
+  (``rob.recspace.si``; or ``angles=``/``energy=``/``ub=`` callables) and any
+  watched parameters (``watch(delay=las.delay)``), computes hklforge's
+  detector and sample matrices for them and posts each new position: the
+  page builds its reciprocal-space views from these, the server keeps ROI
+  means per position (``history()``);
+- ROIs and the detector geometry edited in the page come back to
+  ``jf.live`` (and the other way around);
+- ``counter()`` is a scan counter: per step it takes N frames from the
+  process and returns the ROI sums (all, laser on, off, on-off).
+
+The feeder only reads: nothing here moves anything.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+
+
+def position_message(angles: dict, energy, ub=None, params=None, crystal=None):
+    """What the page needs for one diffractometer position, from hklforge."""
+    from eco.utilities import recspace_calc as rc
+    from hklforge.geometry import wavevector
+
+    G = rc.GEOMETRY
+    a = {n: 0.0 for n in rc.POSITION_ORDER}
+    a.update({k: float(v) for k, v in (angles or {}).items() if k in a})
+    msg = {
+        "angles": a,
+        "energy": float(energy),
+        "k": float(wavevector(energy)),
+        "D": np.asarray(G.detector_matrix(a)).tolist(),
+        "S": np.asarray(G.sample_matrix(a)).tolist(),
+        "beam": [float(x) for x in G.beam],
+        "up": np.asarray(G.up_direction(), float).tolist(),
+        "params": {k: float(v) if isinstance(v, (int, float, np.floating)) else v for k, v in (params or {}).items()},
+        "crystal": crystal,
+    }
+    if ub is not None:
+        ub = np.asarray(ub, float)
+        msg["UB"] = ub.tolist()
+    return msg
+
+
+class _Http:
+    def __init__(self, url):
+        self.url = url.rstrip("/")
+
+    def get(self, path, timeout=5):
+        with urllib.request.urlopen(self.url + path, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    def post(self, path, obj, timeout=5):
+        req = urllib.request.Request(self.url + path, json.dumps(obj).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+
+
+class JFView:
+    """The viewer of one ``JungfrauLive``; see the module docstring."""
+
+    def __init__(self, live, crystal=None, angles=None, energy=None, ub=None, address=None,
+                 host="127.0.0.1", port=0, bin=None, laser_key=None, interval=0.5, inprocess=False,
+                 title=None, planes=None):
+        self.live = live
+        self.crystal = crystal
+        self._angles_src, self._energy_src, self._ub_src = angles, energy, ub
+        self.address = address
+        self.host, self.port, self.bin = host, port, bin
+        self.laser_key = laser_key
+        self.interval = interval
+        self.inprocess = inprocess
+        self.title = title or f"jfview {live._name() if live is not None else ''}".strip()
+        self.planes = planes  # default planes of the page: [[u, v, w, name, c], ...]
+        self.watched = {}
+        self.proc = None
+        self.server = None
+        self.http = None
+        self._stop = threading.Event()
+        self._config_version = None
+        self.last_error = None
+
+    # lifecycle
+    def start(self, open_browser=True):
+        address = self.address or (self.live.resolve() if self.live is not None else None)
+        cfg = {"title": self.title}
+        if self.live is not None:
+            cfg["geometry"] = self.live.geometry.to_dict()
+            cfg["rois"] = {n: list(r.as_dap()) for n, r in self.live.rois.items()}
+        if self.laser_key:
+            cfg["laser_key"] = self.laser_key
+        if self.planes:
+            cfg["planes"] = self.planes
+        if self.inprocess:
+            from .server import JFViewServer
+
+            self.server = JFViewServer(address, self.host, self.port, self.bin, cfg.get("geometry"),
+                                       cfg.get("rois"), title=self.title).start()
+            if self.laser_key or self.planes:
+                self.server.set_config({"laser_key": self.laser_key, "planes": self.planes})
+            port = self.server.port
+        else:
+            cmd = [sys.executable, str(HERE / "server.py"), "--host", self.host, "--port", str(self.port),
+                   "--config", json.dumps(cfg), "--parent-pid", str(os.getpid())]
+            if address:
+                cmd += ["--address", address]
+            if self.bin:
+                cmd += ["--bin", str(self.bin)]
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=None, text=True)
+            port = self._wait_port()
+        host = "127.0.0.1" if self.host in ("0.0.0.0", "") else self.host
+        self.http = _Http(f"http://{host}:{port}")
+        threading.Thread(target=self._feed, name="jfview-feeder", daemon=True).start()
+        if open_browser:
+            self.open()
+        return self
+
+    def _wait_port(self, timeout=30):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            line = self.proc.stdout.readline()
+            if not line:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f"jfview process ended (code {self.proc.returncode})")
+                continue
+            if line.startswith("JFVIEW_PORT"):
+                threading.Thread(target=self._drain, daemon=True).start()
+                return int(line.split()[1])
+        raise TimeoutError("jfview process did not report its port")
+
+    def _drain(self):
+        for _ in self.proc.stdout:
+            pass
+
+    @property
+    def url(self):
+        return self.http.url + "/" if self.http else None
+
+    def open(self):
+        webbrowser.open(self.url)
+        print(f"jfview: {self.url}")
+
+    def stop(self):
+        self._stop.set()
+        try:
+            self.http.post("/api/stop", {}, timeout=2)
+        except Exception:
+            pass
+        if self.server is not None:
+            self.server.stop()
+        if self.proc is not None:
+            try:
+                self.proc.wait(3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    # feeding
+    def watch(self, **adjustables):
+        """Parameters stored with every position and plottable against, e.g.
+        ``watch(delay=las.delay, T=thc.lakeshore.temp_A)`` (anything with
+        get_current_value(), or a callable)."""
+        self.watched.update(adjustables)
+
+    def unwatch(self, *names):
+        for n in names:
+            self.watched.pop(n, None)
+
+    def _read(self, src):
+        return src() if callable(src) and not hasattr(src, "get_current_value") else src.get_current_value()
+
+    def current_position(self):
+        c = self.crystal
+        angles = (self._read(self._angles_src) if self._angles_src is not None
+                  else (c._angles() if c is not None else {}))
+        energy = (self._read(self._energy_src) if self._energy_src is not None
+                  else (c.get_energy() if c is not None else 9000.0))
+        ub = (self._read(self._ub_src) if self._ub_src is not None
+              else (c._ub() if c is not None else None))
+        params = {}
+        for name, src in self.watched.items():
+            try:
+                params[name] = self._read(src)
+            except Exception as e:
+                params[name] = None
+                self.last_error = e
+        return position_message(angles, energy, ub, params, getattr(c, "name", None))
+
+    def _feed(self):
+        while not self._stop.is_set():
+            try:
+                self.http.post("/api/position", self.current_position())
+                self._sync_config()
+            except Exception as e:
+                self.last_error = e
+            self._stop.wait(self.interval)
+
+    def _sync_config(self):
+        """ROIs and geometry changed in the page -> jf.live."""
+        if self.live is None:
+            return
+        st = self.http.get("/api/state")
+        if self._config_version is None:
+            self._config_version = st["config_version"]
+            return
+        if st["config_version"] == self._config_version:
+            return
+        self._config_version = st["config_version"]
+        live = self.live
+        Roi = _roi_cls()
+        live.rois = {n: Roi(*r, name=n) for n, r in st["rois"].items()}
+        g = st["geometry"]
+        live.set_geometry(g["distance"], g["center"], g["pixel_size"], g["fast_axis"], g["slow_axis"])
+        live.save()
+
+    def push_config(self):
+        """jf.live's ROIs and geometry -> the page."""
+        self.http.post("/api/config", {"geometry": self.live.geometry.to_dict(),
+                                       "rois": {n: list(r.as_dap()) for n, r in self.live.rois.items()}})
+        self._config_version = self.http.get("/api/state")["config_version"]
+
+    # results
+    def state(self):
+        return self.http.get("/api/state")
+
+    def history(self):
+        """ROI means per diffractometer position (and watched parameters),
+        as a pandas DataFrame."""
+        import pandas as pd
+
+        return pd.DataFrame(self.http.get("/api/history")["rows"])
+
+    def acquire(self, n=10, timeout=30):
+        """ROI sums of the next n frames (mean, sem, n; all / on / off / diff)."""
+        return self.http.post("/api/acquire", {"n": n, "timeout": timeout}, timeout=timeout + 5)
+
+    def reset(self, what="accumulation"):
+        self.http.post("/api/reset", {"what": what})
+
+    def counter(self, name=None, keys=None):
+        """A scan counter: ROI values from N frames per step (``Npulses``)."""
+        return JFViewCounter(self, name or f"{self.title}_rois", keys)
+
+    def __repr__(self):
+        if not self.http:
+            return "<JFView (not started)>"
+        try:
+            st = self.state()["status"]
+            return (f"<JFView {self.url} {st['state']} {st['address']}: {st['received']} frames, "
+                    f"{st['rate']:.1f} Hz, processed {st['processed']}, dropped {st['dropped']}>")
+        except Exception as e:
+            return f"<JFView {self.url} (no answer: {e})>"
+
+
+def _roi_cls():
+    try:
+        from eco.detector.jungfrau_live import Roi
+    except Exception:  # running without eco importable (demo): the server's copy
+        from .server import _load_live
+
+        Roi = _load_live().Roi
+    return Roi
+
+
+class _Acquisition:
+    """What StepScan uses of eco.acquisition.utilities.Acquisition: wait()."""
+
+    def __init__(self, acquire, hold=False, get_result=lambda: None):
+        self._get_result = get_result
+        self._error = None
+
+        def run():
+            try:
+                acquire()
+            except Exception as e:
+                self._error = e
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        if not hold:
+            self._thread.start()
+
+    def wait(self):
+        self._thread.join()
+        if self._error:
+            raise self._error
+        return self._get_result()
+
+
+class JFViewCounter:
+    """Scan counter (eco's duck-typed protocol, see
+    eco.acquisition.counter_protocol): per step N frames from the jfview
+    process, their ROI sums. Results per step in ``.steps``; ``.values()``
+    as a DataFrame."""
+
+    def __init__(self, view, name, keys=None):
+        self.view = view
+        self.name = name
+        self.keys = keys  # e.g. ["peak.all", "peak.diff"]; None: everything
+        self.steps = []
+        self.callbacks_start_scan = [self._start_scan]
+        self.callbacks_start_step = []
+        self.callbacks_step_counting = []
+        self.callbacks_end_step = []
+        self.callbacks_end_scan = []
+
+    def _start_scan(self, *args, **kwargs):
+        self.steps = []
+
+    def acquire(self, scan=None, Npulses=10, **kwargs):
+        try:
+            from eco.acquisition.utilities import Acquisition
+        except Exception:  # eco's needs epics; outside the beamline a minimal handle does
+            Acquisition = _Acquisition
+
+        result = {}
+
+        def run():
+            r = self.view.acquire(int(Npulses or 10), timeout=max(30, 2 * int(Npulses or 10)))
+            if self.keys:
+                r = {k: r.get(k) for k in self.keys} | {"n": r.get("n")}
+            self.steps.append(r)
+            result["value"] = r
+            return r
+
+        return Acquisition(acquire=run, hold=False, get_result=lambda: result.get("value"))
+
+    def start(self, scan=None, **kwargs):
+        return None
+
+    def stop(self, scan=None, **kwargs):
+        return {"files": []}
+
+    def values(self):
+        import pandas as pd
+
+        return pd.DataFrame(self.steps)
+
+    def __repr__(self):
+        return f"<JFViewCounter {self.name}: {len(self.steps)} steps>"

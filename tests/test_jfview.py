@@ -1,0 +1,229 @@
+"""eco.jfview: accumulation, the HTTP API, the eco client and scan counter,
+the subprocess, and the page's geometry (geom.js, with node) against
+eco.detector.jungfrau_live.pixel_coordinates."""
+
+import json
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import types
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from _light_eco import ensure_eco_importable
+
+ROOT = Path(__file__).resolve().parents[1]
+if ensure_eco_importable() == "light":
+    for _name in ("eco.detector", "eco.jfview"):
+        _pkg = types.ModuleType(_name)
+        _pkg.__path__ = [str(ROOT / _name.replace(".", "/"))]
+        sys.modules.setdefault(_name, _pkg)
+pytest.importorskip("zmq")
+pytest.importorskip("hklforge")
+
+from eco.detector.jungfrau_live import DetectorGeometry, JungfrauLive, pixel_coordinates  # noqa: E402
+from eco.jfview.client import JFView, position_message  # noqa: E402
+from eco.jfview.server import Accumulator, Binner, JFViewServer  # noqa: E402
+from eco.utilities import recspace_calc as rc  # noqa: E402
+
+
+def get(url):
+    with urllib.request.urlopen(url, timeout=5) as r:
+        return r.read(), dict(r.headers)
+
+
+def post(url, obj):
+    req = urllib.request.Request(url, json.dumps(obj).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read())
+
+
+def test_binner_ignores_nan():
+    img = np.arange(20.0).reshape(4, 5)
+    img[0, 0] = np.nan
+    s, c = Binner(img.shape, 2)(img)
+    assert s.shape == (2, 3) and c.shape == (2, 3)
+    assert c[0, 0] == 3 and s[0, 0] == 1 + 5 + 6
+    assert c[0, 2] == 2 and s[0, 2] == 4 + 9          # padded column
+    s1, c1 = Binner(img.shape, 1)(img)
+    assert c1.sum() == 19
+
+
+def test_accumulator_splits_laser():
+    a = Accumulator()
+    for i in range(6):
+        a.add(np.full((4, 4), float(i)), laser=bool(i % 2), b=2)
+    a.add(np.full((4, 4), 100.0), laser=None, b=2)
+    arr, n, _ = a.frame()
+    assert n == {"all": 7, "on": 3, "off": 3}
+    assert arr.shape == (4, 2, 2)
+    assert arr[0, 0, 0] == 100                        # last
+    assert arr[1, 0, 0] == pytest.approx((15 + 100) / 7)
+    assert arr[2, 0, 0] == pytest.approx(3) and arr[3, 0, 0] == pytest.approx(2)
+    a.reset()
+    assert a.frame() is None
+
+
+def _pos(eta=10.0, **params):
+    ub = rc.lattice_b(dict(a=5.431, b=5.431, c=5.431, alpha=90, beta=90, gamma=90))
+    return position_message(dict(delta=20, eta=eta), 9000, ub, params)
+
+
+@pytest.fixture
+def server():
+    s = JFViewServer(geometry=DetectorGeometry(distance=100, center=(8, 4)), rois={"r": (0, 4, 0, 4)}).start()
+    yield s
+    s.stop()
+
+
+def feed(s, n, value=1.0, shape=(8, 16)):
+    for i in range(n):
+        s.process({"pulse_id": i, "laser_on": bool(i % 2)}, None, img=np.full(shape, value + i % 2, np.float32))
+
+
+def test_http_api(server):
+    u = server.url
+    page, h = get(u)
+    assert b"THREE" in page and b"JFGeom" in page and b"window.JFVIEW" in page
+    assert post(u + "api/position", _pos())["new"] is True
+    assert post(u + "api/position", _pos())["new"] is False            # same angles
+    feed(server, 6)
+    st = json.loads(get(u + "api/state")[0])
+    assert st["n"] == {"all": 6, "on": 3, "off": 3}
+    assert st["position"]["UB"] and st["position"]["D"] and st["full_shape"] == [8, 16]
+    body, h = get(u + "api/frame")
+    meta = json.loads(h["X-Meta"])
+    arr = np.frombuffer(body, "<f4").reshape(meta["shape"])
+    assert arr.shape[0] == 4 and np.nanmean(arr[2]) == pytest.approx(2) and np.nanmean(arr[3]) == pytest.approx(1)
+    tr = json.loads(get(u + "api/trace?since=2")[0])["rows"]
+    assert [r["i"] for r in tr] == [3, 4, 5, 6] and tr[0]["r"] == 16 * (1 + 0)   # frame 3: pulse 2, laser off
+
+    # a move: the position goes to the history, accumulation restarts
+    assert post(u + "api/position", _pos(eta=10.5, delay=3))["new"] is True
+    feed(server, 2, value=10)
+    st = json.loads(get(u + "api/state")[0])
+    assert st["n"]["all"] == 2
+    hist = json.loads(get(u + "api/history")[0])["rows"]
+    assert len(hist) == 2 and hist[1]["current"] and hist[1]["param.delay"] == 3
+    assert hist[0]["r.on"] == 32 and hist[0]["r.off"] == 16 and hist[0]["r.diff"] == 16
+    assert hist[0]["angle.eta"] == 10
+
+    # ROIs from the page
+    post(u + "api/roi", {"name": "s", "x1": 0, "x2": 2, "y1": 0, "y2": 1})
+    st = json.loads(get(u + "api/state")[0])
+    assert st["rois"]["s"] == [0, 2, 0, 1] and st["config_version"] == 1
+    post(u + "api/roi", {"name": "s", "remove": True})
+    assert "s" not in json.loads(get(u + "api/state")[0])["rois"]
+    post(u + "api/reset", {"what": "all"})
+    assert json.loads(get(u + "api/history")[0])["rows"] == []
+
+
+def test_acquire_waits_for_frames(server):
+    out = {}
+    t = threading.Thread(target=lambda: out.update(server.acquire(4, timeout=5)))
+    t.start()
+    time.sleep(0.2)
+    feed(server, 5)
+    t.join(5)
+    assert out["complete"] and out["n"] == 4
+    assert out["r.on"] == 32 and out["r.off"] == 16 and out["r.diff"] == 16 and out["r.all.n"] == 4
+
+
+def test_client_feeder_counter_and_config_sync(server, tmp_path):
+    live = JungfrauLive(settings_file=tmp_path / "l.json")
+    live.add_roi("r", 0, 4, 0, 4)
+    v = JFView(live, angles=lambda: {"delta": 20, "eta": 1}, energy=lambda: 9000, interval=0.05)
+    v.watch(T=lambda: 293.0)
+    # use the running server instead of starting one
+    from eco.jfview.client import _Http
+
+    v.http = _Http(server.url)
+    threading.Thread(target=v._feed, daemon=True).start()
+    try:
+        for _ in range(100):
+            if server.position["id"]:
+                break
+            time.sleep(0.02)
+        assert server.position["params"] == {"T": 293.0} and server.position["angles"]["delta"] == 20
+        c = v.counter()
+        acq = c.acquire(Npulses=3)
+        time.sleep(0.2)
+        feed(server, 3)
+        r = acq.wait()
+        assert r["n"] == 3 and len(c.steps) == 1
+        # an ROI drawn in the page comes back to jf.live
+        post(server.url + "api/roi", {"name": "page", "x1": 1, "x2": 3, "y1": 1, "y2": 2})
+        for _ in range(100):
+            if "page" in live.rois:
+                break
+            time.sleep(0.02)
+        assert live.rois["page"].as_dap() == (1, 3, 1, 2)
+    finally:
+        v._stop.set()
+
+
+def test_subprocess_lifecycle():
+    v = JFView(None, angles=lambda: {"delta": 10}, energy=lambda: 9000, interval=0.1, title="t")
+    v.start(open_browser=False)
+    try:
+        assert v.proc.poll() is None
+        for _ in range(100):
+            if v.state()["position"]["id"]:
+                break
+            time.sleep(0.05)
+        st = v.state()
+        assert st["title"] == "t" and st["position"]["angles"]["delta"] == 10
+    finally:
+        v.stop()
+    assert v.proc.poll() is not None
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_geom_js_matches_python():
+    ub = rc.lattice_b(dict(a=4.1, b=5.2, c=6.3, alpha=87, beta=95, gamma=101))
+    ang = dict(mu=1.0, delta=32.0, gamma=4.0, eta=15.0, chi=40.0, phi=10.0)
+    pos = position_message(ang, 9000, ub)
+    g = DetectorGeometry(distance=300, center=(40.3, 20.7))
+    H, W, b = 16, 24, 3
+    rows, cols = np.meshgrid(np.arange(H) * b + (b - 1) / 2, np.arange(W) * b + (b - 1) / 2, indexing="ij")
+    c = pixel_coordinates((H * b, W * b), g, ang, 9000, ub, rows=rows, cols=cols)
+    js = (f"const G=require({json.dumps(str(ROOT / 'eco/jfview/geom.js'))});"
+          f"const r=G.grid({json.dumps(pos)},{json.dumps(g.to_dict())},{H},{W},{b});"
+          "console.log(JSON.stringify({tth:Array.from(r.tth),az:Array.from(r.az),q:Array.from(r.q),"
+          "hkl:Array.from(r.hkl),gam:Array.from(r.gam),del:Array.from(r.del)}))")
+    out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+    np.testing.assert_allclose(out["tth"], c["tth"].ravel(), atol=1e-4)
+    np.testing.assert_allclose(out["az"], c["azimuth"].ravel(), atol=1e-4)
+    np.testing.assert_allclose(out["q"], c["q"].ravel(), atol=1e-5)
+    np.testing.assert_allclose(out["hkl"], np.stack([c["h"], c["k"], c["l"]], -1).ravel(), atol=1e-5)
+    # gamma/delta of a pixel: the detector circles that point the arm at it
+    i = 7 * W + 11
+    kout = rc.GEOMETRY.k_out({**{n: 0.0 for n in rc.POSITION_ORDER}, "gamma": out["gam"][i], "delta": out["del"][i]})
+    k = rc.GEOMETRY.k_out({**{n: 0.0 for n in rc.POSITION_ORDER}, **ang})
+    assert np.degrees(np.arccos(kout @ [0, 0, 1])) == pytest.approx(c["tth"].ravel()[i], abs=1e-4)
+    assert np.isfinite(k).all()
+
+
+def test_assets_find_three():
+    from eco.jfview import assets
+
+    html = assets.page_html({"title": "x"})
+    assert "OrbitControls" in html and 'window.JFVIEW = {"title": "x"}' in html and "/*GEOM_JS*/" not in html
+
+
+def test_simulated_beamline_frames():
+    from eco.jfview.simulate import SimBeamline
+
+    sim = SimBeamline(shape=(130, 130), distance=60, mosaic=0.01)
+    a = sim.bragg((1, 1, 1))
+    sim.move(**a)
+    off, on = sim.model(sim._angles(), False), sim.model(sim._angles(), True)
+    centre = np.nanmax(off[55:75, 55:75])
+    assert centre > 50 * np.nanmedian(off)            # the Bragg peak at the arm direction
+    assert not np.allclose(np.nan_to_num(on), np.nan_to_num(off))   # the pump does something
+    assert np.isnan(off).any()                        # module gaps

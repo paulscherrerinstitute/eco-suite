@@ -1,0 +1,607 @@
+"""jfview's frame process: receiver, accumulation, ROI integration, HTTP.
+
+Runs as its own process (``python server.py --port 0``, started by
+``eco.jfview.client.JFView``), like the camera viewer's frame process: the
+decoding, conversion (jungfrau_utils), binning and serving then cost the
+eco session nothing. It imports no eco (a cold ``import eco`` is slow on
+the consoles): only numpy, pyzmq and ``eco/detector/jungfrau_live.py``,
+loaded by file path. ``JFViewServer`` can also run in a thread of the
+calling process (tests, ``python scripts/demo_jfview.py --inprocess``).
+
+Everything the page and eco need goes over HTTP on 127.0.0.1 (or ``--host``):
+
+GET  /                     the page
+GET  /api/state            JSON: status, position (angles, energy, k, matrices,
+                           UB, params), detector geometry, ROIs, counts, versions
+GET  /api/frame            binary float32 [4, h, w]: last frame, mean, laser
+                           on, laser off (binned; NaN = no data); X-Meta header
+GET  /api/trace?since=i    per-frame ROI sums since index i
+GET  /api/history          one record per diffractometer position: params,
+                           angles, frames, ROI means (all / on / off)
+POST /api/position         {angles, energy, k, D, S, UB, params, crystal, ...}
+                           from eco (``JFView``); a change starts a new position
+POST /api/config           {geometry, rois, laser_key, bin, address}
+POST /api/roi              {name, x1, x2, y1, y2}  /  {name, remove: true}
+POST /api/reset            {what: "accumulation" | "history" | "trace" | "all"}
+POST /api/acquire          {n, timeout}: waits for n new frames, returns their
+                           ROI sums and means (the scan counter uses this)
+POST /api/stop             ends the process
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import logging
+import math
+import queue
+import sys
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+
+logger = logging.getLogger("jfview")
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_live():
+    """eco/detector/jungfrau_live.py without importing eco."""
+    mod = sys.modules.get("eco.detector.jungfrau_live")
+    if mod is not None:
+        return mod
+    name = "_jfview_jungfrau_live"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, HERE.parent / "detector" / "jungfrau_live.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _finite(x):
+    return None if x is None or not np.isfinite(x) else float(x)
+
+
+def default_laser(metadata):
+    """Laser on/off of a frame: ``laser_on`` in the metadata (DAP's key);
+    None = unknown (the frame counts for "all" only)."""
+    v = metadata.get("laser_on")
+    return None if v is None else bool(v)
+
+
+# --- accumulation ---------------------------------------------------------------------------
+
+
+class Binner:
+    """NaN-aware block sums of (h, w) images into (h/b, w/b) bins."""
+
+    def __init__(self, shape, b):
+        self.shape, self.b = tuple(shape), int(b)
+        h, w = self.shape
+        self.out = (math.ceil(h / b), math.ceil(w / b))
+        self.pad = (self.out[0] * b - h, self.out[1] * b - w)
+
+    def __call__(self, img):
+        b = self.b
+        if b == 1:
+            f = np.isfinite(img)
+            return np.where(f, img, 0).astype(np.float64), f.astype(np.int32)
+        a = np.pad(img, ((0, self.pad[0]), (0, self.pad[1])), constant_values=np.nan)
+        a = a.reshape(self.out[0], b, self.out[1], b)
+        f = np.isfinite(a)
+        return np.where(f, a, 0).sum(axis=(1, 3)), f.sum(axis=(1, 3))
+
+
+class Accumulator:
+    """Mean images since the last reset: all frames, laser on, laser off,
+    plus the last frame; all binned."""
+
+    CHANNELS = ("last", "all", "on", "off")
+
+    def __init__(self):
+        self.binner = None
+        self.lock = threading.Lock()
+        self.version = 0
+        self.reset()
+
+    def reset(self):
+        with getattr(self, "lock", threading.Lock()):
+            self.sums = {}
+            self.counts = {}
+            self.n = {"all": 0, "on": 0, "off": 0}
+            self.last = None
+            self.version = getattr(self, "version", 0) + 1
+
+    def add(self, img, laser, b):
+        if self.binner is None or self.binner.shape != img.shape or self.binner.b != b:
+            self.binner = Binner(img.shape, b)
+            self.reset()
+        s, c = self.binner(img)
+        with self.lock:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                self.last = np.where(c > 0, s / np.maximum(c, 1), np.nan).astype(np.float32)
+            keys = ["all"] + ([] if laser is None else ["on" if laser else "off"])
+            for k in keys:
+                if k not in self.sums:
+                    self.sums[k] = np.zeros(s.shape)
+                    self.counts[k] = np.zeros(c.shape, np.int64)
+                self.sums[k] += s
+                self.counts[k] += c
+                self.n[k] += 1
+            self.version += 1
+
+    def frame(self):
+        """float32 [4, h, w] (last, all, on, off) or None."""
+        with self.lock:
+            if self.last is None:
+                return None
+            out = [self.last]
+            for k in ("all", "on", "off"):
+                if k in self.sums:
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        out.append(np.where(self.counts[k] > 0, self.sums[k] / np.maximum(self.counts[k], 1),
+                                            np.nan).astype(np.float32))
+                else:
+                    out.append(np.full(self.last.shape, np.nan, np.float32))
+            return np.stack(out), dict(self.n), self.version
+
+
+class RoiStats:
+    """Per-position ROI sums: all / laser on / laser off."""
+
+    def __init__(self, names):
+        self.names = list(names)
+        self.s = {k: np.zeros(len(self.names)) for k in ("all", "on", "off")}
+        self.n = {"all": 0, "on": 0, "off": 0}
+
+    def add(self, values, laser):
+        for k in ["all"] + ([] if laser is None else ["on" if laser else "off"]):
+            self.s[k] += values
+            self.n[k] += 1
+
+    def means(self):
+        out = {}
+        for k in ("all", "on", "off"):
+            for i, name in enumerate(self.names):
+                out[f"{name}.{k}"] = _finite(self.s[k][i] / self.n[k]) if self.n[k] else None
+        for name in self.names:
+            on, off = out[f"{name}.on"], out[f"{name}.off"]
+            out[f"{name}.diff"] = None if on is None or off is None else on - off
+        out.update({f"n.{k}": v for k, v in self.n.items()})
+        return out
+
+
+# --- the server ---------------------------------------------------------------------------
+
+
+class JFViewServer:
+    def __init__(self, address=None, host="127.0.0.1", port=0, bin=None, geometry=None, rois=None,
+                 laser=default_laser, title="jfview", max_trace=20000, max_display_px=300_000):
+        live = _load_live()
+        self._live = live
+        self.address = address
+        self.host, self.port = host, port
+        self.bin = bin  # None: chosen from the frame size
+        self.max_display_px = max_display_px
+        self.geometry = (geometry if isinstance(geometry, dict) else
+                         (geometry.to_dict() if geometry is not None else live.DetectorGeometry().to_dict()))
+        self.rois = {}
+        for name, r in (rois or {}).items():
+            self.rois[name] = live.Roi(*r, name=name) if not isinstance(r, live.Roi) else r
+        self.laser = laser
+        self.title = title
+        self.planes = None  # default planes of the page: [[u, v, w, name, c], ...]
+        self.receiver = None
+        self.processor = live.JFImageProcessor()
+        self.acc = Accumulator()
+        self.position = {"id": 0, "angles": {}, "energy": None, "params": {}, "t": time.time()}
+        self.position_version = 0
+        self.config_version = 0
+        self.history = []          # finished positions
+        self._pos_stats = RoiStats(self.rois)
+        self.trace = deque(maxlen=max_trace)
+        self._trace_index = 0
+        self._acquisitions = []
+        self._lock = threading.RLock()
+        self._queue = queue.Queue(maxsize=8)
+        self._stop = threading.Event()
+        self.n_processed = 0
+        self.n_dropped = 0
+        self.full_shape = None
+        self.httpd = None
+
+    # lifecycle
+    def start(self):
+        self._worker = threading.Thread(target=self._work, name="jfview-worker", daemon=True)
+        self._worker.start()
+        if self.address:
+            self.connect(self.address)
+        server = self
+
+        class Handler(_Handler):
+            jfview = server
+
+        self.httpd = ThreadingHTTPServer((self.host, self.port), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, name="jfview-http", daemon=True).start()
+        return self
+
+    @property
+    def url(self):
+        host = "127.0.0.1" if self.host in ("0.0.0.0", "") else self.host
+        return f"http://{host}:{self.port}/"
+
+    def stop(self):
+        self._stop.set()
+        if self.receiver is not None:
+            self.receiver.stop()
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+
+    def connect(self, address):
+        if self.receiver is not None:
+            self.receiver.stop()
+        self.address = address
+        self.receiver = self._live.JFStreamReceiver(address, buffer_size=4, processor=self.processor)
+        self.receiver.listeners.append(self._on_frame)
+        self.receiver.start()
+
+    def _on_frame(self, metadata, raw):
+        try:
+            self._queue.put_nowait((metadata, raw))
+        except queue.Full:  # the worker is behind: drop, the display only needs the latest
+            self.n_dropped += 1
+
+    # frame work
+    def _work(self):
+        while not self._stop.is_set():
+            try:
+                metadata, raw = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                self.process(metadata, raw)
+            except Exception:
+                logger.exception("frame processing failed")
+
+    def _auto_bin(self, shape):
+        b = 1
+        while (shape[0] / b) * (shape[1] / b) > self.max_display_px:
+            b += 1
+        return b
+
+    def process(self, metadata, raw, img=None):
+        """One frame: (metadata, raw) from the stream, or a processed ``img``."""
+        if img is None:
+            img = self.processor(raw, metadata)
+        laser = self.laser(metadata)
+        self.full_shape = img.shape
+        b = self.bin or self._auto_bin(img.shape)
+        self.acc.add(img, laser, b)
+        with self._lock:
+            names = list(self.rois)
+            vals = np.array([self.rois[n].sum(img) for n in names]) if names else np.zeros(0)
+            if names != self._pos_stats.names:
+                self._pos_stats = RoiStats(names)
+            self._pos_stats.add(vals, laser)
+            self._trace_index += 1
+            self.trace.append({"i": self._trace_index, "t": time.time(), "pulse_id": metadata.get("pulse_id"),
+                               "laser": laser, "pos": self.position["id"],
+                               **{n: _finite(v) for n, v in zip(names, vals)}})
+            for a in self._acquisitions:
+                a["frames"].append((laser, vals, names))
+                if len(a["frames"]) >= a["n"]:
+                    a["done"].set()
+            self.n_processed += 1
+
+    # position, config
+    def set_position(self, msg):
+        """A new diffractometer position (angles, energy, params differ):
+        the current one goes to the history and accumulation restarts."""
+        with self._lock:
+            new = {k: msg.get(k) for k in ("angles", "energy", "k", "D", "S", "UB", "params", "crystal",
+                                             "cell", "beam", "up")}
+            new["params"] = new.get("params") or {}
+            same = (self._close(new.get("angles"), self.position.get("angles"))
+                    and self._close(new.get("params"), self.position.get("params"))
+                    and self._close({"e": new.get("energy")}, {"e": self.position.get("energy")})
+                    and new.get("UB") == self.position.get("UB"))
+            if same:
+                return False
+            self._finish_position()
+            self.position = {**new, "id": self.position["id"] + 1, "t": time.time()}
+            self.position_version += 1
+            self.acc.reset()
+            return True
+
+    @staticmethod
+    def _close(a, b, tol=1e-4):
+        a, b = a or {}, b or {}
+        if set(a) != set(b):
+            return False
+        for k in a:
+            x, y = a[k], b[k]
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                if abs(x - y) > tol:
+                    return False
+            elif x != y:
+                return False
+        return True
+
+    def _finish_position(self):
+        st = self._pos_stats
+        if st.n["all"]:
+            p = self.position
+            self.history.append({"pos": p["id"], "t": p["t"], **{f"angle.{k}": v for k, v in (p.get("angles") or {}).items()},
+                                 **{f"param.{k}": v for k, v in (p.get("params") or {}).items()},
+                                 "energy": p.get("energy"), **st.means()})
+        self._pos_stats = RoiStats(list(self.rois))
+
+    def set_config(self, msg):
+        with self._lock:
+            if "geometry" in msg and msg["geometry"]:
+                self.geometry = {**self.geometry, **msg["geometry"]}
+            if "rois" in msg and msg["rois"] is not None:
+                self.rois = {n: self._live.Roi(*r, name=n) for n, r in msg["rois"].items()}
+                self._pos_stats = RoiStats(list(self.rois))
+            if msg.get("planes"):
+                self.planes = msg["planes"]
+            if msg.get("bin"):
+                self.bin = int(msg["bin"])
+            if msg.get("laser_key"):
+                key = msg["laser_key"]
+                self.laser = lambda md, key=key: (None if md.get(key) is None else bool(md.get(key)))
+            self.config_version += 1
+        if msg.get("address"):
+            self.connect(msg["address"])
+
+    def set_roi(self, msg):
+        with self._lock:
+            name = msg["name"]
+            if msg.get("remove"):
+                self.rois.pop(name, None)
+            else:
+                self.rois[name] = self._live.Roi(msg["x1"], msg["x2"], msg["y1"], msg["y2"], name=name)
+            self._pos_stats = RoiStats(list(self.rois))
+            self.config_version += 1
+
+    def reset(self, what="accumulation"):
+        with self._lock:
+            if what in ("accumulation", "all"):
+                self.acc.reset()
+                self._pos_stats = RoiStats(list(self.rois))
+            if what in ("history", "all"):
+                self.history = []
+            if what in ("trace", "all"):
+                self.trace.clear()
+
+    def acquire(self, n=10, timeout=30.0):
+        """ROI sums of the next n frames: per ROI mean/sem/n of all, on, off and on-off."""
+        a = {"n": int(n), "frames": [], "done": threading.Event()}
+        with self._lock:
+            self._acquisitions.append(a)
+        try:
+            ok = a["done"].wait(timeout)
+        finally:
+            with self._lock:
+                self._acquisitions.remove(a)
+        frames = a["frames"][: a["n"]]
+        out = {"n": len(frames), "complete": bool(ok), "position": self.position["id"]}
+        if not frames:
+            return out
+        names = frames[-1][2]
+        for i, name in enumerate(names):
+            for key, sel in (("all", lambda l: True), ("on", lambda l: l is True), ("off", lambda l: l is False)):
+                v = np.array([f[1][i] for f in frames if sel(f[0]) and f[2] == names], float)
+                out[f"{name}.{key}"] = _finite(v.mean()) if v.size else None
+                out[f"{name}.{key}.sem"] = _finite(v.std(ddof=1) / np.sqrt(v.size)) if v.size > 1 else None
+                out[f"{name}.{key}.n"] = int(v.size)
+            on, off = out[f"{name}.on"], out[f"{name}.off"]
+            out[f"{name}.diff"] = None if on is None or off is None else on - off
+        return out
+
+    # views for the API
+    def state(self):
+        r = self.receiver
+        frame = self.acc
+        with self._lock:
+            return {
+                "title": self.title,
+                "status": {
+                    "address": self.address,
+                    "state": r.state if r else "not connected",
+                    "received": r.n_received if r else 0,
+                    "rate": r.rate if r else 0.0,
+                    "processed": self.n_processed,
+                    "dropped": self.n_dropped,
+                    "handler": bool(self.processor.handler),
+                },
+                "position": self.position,
+                "position_version": self.position_version,
+                "config_version": self.config_version,
+                "frame_version": frame.version,
+                "n": dict(frame.n),
+                "full_shape": list(self.full_shape) if self.full_shape else None,
+                "bin": frame.binner.b if frame.binner else None,
+                "geometry": self.geometry,
+                "rois": {n: list(r.as_dap()) for n, r in self.rois.items()},
+                "history_len": len(self.history),
+                "trace_index": self._trace_index,
+            }
+
+
+class _Handler(BaseHTTPRequestHandler):
+    jfview: JFViewServer = None
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):  # quiet
+        pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError):
+            pass  # the browser went away mid-request
+
+    def _send(self, body: bytes, ctype="application/json", headers=None, code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(json.dumps(obj, allow_nan=False, default=_json_default).encode(), code=code)
+
+    def do_GET(self):
+        s = self.jfview
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        try:
+            if u.path in ("/", "/index.html"):
+                from_assets = _assets().page_html({"title": s.title, "planes": s.planes})
+                self._send(from_assets.encode(), "text/html; charset=utf-8")
+            elif u.path == "/api/state":
+                self._json(s.state())
+            elif u.path == "/api/frame":
+                got = s.acc.frame()
+                if got is None:
+                    self._send(b"", "application/octet-stream", {"X-Meta": json.dumps({"empty": True})})
+                    return
+                arr, n, version = got
+                meta = {"shape": list(arr.shape), "n": n, "version": version, "bin": s.acc.binner.b,
+                        "full_shape": list(s.full_shape), "position": s.position["id"]}
+                self._send(np.ascontiguousarray(arr, "<f4").tobytes(), "application/octet-stream",
+                           {"X-Meta": json.dumps(meta)})
+            elif u.path == "/api/trace":
+                since = int(q.get("since", [0])[0])
+                with s._lock:
+                    rows = [r for r in s.trace if r["i"] > since]
+                self._json({"rows": rows[-5000:], "rois": list(s.rois)})
+            elif u.path == "/api/history":
+                with s._lock:
+                    rows = list(s.history)
+                    cur = s._pos_stats
+                    if cur.n["all"]:
+                        p = s.position
+                        rows.append({"pos": p["id"], "t": p["t"], "current": True,
+                                     **{f"angle.{k}": v for k, v in (p.get("angles") or {}).items()},
+                                     **{f"param.{k}": v for k, v in (p.get("params") or {}).items()},
+                                     "energy": p.get("energy"), **cur.means()})
+                self._json({"rows": rows})
+            else:
+                self._json({"error": f"no {u.path}"}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            logger.exception("GET failed")
+            self._json({"error": repr(e)}, 500)
+
+    def do_POST(self):
+        s = self.jfview
+        u = urlparse(self.path)
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            msg = json.loads(self.rfile.read(n) or b"{}")
+            if u.path == "/api/position":
+                self._json({"new": s.set_position(msg), "id": s.position["id"]})
+            elif u.path == "/api/config":
+                s.set_config(msg)
+                self._json({"ok": True})
+            elif u.path == "/api/roi":
+                s.set_roi(msg)
+                self._json({"ok": True, "rois": {k: list(r.as_dap()) for k, r in s.rois.items()}})
+            elif u.path == "/api/reset":
+                s.reset(msg.get("what", "accumulation"))
+                self._json({"ok": True})
+            elif u.path == "/api/acquire":
+                self._json(s.acquire(msg.get("n", 10), msg.get("timeout", 30)))
+            elif u.path == "/api/stop":
+                self._json({"ok": True})
+                threading.Thread(target=s.stop, daemon=True).start()
+            else:
+                self._json({"error": f"no {u.path}"}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            logger.exception("POST failed")
+            self._json({"error": repr(e)}, 500)
+
+
+def _json_default(o):
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    return str(o)
+
+
+def _assets():
+    name = "_jfview_assets"
+    if name in sys.modules:
+        return sys.modules[name]
+    try:
+        from eco.jfview import assets  # in-process use
+        return assets
+    except Exception:
+        spec = importlib.util.spec_from_file_location(name, HERE / "assets.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="jfview frame process")
+    p.add_argument("--address", help="ZMQ stream (tcp://host:port)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=0)
+    p.add_argument("--bin", type=int, default=None)
+    p.add_argument("--config", help="JSON: geometry, rois, laser_key, title")
+    p.add_argument("--parent-pid", type=int, default=None, help="exit when this process is gone")
+    a = p.parse_args(argv)
+    cfg = json.loads(a.config) if a.config else {}
+    logging.basicConfig(level=logging.INFO, format="jfview %(levelname)s %(message)s")
+    s = JFViewServer(a.address, a.host, a.port, a.bin, cfg.get("geometry"), cfg.get("rois"),
+                     title=cfg.get("title", "jfview"))
+    if cfg.get("laser_key") or cfg.get("planes"):
+        s.set_config({k: cfg[k] for k in ("laser_key", "planes") if cfg.get(k)})
+    s.start()
+    print(f"JFVIEW_PORT {s.port}", flush=True)  # the client waits for this line
+    try:
+        while not s._stop.is_set():
+            time.sleep(0.5)
+            if a.parent_pid and not _alive(a.parent_pid):   # the eco session is gone
+                s.stop()
+    except KeyboardInterrupt:
+        s.stop()
+
+
+def _alive(pid):
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+if __name__ == "__main__":
+    del sys.path[0]  # nothing in eco/jfview may shadow a module this process imports
+    main()
