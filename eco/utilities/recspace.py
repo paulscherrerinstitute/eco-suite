@@ -560,14 +560,28 @@ class DiffGeometryYou(Assembly):
                         adj,
                     )
                 else:
-                    self.diffractometer._append(
-                        DetectorVirtual,
-                        [self.constraints.__dict__[adj]],
-                        lambda a: a,
-                        name=adj,
-                        is_setting=False,
-                        is_display=True,
-                    )
+                    # only a mirror of the constraint for display/status;
+                    # diffcalc itself uses the constraint, so the crystal
+                    # works without it
+                    try:
+                        self.diffractometer._append(
+                            DetectorVirtual,
+                            [self.constraints.__dict__[adj]],
+                            lambda a: a,
+                            name=adj,
+                            is_setting=False,
+                            is_display=True,
+                            optional=False,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "could not show constraints.%s as %s.%s: %s: %s",
+                            adj,
+                            getattr(self.diffractometer, "name", "diffractometer"),
+                            adj,
+                            type(e).__name__,
+                            e,
+                        )
 
         def get_h(*args, **kwargs):
             return self.calc_hkl()[0]
