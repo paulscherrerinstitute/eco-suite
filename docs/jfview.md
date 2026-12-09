@@ -46,9 +46,29 @@ python scripts/make_jfview_mockup.py jfview_mockup.html
 | 3D | Every diffractometer position leaves its patch of the Ewald sphere, in q (sample frame) or h k l. Patches are kept until "clear 3D", so a scan builds a 3D map. Options: surfaces or points, opacity, vertices per patch, auto-store on move, keep N, reciprocal lattice ±N with near-Ewald highlighting, Ewald sphere, unit cell, labels, axes, views along a*, b*, c* and the beam, PNG, JSON export. |
 | Planes | Cutting planes in h k l: presets HK, HL, KL, HHL or any u, v, w. Each plane has an offset slider (or is dragged in 3D by its handle), a thickness and a snap. Focus dimming of everything off the plane. |
 | Plane cut | The stored intensity within the slab of the selected plane, as a 2D map in plane coordinates. |
-| Angular map | Every pixel seen so far at its detector angles: γ/δ (cartesian), polar (2θ radial, azimuth around), cake (2θ vs azimuth), \|q\| vs azimuth. Combine as mean, max or latest. |
+| Angular map | Every pixel seen so far at its detector angles: γ/δ (cartesian), γ/δ polar (a sky map: δ = 0 on the outer circle, 90° in the centre, γ around, beam at the top), polar (2θ radial, azimuth around), cake (2θ vs azimuth), \|q\| vs azimuth. Combine as mean, max or latest. |
 | ROI trace | ROI sums per frame, coloured laser on / off. |
 | ROI vs parameter | One point per diffractometer position (or per watched parameter): on, off, on−off. |
+
+## Scales, zoom and ranges
+
+Every plot has its own range control in its header:
+
+- **Colour panes** (detector, plane cut, angular map): `auto` (percentiles of
+  the visible part, every update), `smooth` (auto, eased so it does not
+  flicker), `grow` (only widens), `hold` (frozen at the current range) and
+  `manual` (min and max fields). ↺ rescales once. The sidebar's "range" sets
+  all panes at once, and its percentiles define "auto". The 3D view uses the
+  detector's range.
+- **Line plots** (ROI trace, ROI vs parameter): x window (all, or the latest N
+  frames or positions, scrolling), y `auto`, `grow`, `hold` or `manual`, log y,
+  and ↺.
+- **Mouse:** the wheel zooms (on line plots x; shift-wheel y), drag pans,
+  shift-drag on a line plot zooms to a box, and double-click returns to the
+  automatic view. On the detector, shift-drag still draws a ROI.
+
+Zooming into the angular map or plane cut magnifies the binned map. For finer
+detail, raise "grid" (angular map) or "cut grid" (planes).
 
 ## Architecture
 

@@ -21,7 +21,7 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
 .pane.hidden { display:none; }
 .pane.max { position:fixed; inset:4px 4px 4px 4px; z-index:50; }
 .pane.wide { grid-column:span 2; } .pane.tall { grid-row:span 2; }
-.ph { display:flex; align-items:center; gap:6px; padding:2px 6px; border-bottom:1px solid var(--line); background:#191c20; flex:0 0 auto; }
+.ph { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:2px 6px; border-bottom:1px solid var(--line); background:#191c20; flex:0 0 auto; }
 .ph b { font-weight:600; letter-spacing:.02em; }
 .ph .sp { flex:1; }
 .ph select, .ph input, .ph button { font-size:11px; }
@@ -50,6 +50,8 @@ table.kv td:last-child { text-align:right; }
 #cbar { height:10px; width:100%; border:1px solid var(--line); margin-top:3px; }
 #toggle { position:fixed; left:2px; bottom:2px; z-index:60; }
 .overlay { position:absolute; inset:0; pointer-events:none; }
+.ctl { display:inline-flex; align-items:center; gap:3px; }
+.ctl input.s { width:58px; } .ctl .lbl { font-variant-numeric:tabular-nums; }
 .msg { position:absolute; left:8px; top:8px; color:var(--muted); pointer-events:none; }
 </style>
 </head>
@@ -75,13 +77,18 @@ table.kv td:last-child { text-align:right; }
       <option value="2" selected>log</option><option value="3">asinh</option></select></div>
     <div class="row"><label>colour map</label><select id="sCmap"></select>
       <label class="w"><input type="checkbox" id="cDiv" checked> diverging for differences</label></div>
-    <div class="row"><label>range</label><select id="sRange"><option value="auto">auto (percentiles)</option><option value="manual">manual</option></select></div>
+    <div class="row"><label>range</label><select id="sRange" title="sets the colour range mode of every colour pane; each pane can override it in its header">
+      <option value="auto">auto: percentiles, every update</option><option value="smooth">auto, smoothed</option><option value="grow">auto, grow only</option>
+      <option value="hold">hold current</option><option value="manual">manual</option></select></div>
     <div class="row" id="rAuto"><label>percentiles</label><input id="iPlo" class="s" type="number" value="1" step="0.5">
       <input id="iPhi" class="s" type="number" value="99.7" step="0.1"></div>
     <div class="row" id="rMan" style="display:none"><label>min / max</label><input id="iMin" type="number" value="0">
       <input id="iMax" type="number" value="100"></div>
     <canvas id="cbar" width="256" height="10"></canvas>
-    <div class="row small" style="justify-content:space-between"><span id="cbLo"></span><span id="cbHi"></span></div>
+    <div class="row small" style="justify-content:space-between"><span id="cbLo"></span><span class="small">detector + 3D</span><span id="cbHi"></span></div>
+    <div class="small">Every plot has its own range control in its header (auto, smoothed, grow, hold, manual, ↺ = rescale now).
+      Auto ranges use what is visible. Mouse wheel zooms, drag pans, double-click resets; on line plots shift-wheel zooms y
+      and shift-drag zooms to a box.</div>
   </details>
 
   <details><summary>Panes</summary>
@@ -138,7 +145,7 @@ table.kv td:last-child { text-align:right; }
   </details>
 
   <details><summary>Angular map</summary>
-    <div class="row"><label>mode</label><select id="aMode"><option value="gd">γ / δ (cartesian)</option><option value="polar">polar: 2θ radial, azimuth</option>
+    <div class="row"><label>mode</label><select id="aMode"><option value="gd">γ / δ (cartesian)</option><option value="gdpolar">γ / δ polar: δ 0 outside, 90 centre</option><option value="polar">polar: 2θ radial, azimuth</option>
       <option value="cake">cake: 2θ vs azimuth</option><option value="q">|q| vs azimuth</option></select></div>
     <div class="row"><label>combine</label><select id="aComb"><option value="mean">mean</option><option value="max">max</option><option value="last">latest</option></select>
       <label class="w">grid</label><input id="aRes" class="s" type="number" value="500" min="100" max="2000"></div>
@@ -292,9 +299,85 @@ function percentileRange(values, isDiff) {
   if (hi <= lo) hi = lo + 1e-9;
   return [lo, hi];
 }
-function currentRange(sampleValues) {
-  if ($("sRange").value === "manual") return [+$("iMin").value, +$("iMax").value];
-  return percentileRange(sampleValues, ui.isDiff());
+// Colour range of one pane. Modes: auto (percentiles of what is visible, every
+// update), smooth (auto, eased so it does not flicker), grow (only widens),
+// hold (frozen at the current range), manual.
+class CScale {
+  constructor(name) { this.name = name; this.mode = "auto"; this.cur = null; this.man = [0, 1]; this.ui = null; }
+  range(sample, isDiff) {
+    if (this.mode === "manual") this.cur = this.man.slice();
+    else if (!(this.mode === "hold" && this.cur)) {
+      const a = percentileRange(sample, isDiff), c = this.cur;
+      if (!c || this.mode === "auto" || this.mode === "hold") this.cur = a;
+      else if (this.mode === "grow") this.cur = [Math.min(c[0], a[0]), Math.max(c[1], a[1])];
+      else { const f = 0.25; this.cur = [c[0] + (a[0] - c[0]) * f, c[1] + (a[1] - c[1]) * f]; }
+    }
+    if (this.ui) this.ui.lbl.textContent = this.mode === "manual" ? "" : `${fmtg(this.cur[0])} … ${fmtg(this.cur[1])}`;
+    return this.cur;
+  }
+  reset() { this.cur = null; }
+}
+const CS = { det: new CScale("detector"), cut: new CScale("plane cut"), ang: new CScale("angular map") };
+const CMODES = [["auto", "auto"], ["smooth", "smooth"], ["grow", "grow"], ["hold", "hold"], ["manual", "manual"]];
+function addCtl(paneId, html) {
+  const el = document.createElement("span"); el.className = "ctl"; el.innerHTML = html;
+  const ph = $(paneId).querySelector(".ph"), sp = ph.querySelector(".sp"); ph.insertBefore(el, sp.nextSibling);
+  return el;
+}
+function csControls(paneId, cs, redraw) {
+  const el = addCtl(paneId, `<select title="colour range of this pane: auto = percentiles of the visible part, every update; smooth = auto, eased; grow = only widens; hold = frozen; manual">${CMODES.map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select>` +
+    `<span class="small lbl"></span><input class="s lo" type="number" step="any" title="min"><input class="s hi" type="number" step="any" title="max"><button class="re" title="rescale now from what is visible (manual: switches to hold)">↺</button>`);
+  const sel = el.querySelector("select"), lo = el.querySelector(".lo"), hi = el.querySelector(".hi");
+  cs.ui = { lbl: el.querySelector(".lbl"), sync() {
+    sel.value = cs.mode; const m = cs.mode === "manual"; lo.style.display = hi.style.display = m ? "" : "none";
+    if (m) { lo.value = +(+cs.man[0]).toPrecision(4); hi.value = +(+cs.man[1]).toPrecision(4); } } };
+  sel.onchange = () => { if (sel.value === "manual" && cs.cur) cs.man = cs.cur.slice(); cs.mode = sel.value; cs.ui.sync(); redraw(); };
+  lo.onchange = hi.onchange = () => { cs.man = [+lo.value, +hi.value]; redraw(); };
+  el.querySelector(".re").onclick = () => { cs.reset(); if (cs.mode === "manual") cs.mode = "hold"; cs.ui.sync(); redraw(); };
+  cs.ui.sync();
+}
+
+// zoom and pan of an image pane: z (1 = fit), u, v = the image point (0..1,
+// as drawn) at the centre of the plot area
+const dprf = () => window.devicePixelRatio || 1;
+const newZoom = () => ({ z: 1, u: 0.5, v: 0.5 });
+function place(area, W, H, zs) {
+  const s0 = Math.min((area.x1 - area.x0) / W, (area.y1 - area.y0) / H), s = s0 * zs.z;
+  const acx = (area.x0 + area.x1) / 2, acy = (area.y0 + area.y1) / 2;
+  return { s, ox: acx - zs.u * W * s, oy: acy - zs.v * H * s, acx, acy, W, H, area, z: zs.z };
+}
+function visibleSample(val, W, H, p) {   // values (row 0 at the bottom) inside the visible part
+  const c0 = Math.max(0, Math.floor((p.area.x0 - p.ox) / p.s)), c1 = Math.min(W, Math.ceil((p.area.x1 - p.ox) / p.s));
+  const r0 = Math.max(0, Math.floor((p.area.y0 - p.oy) / p.s)), r1 = Math.min(H, Math.ceil((p.area.y1 - p.oy) / p.s));
+  if (c0 <= 0 && r0 <= 0 && c1 >= W && r1 >= H) return val;
+  const out = [];
+  for (let rr = r0; rr < r1; rr++) { const r = H - 1 - rr; for (let c = c0; c < c1; c++) out.push(val[r * W + c]); }
+  return out;
+}
+function canvasXY(canvas, ev) { const r = canvas.getBoundingClientRect(), d = dprf(); return [(ev.clientX - r.left) * d, (ev.clientY - r.top) * d]; }
+function clipArea(ctx, A) { ctx.beginPath(); ctx.rect(A.x0, A.y0, A.x1 - A.x0, A.y1 - A.y0); ctx.clip(); }
+function attachZoom(canvas, getView, zs, redraw, canPan = () => true) {
+  const rd = throttleRAF(redraw); let drag = null;
+  canvas.addEventListener("wheel", ev => {
+    const v = getView(); if (!v || !v.W) return; ev.preventDefault();
+    const [X, Y] = canvasXY(canvas, ev), up = (X - v.ox) / (v.W * v.s), vp = (Y - v.oy) / (v.H * v.s);
+    const z = Math.min(256, Math.max(1, v.z * Math.exp(-ev.deltaY * (ev.deltaMode ? 0.05 : 0.0015))));
+    if (z <= 1.001) Object.assign(zs, newZoom());
+    else { const s2 = v.s / v.z * z; zs.z = z; zs.u = (v.acx - X) / (v.W * s2) + up; zs.v = (v.acy - Y) / (v.H * s2) + vp; }
+    rd();
+  }, { passive: false });
+  canvas.addEventListener("mousedown", ev => {
+    if (ev.button !== 0 || !canPan(ev) || zs.z <= 1) return; const v = getView(); if (!v) return;
+    drag = { X: ev.clientX, Y: ev.clientY, u: zs.u, v: zs.v, kx: dprf() / (v.W * v.s), ky: dprf() / (v.H * v.s) }; canvas.style.cursor = "grabbing";
+  });
+  window.addEventListener("mousemove", ev => { if (!drag) return; zs.u = drag.u - (ev.clientX - drag.X) * drag.kx; zs.v = drag.v - (ev.clientY - drag.Y) * drag.ky; rd(); });
+  window.addEventListener("mouseup", () => { if (drag) { drag = null; canvas.style.cursor = ""; } });
+  canvas.addEventListener("dblclick", () => { Object.assign(zs, newZoom()); rd(); });
+}
+function zoomBadge(ctx, z, A) {
+  if (z <= 1.001) return;
+  const d = dprf(); ctx.font = `${10 * d}px sans-serif`; ctx.fillStyle = "rgba(255,255,255,0.55)";
+  const t = `×${z.toFixed(1)}  (double-click: reset)`; ctx.fillText(t, A.x1 - ctx.measureText(t).width - 4, A.y0 + 12 * d);
 }
 function drawColorbar() {
   const c = $("cbar"), ctx = c.getContext("2d"), lut = LUTS[ui.cmap()], img = ctx.createImageData(256, 1);
@@ -335,7 +418,7 @@ function regridAll() {
 
 // ============================================================================ detector pane
 const det = {
-  off: document.createElement("canvas"), drag: null, view: null,
+  off: document.createElement("canvas"), drag: null, view: null, zoom: newZoom(),
   draw() {
     const c = $("cDet"), { w: cw, h: ch } = fitCanvas(c), ctx = c.getContext("2d");
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, cw, ch);
@@ -343,7 +426,8 @@ const det = {
     const [, h, w] = ST.meta.shape, N = h * w, mode = ui.chan();
     const vals = new Float32Array(N);
     for (let i = 0; i < N; i++) vals[i] = chanValue(ST.frame, mode, i);
-    ST.range = currentRange(vals); drawColorbar();
+    const pl = place({ x0: 0, y0: 0, x1: cw, y1: ch }, w, h, this.zoom);
+    ST.range = CS.det.range(visibleSample(vals, w, h, pl), ui.isDiff()); drawColorbar();
     const sc = scaler(ST.range, ui.scale()), lut = LUTS[ui.cmap()];
     const o = this.off; o.width = w; o.height = h;
     const octx = o.getContext("2d"), img = octx.createImageData(w, h), D = img.data;
@@ -354,8 +438,8 @@ const det = {
       D[j] = lut[4 * t]; D[j + 1] = lut[4 * t + 1]; D[j + 2] = lut[4 * t + 2]; D[j + 3] = 255;
     }
     octx.putImageData(img, 0, 0);
-    const s = Math.min(cw / w, ch / h), ox = (cw - w * s) / 2, oy = (ch - h * s) / 2;
-    this.view = { s, ox, oy, w, h, b: ST.meta.bin };
+    const { s, ox, oy } = pl;
+    this.view = { ...pl, w, h, b: ST.meta.bin };
     ctx.imageSmoothingEnabled = false; ctx.drawImage(o, ox, oy, w * s, h * s);
     if ($("dRoi").checked && ST.state) {
       ctx.lineWidth = 1.5; ctx.font = `${11 * (window.devicePixelRatio || 1)}px sans-serif`;
@@ -370,6 +454,7 @@ const det = {
       const d = this.drag; ctx.strokeStyle = "#fff"; ctx.setLineDash([4, 3]);
       ctx.strokeRect(Math.min(d.x0, d.x1), Math.min(d.y0, d.y1), Math.abs(d.x1 - d.x0), Math.abs(d.y1 - d.y0)); ctx.setLineDash([]);
     }
+    zoomBadge(ctx, pl.z, pl.area);
   },
   toPixel(ev) {   // canvas event -> full-resolution (col, row)
     if (!this.view) return null;
@@ -760,12 +845,18 @@ function sources(useStored, useLive) {
   if (useLive && ST.live) s.push(ST.live);
   return s;
 }
-function renderGrid(canvas, sum, cnt, mx, last, nx, ny, comb, overlay) {
-  const { w: cw, h: ch } = fitCanvas(canvas), ctx = canvas.getContext("2d");
+// g: { sum, cnt, mx, last, nx, ny, comb, overlay }; kept by the view, so zoom
+// and colour changes re-render without collecting the points again
+function renderGrid(canvas, g, zs, cs) {
+  const { w: cw, h: ch } = fitCanvas(canvas), ctx = canvas.getContext("2d"), d = dprf();
   ctx.fillStyle = "#000"; ctx.fillRect(0, 0, cw, ch);
-  const N = nx * ny, val = new Float32Array(N);
-  for (let i = 0; i < N; i++) val[i] = cnt[i] ? (comb === "max" ? mx[i] : comb === "last" ? last[i] : sum[i] / cnt[i]) : NaN;
-  const range = $("sRange").value === "manual" ? [+$("iMin").value, +$("iMax").value] : percentileRange(val, ui.isDiff());
+  const { sum, cnt, mx, last, nx, ny, comb } = g, N = nx * ny;
+  if (!g.val || g.valComb !== comb) {
+    g.val = new Float32Array(N); g.valComb = comb;
+    for (let i = 0; i < N; i++) g.val[i] = cnt[i] ? (comb === "max" ? mx[i] : comb === "last" ? last[i] : sum[i] / cnt[i]) : NaN;
+  }
+  const val = g.val, m = 34 * d, area = { x0: m, y0: 6, x1: cw - 6, y1: ch - m }, pl = place(area, nx, ny, zs);
+  const range = cs.range(visibleSample(val, nx, ny, pl), ui.isDiff());
   const sc = scaler(range, ui.scale()), lut = LUTS[ui.cmap()];
   const off = document.createElement("canvas"); off.width = nx; off.height = ny;
   const octx = off.getContext("2d"), img = octx.createImageData(nx, ny), D = img.data;
@@ -776,28 +867,38 @@ function renderGrid(canvas, sum, cnt, mx, last, nx, ny, comb, overlay) {
     D[j] = lut[4 * t]; D[j + 1] = lut[4 * t + 1]; D[j + 2] = lut[4 * t + 2]; D[j + 3] = 255;
   }
   octx.putImageData(img, 0, 0);
-  const m = 34 * (window.devicePixelRatio || 1), s = Math.min((cw - m - 6) / nx, (ch - m - 6) / ny);
-  const ox = m + ((cw - m - 6) - nx * s) / 2, oy = 6 + ((ch - m - 6) - ny * s) / 2;
-  ctx.imageSmoothingEnabled = false; ctx.drawImage(off, ox, oy, nx * s, ny * s);
-  const view = { ox, oy, s, nx, ny, cw, ch, val, range };
-  if (overlay) overlay(ctx, view);
+  ctx.save(); clipArea(ctx, area); ctx.imageSmoothingEnabled = false; ctx.drawImage(off, pl.ox, pl.oy, nx * pl.s, ny * pl.s); ctx.restore();
+  const view = { ...pl, nx, ny, cw, ch, val, range };
+  if (g.overlay) g.overlay(ctx, view);
+  zoomBadge(ctx, pl.z, area);
   return view;
 }
 function axesOverlay(ctx, v, xr, yr, xl, yl, step) {
-  const dpr = window.devicePixelRatio || 1;
-  ctx.strokeStyle = "rgba(255,255,255,0.16)"; ctx.fillStyle = "#9aa3ad"; ctx.font = `${10 * dpr}px sans-serif`; ctx.lineWidth = 1;
-  const X = x => v.ox + (x - xr[0]) / (xr[1] - xr[0]) * v.nx * v.s, Y = y => v.oy + v.ny * v.s - (y - yr[0]) / (yr[1] - yr[0]) * v.ny * v.s;
-  const nice = (lo, hi) => { if (step) return step; const r = (hi - lo) / 6, p = Math.pow(10, Math.floor(Math.log10(r))); return [1, 2, 5, 10].map(k => k * p).find(k => k >= r); };
-  const sx = nice(...xr), sy = nice(...yr);
-  for (let x = Math.ceil(xr[0] / sx) * sx; x <= xr[1]; x += sx) { ctx.beginPath(); ctx.moveTo(X(x), Y(yr[0])); ctx.lineTo(X(x), Y(yr[1])); ctx.stroke(); ctx.fillText(+x.toFixed(6) + "", X(x) - 6, v.oy + v.ny * v.s + 12 * dpr); }
-  for (let y = Math.ceil(yr[0] / sy) * sy; y <= yr[1]; y += sy) { ctx.beginPath(); ctx.moveTo(X(xr[0]), Y(y)); ctx.lineTo(X(xr[1]), Y(y)); ctx.stroke(); ctx.fillText(+y.toFixed(6) + "", 2, Y(y) + 3); }
-  ctx.fillStyle = "#c9d4e0"; ctx.fillText(xl, v.ox + v.nx * v.s - ctx.measureText(xl).width, v.oy + v.ny * v.s + 24 * dpr);
-  ctx.save(); ctx.translate(10 * dpr, v.oy + 10); ctx.fillText(yl, 0, 0); ctx.restore();
+  const d = dprf(), A = v.area, Wd = v.nx * v.s, Hd = v.ny * v.s;
+  const X = x => v.ox + (x - xr[0]) / (xr[1] - xr[0]) * Wd, Y = y => v.oy + Hd - (y - yr[0]) / (yr[1] - yr[0]) * Hd;
+  const ix = c => xr[0] + (c - v.ox) / Wd * (xr[1] - xr[0]), iy = c => yr[0] + (v.oy + Hd - c) / Hd * (yr[1] - yr[0]);
+  const vx = [Math.max(xr[0], ix(A.x0)), Math.min(xr[1], ix(A.x1))], vy = [Math.max(yr[0], iy(A.y1)), Math.min(yr[1], iy(A.y0))];
+  const nice = (lo, hi) => { if (step && v.z <= 1.001) return step; const r = (hi - lo) / 6 || 1, p = Math.pow(10, Math.floor(Math.log10(r))); return [1, 2, 5, 10].map(k => k * p).find(k => k >= r); };
+  const sx = nice(...vx), sy = nice(...vy), xs = [], ys = [];
+  for (let i = Math.ceil(vx[0] / sx); i * sx <= vx[1] + 1e-9 * sx; i++) xs.push(i * sx);
+  for (let i = Math.ceil(vy[0] / sy); i * sy <= vy[1] + 1e-9 * sy; i++) ys.push(i * sy);
+  ctx.strokeStyle = "rgba(255,255,255,0.16)"; ctx.lineWidth = 1;
+  ctx.save(); clipArea(ctx, A);
+  for (const x of xs) { ctx.beginPath(); ctx.moveTo(X(x), Y(vy[0])); ctx.lineTo(X(x), Y(vy[1])); ctx.stroke(); }
+  for (const y of ys) { ctx.beginPath(); ctx.moveTo(X(vx[0]), Y(y)); ctx.lineTo(X(vx[1]), Y(y)); ctx.stroke(); }
+  ctx.restore();
+  const yb = Math.min(A.y1, v.oy + Hd), lab = x => String(+x.toFixed(6));
+  ctx.fillStyle = "#9aa3ad"; ctx.font = `${10 * d}px sans-serif`;
+  for (const x of xs) ctx.fillText(lab(x), X(x) - 6, yb + 12 * d);
+  for (const y of ys) ctx.fillText(lab(y), 2, Y(y) + 3);
+  ctx.fillStyle = "#c9d4e0"; ctx.fillText(xl, Math.min(A.x1, v.ox + Wd) - ctx.measureText(xl).width, yb + 24 * d);
+  ctx.save(); ctx.translate(10 * d, Math.max(A.y0, v.oy) + 10); ctx.fillText(yl, 0, 0); ctx.restore();
 }
 
 const cutView = {
   schedule: debounce(() => cutView.draw(), 60),
-  extentCache: new Map(),
+  extentCache: new Map(), zoom: newZoom(), g: null,
+  rerender() { if (!this.g) return; this.view = renderGrid($("cCut"), this.g, this.zoom, CS.cut); this.view.L = this.g.L; },
   extentFor(p) { return this.extentCache.get(p) || 0; },
   collect(p) {
     const Mi = p.basis.Mi, pts = [], mode = ui.chan();
@@ -819,7 +920,7 @@ const cutView = {
     const c = $("cCut"), p = planes.activePlane();
     if ($("pCut").classList.contains("hidden")) return;
     if (!p || !ST.pos || !ST.pos.UB) {
-      const { w, h } = fitCanvas(c), ctx = c.getContext("2d"); ctx.fillStyle = "#000"; ctx.fillRect(0, 0, w, h);
+      const { w, h } = fitCanvas(c), ctx = c.getContext("2d"); ctx.fillStyle = "#000"; ctx.fillRect(0, 0, w, h); this.g = null;
       ctx.fillStyle = "#888"; ctx.font = "12px sans-serif"; ctx.fillText(ST.pos && !ST.pos.UB ? "no UB: planes need a crystal" : "add a plane (sidebar: Planes)", 10, 20); return;
     }
     const pts = this.collect(p), n = pts.length / 3;
@@ -837,8 +938,9 @@ const cutView = {
       const j = y * R + x, v = pts[i + 2]; sum[j] += v; cnt[j]++; if (v > mx[j]) mx[j] = v; last[j] = v;
     }
     const lab = ["h", "k", "l"], name = a => { const nz = a.map((x, i) => x ? i : -1).filter(i => i >= 0); return nz.length === 1 && a[nz[0]] === 1 ? lab[nz[0]] : `(${a.join(" ")})`; };
-    this.view = renderGrid(c, sum, cnt, mx, last, R, R, "mean", (ctx, v) => axesOverlay(ctx, v, [-L, L], [-L, L], `a along ${name(p.u)}`, `b along ${name(p.v)}`, L > 6 ? 0 : 1));
-    this.view.L = L;
+    this.g = { sum, cnt, mx, last, nx: R, ny: R, comb: "mean", L,
+      overlay: (ctx, v) => axesOverlay(ctx, v, [-L, L], [-L, L], `a along ${name(p.u)}`, `b along ${name(p.v)}`, L > 6 ? 0 : 1) };
+    this.rerender();
     $("fCut").textContent = `${n} points within ±${p.t} of c = ${fmt(p.c)} along (${p.w.join(" ")})`;
     $("cutName").textContent = ` ${p.name}, c = ${fmt(p.c)}`;
   },
@@ -856,7 +958,8 @@ $("cutFit").addEventListener("click", () => cutView.fit());
 
 const angView = {
   schedule: debounce(() => angView.draw(), 80),
-  forget: 0,
+  forget: 0, zoom: newZoom(), g: null,
+  rerender() { if (!this.g) return; this.view = renderGrid($("cAng"), this.g, this.zoom, CS.ang); this.view.ext = this.g.ext; },
   draw() {
     if ($("pAng").classList.contains("hidden")) return;
     const mode = $("aMode").value, comb = $("aComb").value, R = +$("aRes").value, chm = ui.chan();
@@ -865,14 +968,16 @@ const angView = {
       if (mode === "gd") return [g.gam[i], g.del[i]];
       if (mode === "cake") return [g.tth[i], g.az[i]];
       if (mode === "q") return [g.q[i], g.az[i]];
+      if (mode === "gdpolar") { const r = 90 - g.del[i], a = g.gam[i] * Math.PI / 180; return [r * Math.sin(a), r * Math.cos(a)]; }
       const r = g.tth[i], a = g.az[i] * Math.PI / 180; return [r * Math.sin(a), r * Math.cos(a)];
     };
     let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
     for (const s of srcs) for (let i = 0; i < s.h * s.w; i++) {
       const [x, y] = xy(s.grid, i); if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
     }
-    if (!isFinite(x0)) { const { w, h } = fitCanvas($("cAng")), ctx = $("cAng").getContext("2d"); ctx.fillStyle = "#000"; ctx.fillRect(0, 0, w, h); return; }
+    if (!isFinite(x0)) { const { w, h } = fitCanvas($("cAng")), ctx = $("cAng").getContext("2d"); ctx.fillStyle = "#000"; ctx.fillRect(0, 0, w, h); this.g = null; return; }
     if (mode === "polar") { const m = Math.max(-x0, x1, -y0, y1); x0 = y0 = -m; x1 = y1 = m; }
+    if (mode === "gdpolar") { const m = Math.max(90, -x0, x1, -y0, y1); x0 = y0 = -m; x1 = y1 = m; }   // always the whole hemisphere
     const px = (x1 - x0) * 0.03 + 1e-6, py = (y1 - y0) * 0.03 + 1e-6; x0 -= px; x1 += px; y0 -= py; y1 += py;
     const ar = (y1 - y0) / (x1 - x0), nx = R, ny = Math.max(20, Math.min(4 * R, Math.round(R * ar)));
     const sum = new Float32Array(nx * ny), cnt = new Uint32Array(nx * ny), mx = new Float32Array(nx * ny).fill(-Infinity), last = new Float32Array(nx * ny);
@@ -893,19 +998,39 @@ const angView = {
         }
       }
     }
-    const labels = { gd: ["γ (deg)", "δ (deg)"], cake: ["2θ (deg)", "azimuth (deg)"], q: ["|q| (1/Å)", "azimuth (deg)"], polar: ["2θ sin(az)", "2θ cos(az)"] }[mode];
-    this.view = renderGrid($("cAng"), sum, cnt, mx, last, nx, ny, comb, (ctx, v) => {
+    const labels = { gd: ["γ (deg)", "δ (deg)"], cake: ["2θ (deg)", "azimuth (deg)"], q: ["|q| (1/Å)", "azimuth (deg)"], polar: ["2θ sin(az)", "2θ cos(az)"], gdpolar: ["", ""] }[mode];
+    this.g = { sum, cnt, mx, last, nx, ny, comb, ext: [x0, x1, y0, y1], overlay: (ctx, v) => {
+      if (mode === "gdpolar") {
+        const dpr = window.devicePixelRatio || 1, k = v.nx * v.s / (x1 - x0);
+        const cx = v.ox + (0 - x0) * k, cy = v.oy + v.ny * v.s - (0 - y0) * k;
+        ctx.save(); clipArea(ctx, v.area);
+        ctx.strokeStyle = "rgba(255,255,255,0.16)"; ctx.fillStyle = "#9aa3ad"; ctx.font = `${10 * dpr}px sans-serif`; ctx.lineWidth = 1;
+        const zoomed = v.z > 3, dstep = zoomed ? 5 : 15;
+        for (let d = -90; d < 90; d += dstep) { const r = 90 - d; if (r > x1) continue;
+          ctx.strokeStyle = d === 0 ? "rgba(255,255,255,0.4)" : "rgba(255,255,255,0.16)";
+          ctx.beginPath(); ctx.arc(cx, cy, r * k, 0, 2 * Math.PI); ctx.stroke(); ctx.fillText(`δ ${d}°`, cx + 3, cy - r * k - 2); }
+        ctx.strokeStyle = "rgba(255,255,255,0.16)";
+        const gstep = zoomed ? 10 : 30;
+        for (let g = -180 + gstep; g <= 180; g += gstep) { const t = g * Math.PI / 180, R = Math.min(90, x1) * k;
+          ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.sin(t) * R, cy - Math.cos(t) * R); ctx.stroke();
+          ctx.fillText(`γ ${g}°`, cx + Math.sin(t) * (R + 4) - 12, cy - Math.cos(t) * (R + 4) + 4); }
+        ctx.restore(); ctx.fillStyle = "#9aa3ad";
+        ctx.fillText("δ = 0 outer circle, 90 centre; γ around, 0 = beam at the top", v.area.x0 + 4, v.area.y1 + 14 * dpr);
+        return;
+      }
       if (mode !== "polar") { axesOverlay(ctx, v, [x0, x1], [y0, y1], labels[0], labels[1]); return; }
       const dpr = window.devicePixelRatio || 1, cx = v.ox + (0 - x0) / (x1 - x0) * v.nx * v.s, cy = v.oy + v.ny * v.s - (0 - y0) / (y1 - y0) * v.ny * v.s;
       const k = v.nx * v.s / (x1 - x0);
+      ctx.save(); clipArea(ctx, v.area);
       ctx.strokeStyle = "rgba(255,255,255,0.16)"; ctx.fillStyle = "#9aa3ad"; ctx.font = `${10 * dpr}px sans-serif`;
       const step = x1 > 60 ? 20 : x1 > 25 ? 10 : x1 > 10 ? 5 : 1;
       for (let r = step; r <= x1; r += step) { ctx.beginPath(); ctx.arc(cx, cy, r * k, 0, 2 * Math.PI); ctx.stroke(); ctx.fillText(r + "°", cx + 3, cy - r * k - 2); }
       for (let a = 0; a < 360; a += 30) { const t = a * Math.PI / 180; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.sin(t) * x1 * k, cy - Math.cos(t) * x1 * k); ctx.stroke(); }
-      ctx.fillText("az 0 = up, 90 = lab x+", v.ox + 4, v.oy + 12 * dpr);
-    });
-    this.view.ext = [x0, x1, y0, y1];
-    $("angName").textContent = ` ${{ gd: "γ/δ", polar: "polar", cake: "cake", q: "|q|/az" }[mode]}, ${srcs.length} patch(es)`;
+      ctx.restore(); ctx.fillStyle = "#9aa3ad";
+      ctx.fillText("az 0 = up, 90 = lab x+", v.area.x0 + 4, v.area.y0 + 12 * dpr);
+    } };
+    this.rerender();
+    $("angName").textContent = ` ${{ gd: "γ/δ", gdpolar: "γ/δ polar", polar: "polar", cake: "cake", q: "|q|/az" }[mode]}, ${srcs.length} patch(es)`;
   },
 };
 $("cAng").addEventListener("mousemove", ev => {
@@ -914,35 +1039,115 @@ $("cAng").addEventListener("mousemove", ev => {
   const x = ((ev.clientX - r.left) * dpr - v.ox) / v.s, y = v.ny - ((ev.clientY - r.top) * dpr - v.oy) / v.s;
   if (x < 0 || y < 0 || x >= v.nx || y >= v.ny) return;
   const [x0, x1, y0, y1] = v.ext, X = x0 + x / v.nx * (x1 - x0), Y = y0 + y / v.ny * (y1 - y0), mode = $("aMode").value;
-  const txt = mode === "polar" ? `2θ ${fmt(Math.hypot(X, Y))}°  az ${fmt(Math.atan2(X, Y) * 180 / Math.PI, 1)}°` : `${fmt(X)}  ${fmt(Y)}`;
+  const txt = mode === "polar" ? `2θ ${fmt(Math.hypot(X, Y))}°  az ${fmt(Math.atan2(X, Y) * 180 / Math.PI, 1)}°`
+    : mode === "gdpolar" ? `γ ${fmt(Math.atan2(X, Y) * 180 / Math.PI)}°  δ ${fmt(90 - Math.hypot(X, Y))}°` : `${fmt(X)}  ${fmt(Y)}`;
   $("fAng").textContent = `${txt}   I ${fmtg(v.val[Math.floor(y) * v.nx + Math.floor(x)])}`;
 });
 $("angReset").addEventListener("click", () => { angView.forget = ST.nextPatch - 1; angView.draw(); });
 
 // ============================================================================ trace and history (line plots)
-function linePlot(canvas, series, xl, yl) {
+// y range of a line plot: auto (fit the visible data, every update), grow
+// (only widens), hold (frozen), manual; log y. zoom = the user's view
+// (wheel, drag, shift-drag box), kept until double-click or ↺.
+class LineCtl { constructor() { this.mode = "auto"; this.cur = null; this.man = [0, 1]; this.zoom = null; this.log = false; this.win = 0; this.view = null; this.box = null; } }
+function linePlot(canvas, series, xl, yl, ctl) {
+  ctl = ctl || new LineCtl();
   const { w, h, dpr } = fitCanvas(canvas), ctx = canvas.getContext("2d");
   ctx.fillStyle = "#0d0f12"; ctx.fillRect(0, 0, w, h);
-  const pts = series.flatMap(s => s.x.map((x, i) => [x, s.y[i]])).filter(p => isFinite(p[0]) && isFinite(p[1]));
-  if (!pts.length) { ctx.fillStyle = "#888"; ctx.font = `${11 * dpr}px sans-serif`; ctx.fillText("no data", 10, 20); return; }
-  let x0 = Math.min(...pts.map(p => p[0])), x1 = Math.max(...pts.map(p => p[0])), y0 = Math.min(...pts.map(p => p[1])), y1 = Math.max(...pts.map(p => p[1]));
-  if (x1 === x0) { x0 -= 1; x1 += 1; } if (y1 === y0) { y0 -= 1; y1 += 1; }
-  const py = (y1 - y0) * 0.06; y0 -= py; y1 += py;
-  const m = { l: 54 * dpr, r: 8 * dpr, t: 8 * dpr, b: 20 * dpr };
+  const ty = ctl.log ? (y => y > 0 ? Math.log10(y) : NaN) : (y => y);
+  const S = series.map(s => ({ ...s, t: s.y.map(ty) }));
+  let x0 = Infinity, x1 = -Infinity;
+  for (const s of S) s.x.forEach((x, i) => { if (isFinite(x) && isFinite(s.t[i])) { if (x < x0) x0 = x; if (x > x1) x1 = x; } });
+  if (!isFinite(x0)) { ctx.fillStyle = "#888"; ctx.font = `${11 * dpr}px sans-serif`; ctx.fillText(ctl.log ? "no positive data (log y)" : "no data", 10, 20); ctl.view = null; return; }
+  if (ctl.zoom) [x0, x1] = ctl.zoom.x;
+  if (x1 === x0) { x0 -= 1; x1 += 1; }
+  let d0 = Infinity, d1 = -Infinity;   // data range within the visible x
+  for (const s of S) s.x.forEach((x, i) => { const t = s.t[i]; if (x >= x0 && x <= x1 && isFinite(t)) { if (t < d0) d0 = t; if (t > d1) d1 = t; } });
+  if (!isFinite(d0)) { d0 = 0; d1 = 1; }
+  let y0, y1;
+  if (ctl.zoom) [y0, y1] = ctl.zoom.y;
+  else {
+    let r = [d0, d1], c = ctl.cur;
+    if (ctl.mode === "manual") r = ctl.man.map(ty);
+    else if (ctl.mode === "hold" && c) r = c;
+    else if (ctl.mode === "grow" && c) r = [Math.min(c[0], d0), Math.max(c[1], d1)];
+    if (!r.every(isFinite) || r[1] < r[0]) r = [d0, d1];
+    ctl.cur = r.slice(); [y0, y1] = r;
+    if (y1 === y0) { y0 -= 1; y1 += 1; }
+    if (ctl.mode !== "manual") { const p = (y1 - y0) * 0.06; y0 -= p; y1 += p; }
+  }
+  const m = { l: 54 * dpr, r: 8 * dpr, t: 8 * dpr, b: 20 * dpr }, A = { x0: m.l, y0: m.t, x1: w - m.r, y1: h - m.b };
   const X = x => m.l + (x - x0) / (x1 - x0) * (w - m.l - m.r), Y = y => h - m.b - (y - y0) / (y1 - y0) * (h - m.t - m.b);
+  ctl.view = { x0, x1, y0, y1, m, w, h };
   ctx.strokeStyle = "rgba(255,255,255,0.12)"; ctx.fillStyle = "#9aa3ad"; ctx.font = `${10 * dpr}px sans-serif`;
   const nice = (lo, hi) => { const r = (hi - lo) / 5, p = Math.pow(10, Math.floor(Math.log10(r))); return [1, 2, 5, 10].map(k => k * p).find(k => k >= r); };
-  for (let x = Math.ceil(x0 / nice(x0, x1)) * nice(x0, x1); x <= x1; x += nice(x0, x1)) { ctx.beginPath(); ctx.moveTo(X(x), m.t); ctx.lineTo(X(x), h - m.b); ctx.stroke(); ctx.fillText(fmtg(x), X(x) - 8, h - 6 * dpr); }
-  for (let y = Math.ceil(y0 / nice(y0, y1)) * nice(y0, y1); y <= y1; y += nice(y0, y1)) { ctx.beginPath(); ctx.moveTo(m.l, Y(y)); ctx.lineTo(w - m.r, Y(y)); ctx.stroke(); ctx.fillText(fmtg(y), 2, Y(y) + 3); }
-  for (const s of series) {
+  const sx = nice(x0, x1), sy = nice(y0, y1);
+  for (let i = Math.ceil(x0 / sx); i * sx <= x1; i++) { const x = i * sx; ctx.beginPath(); ctx.moveTo(X(x), m.t); ctx.lineTo(X(x), h - m.b); ctx.stroke(); ctx.fillText(fmtg(x), X(x) - 8, h - 6 * dpr); }
+  for (let i = Math.ceil(y0 / sy); i * sy <= y1; i++) { const y = i * sy; ctx.beginPath(); ctx.moveTo(m.l, Y(y)); ctx.lineTo(w - m.r, Y(y)); ctx.stroke(); ctx.fillText(fmtg(ctl.log ? Math.pow(10, y) : y), 2, Y(y) + 3); }
+  ctx.save(); clipArea(ctx, A);
+  for (const s of S) {
     ctx.strokeStyle = s.color; ctx.fillStyle = s.color; ctx.lineWidth = 1.2 * dpr;
-    if (s.line) { ctx.beginPath(); let first = true; s.x.forEach((x, i) => { if (!isFinite(x) || !isFinite(s.y[i])) return; first ? ctx.moveTo(X(x), Y(s.y[i])) : ctx.lineTo(X(x), Y(s.y[i])); first = false; }); ctx.stroke(); }
+    if (s.line) { ctx.beginPath(); let first = true; s.x.forEach((x, i) => { if (!isFinite(x) || !isFinite(s.t[i])) { first = true; return; } first ? ctx.moveTo(X(x), Y(s.t[i])) : ctx.lineTo(X(x), Y(s.t[i])); first = false; }); ctx.stroke(); }
     const r = (s.r || 1.6) * dpr;
-    s.x.forEach((x, i) => { if (isFinite(x) && isFinite(s.y[i])) ctx.fillRect(X(x) - r / 2, Y(s.y[i]) - r / 2, r, r); });
+    s.x.forEach((x, i) => { if (isFinite(x) && isFinite(s.t[i])) ctx.fillRect(X(x) - r / 2, Y(s.t[i]) - r / 2, r, r); });
   }
-  ctx.fillStyle = "#c9d4e0"; ctx.fillText(xl, w - m.r - ctx.measureText(xl).width, h - m.b - 4); ctx.fillText(yl, m.l + 4, m.t + 10 * dpr);
+  if (ctl.box) { const b = ctl.box; ctx.strokeStyle = "#fff"; ctx.setLineDash([4, 3]); ctx.strokeRect(Math.min(b.X0, b.X1), Math.min(b.Y0, b.Y1), Math.abs(b.X1 - b.X0), Math.abs(b.Y1 - b.Y0)); ctx.setLineDash([]); }
+  ctx.restore();
+  ctx.fillStyle = "#c9d4e0"; ctx.fillText(xl, w - m.r - ctx.measureText(xl).width, h - m.b - 4); ctx.fillText(yl + (ctl.log ? " (log)" : ""), m.l + 4, m.t + 10 * dpr);
+  if (ctl.zoom) { ctx.fillStyle = "rgba(255,255,255,0.55)"; const t = "zoomed (double-click: auto)"; ctx.fillText(t, w - m.r - ctx.measureText(t).width - 4, m.t + 10 * dpr); }
+}
+function attachLineZoom(canvas, ctl, redraw) {
+  const rd = throttleRAF(redraw); let drag = null;
+  const inv = (v, X, Y) => [v.x0 + (X - v.m.l) / (v.w - v.m.l - v.m.r) * (v.x1 - v.x0), v.y0 + (v.h - v.m.b - Y) / (v.h - v.m.t - v.m.b) * (v.y1 - v.y0)];
+  canvas.addEventListener("wheel", ev => {
+    const v = ctl.view; if (!v) return; ev.preventDefault();
+    const [X, Y] = canvasXY(canvas, ev), [xd, yd] = inv(v, X, Y), f = Math.exp(ev.deltaY * (ev.deltaMode ? 0.05 : 0.0015));
+    const z = ctl.zoom || { x: [v.x0, v.x1], y: [v.y0, v.y1] };
+    if (ev.shiftKey) z.y = [yd + (z.y[0] - yd) * f, yd + (z.y[1] - yd) * f]; else z.x = [xd + (z.x[0] - xd) * f, xd + (z.x[1] - xd) * f];
+    ctl.zoom = z; rd();
+  }, { passive: false });
+  canvas.addEventListener("mousedown", ev => {
+    const v = ctl.view; if (!v || ev.button !== 0) return; const [X, Y] = canvasXY(canvas, ev);
+    if (ev.shiftKey) { ctl.box = { X0: X, Y0: Y, X1: X, Y1: Y }; drag = { box: true }; return; }
+    drag = { X, Y, x: [v.x0, v.x1], y: [v.y0, v.y1], kx: (v.x1 - v.x0) / (v.w - v.m.l - v.m.r), ky: (v.y1 - v.y0) / (v.h - v.m.t - v.m.b) };
+    canvas.style.cursor = "grabbing";
+  });
+  window.addEventListener("mousemove", ev => {
+    if (!drag) return; const [X, Y] = canvasXY(canvas, ev);
+    if (drag.box) { ctl.box.X1 = X; ctl.box.Y1 = Y; rd(); return; }
+    const dx = (X - drag.X) * drag.kx, dy = (Y - drag.Y) * drag.ky;
+    if (Math.abs(X - drag.X) + Math.abs(Y - drag.Y) < 2) return;
+    ctl.zoom = { x: [drag.x[0] - dx, drag.x[1] - dx], y: [drag.y[0] + dy, drag.y[1] + dy] }; rd();
+  });
+  window.addEventListener("mouseup", () => {
+    if (!drag) return; canvas.style.cursor = "";
+    if (drag.box && ctl.view) {
+      const b = ctl.box, v = ctl.view, [ax, ay] = inv(v, b.X0, b.Y0), [bx, by] = inv(v, b.X1, b.Y1);
+      if (Math.abs(b.X1 - b.X0) > 4 && Math.abs(b.Y1 - b.Y0) > 4) ctl.zoom = { x: [Math.min(ax, bx), Math.max(ax, bx)], y: [Math.min(ay, by), Math.max(ay, by)] };
+    }
+    ctl.box = null; drag = null; rd();
+  });
+  canvas.addEventListener("dblclick", () => { ctl.zoom = null; ctl.cur = null; rd(); });
+}
+function lineControls(paneId, ctl, redraw, windows) {
+  const el = addCtl(paneId, (windows ? `<select class="win" title="x: everything, or a scrolling window of the latest points">${windows.map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select>` : "") +
+    `<select class="ym" title="y range: auto = fit the visible data, every update; grow = only widens; hold = frozen; manual">${["auto", "grow", "hold", "manual"].map(o => `<option>${o}</option>`).join("")}</select>` +
+    `<input class="s lo" type="number" step="any" title="y min"><input class="s hi" type="number" step="any" title="y max">` +
+    `<label class="small"><input type="checkbox" class="lg"> log</label><button class="re" title="autoscale now (clears zoom, restarts grow / hold)">↺</button>`);
+  const q = c => el.querySelector(c), ym = q(".ym"), lo = q(".lo"), hi = q(".hi");
+  const sync = () => { const m = ctl.mode === "manual"; lo.style.display = hi.style.display = m ? "" : "none"; };
+  if (windows) q(".win").onchange = ev => { ctl.win = +ev.target.value; ctl.zoom = null; ctl.cur = null; redraw(); };
+  ym.onchange = () => {
+    if (ym.value === "manual" && ctl.cur) { const r = ctl.cur.map(y => ctl.log ? Math.pow(10, y) : y); ctl.man = r; lo.value = +r[0].toPrecision(4); hi.value = +r[1].toPrecision(4); }
+    ctl.mode = ym.value; ctl.zoom = null; sync(); redraw();
+  };
+  lo.onchange = hi.onchange = () => { ctl.man = [+lo.value, +hi.value]; redraw(); };
+  q(".lg").onchange = ev => { ctl.log = ev.target.checked; ctl.zoom = null; ctl.cur = null; redraw(); };
+  q(".re").onclick = () => { ctl.zoom = null; ctl.cur = null; if (ctl.mode === "manual") { ctl.mode = "hold"; ym.value = "hold"; sync(); } redraw(); };
+  sync();
 }
 const trace = {
+  ctl: new LineCtl(),
   async poll() {
     if ($("pTr").classList.contains("hidden")) return;
     const r = await getJSON(`/api/trace?since=${ST.traceSince}`);
@@ -950,16 +1155,17 @@ const trace = {
     this.draw();
   },
   draw() {
-    const roi = $("trRoi").value; if (!roi) { linePlot($("cTr"), [], "", ""); return; }
+    const roi = $("trRoi").value; if (!roi) { linePlot($("cTr"), [], "", "", this.ctl); return; }
     const n = +$("trAvg").value || 1, groups = { on: [], off: [], na: [] };
-    for (const r of ST.trace) groups[r.laser === true ? "on" : r.laser === false ? "off" : "na"].push(r);
+    for (const r of (this.ctl.win ? ST.trace.slice(-this.ctl.win) : ST.trace)) groups[r.laser === true ? "on" : r.laser === false ? "off" : "na"].push(r);
     const avg = rows => { const x = [], y = []; for (let i = 0; i + n <= rows.length; i += n) { let s = 0; for (let j = 0; j < n; j++) s += rows[i + j][roi]; x.push(rows[i + n - 1].i); y.push(s / n); } return { x, y }; };
-    linePlot($("cTr"), [{ ...avg(groups.na), color: "#aaa" }, { ...avg(groups.off), color: "#4ea1ff" }, { ...avg(groups.on), color: "#ff6b6b" }], "frame", `${roi} sum`);
+    linePlot($("cTr"), [{ ...avg(groups.na), color: "#aaa" }, { ...avg(groups.off), color: "#4ea1ff" }, { ...avg(groups.on), color: "#ff6b6b" }], "frame", `${roi} sum`, this.ctl);
     const last = ST.trace[ST.trace.length - 1];
     $("fTr").textContent = last ? `${ST.trace.length} frames, last pulse_id ${last.pulse_id ?? "–"}, ${roi} = ${fmtg(last[roi])}` : "";
   },
 };
 const hist = {
+  ctl: new LineCtl(),
   async poll() {
     if ($("pHist").classList.contains("hidden")) return;
     ST.history = (await getJSON("/api/history")).rows; this.options(); this.draw();
@@ -976,13 +1182,15 @@ const hist = {
     }
   },
   draw() {
-    const xk = $("hX").value, yk = $("hY").value; if (!xk || !yk) { linePlot($("cHist"), [], "", ""); return; }
-    const rows = ST.history.slice().sort((a, b) => a[xk] - b[xk]), x = rows.map(r => r[xk]);
+    const xk = $("hX").value, yk = $("hY").value; if (!xk || !yk) { linePlot($("cHist"), [], "", "", this.ctl); return; }
+    let rows = ST.history.slice();
+    if (this.ctl.win) rows = rows.sort((a, b) => (a.t ?? a.pos) - (b.t ?? b.pos)).slice(-this.ctl.win);
+    rows.sort((a, b) => a[xk] - b[xk]); const x = rows.map(r => r[xk]);
     const s = $("hSplit").checked
       ? [{ x, y: rows.map(r => r[yk + ".on"]), color: "#ff6b6b", line: true }, { x, y: rows.map(r => r[yk + ".off"]), color: "#4ea1ff", line: true },
          { x, y: rows.map(r => r[yk + ".diff"]), color: "#ffd166", line: true }, { x, y: rows.map(r => r[yk + ".all"]), color: "#aaa", line: true }]
       : [{ x, y: rows.map(r => r[yk + ".all"]), color: "#ddd", line: true, r: 3 }];
-    linePlot($("cHist"), s, xk, `${yk} (mean per position)`);
+    linePlot($("cHist"), s, xk, `${yk} (mean per position)`, this.ctl);
     $("fHist").textContent = `${rows.length} positions` + ($("hSplit").checked ? "  (red on, blue off, yellow on−off, grey all)" : "");
   },
 };
@@ -1080,9 +1288,29 @@ for (const id of ["tRender"]) $(id).addEventListener("change", () => three.rebui
 for (const id of ["tLat", "tCell", "tLab", "tAx", "tEwald", "tLatN", "tLatTol"]) $(id).addEventListener("change", () => three.scaffold());
 for (const id of ["tOpa", "tPt", "pFocus"]) $(id).addEventListener("input", () => three.updateUniforms());
 const redrawAll = () => { det.draw(); refreshDerived(); trace.draw(); };
-for (const id of ["sChan", "sScale", "sCmap", "cDiv", "sRange", "iPlo", "iPhi", "iMin", "iMax"]) $(id).addEventListener("change", () => {
-  $("rAuto").style.display = $("sRange").value === "auto" ? "" : "none"; $("rMan").style.display = $("sRange").value === "manual" ? "" : "none"; redrawAll();
-});
+// colour ranges: a new channel, scale or percentile restarts every pane's range;
+// the sidebar's range mode and manual limits are applied to all panes
+const allCS = () => Object.values(CS);
+for (const id of ["sChan", "sScale", "iPlo", "iPhi"]) $(id).addEventListener("change", () => { allCS().forEach(c => c.reset()); redrawAll(); });
+for (const id of ["sCmap", "cDiv"]) $(id).addEventListener("change", redrawAll);
+const applyRangeMode = () => {
+  const mode = $("sRange").value;
+  $("rAuto").style.display = mode === "manual" ? "none" : ""; $("rMan").style.display = mode === "manual" ? "" : "none";
+  for (const c of allCS()) { c.mode = mode; c.cur = null; if (mode === "manual") c.man = [+$("iMin").value, +$("iMax").value]; c.ui && c.ui.sync(); }
+  redrawAll();
+};
+for (const id of ["sRange", "iMin", "iMax"]) $(id).addEventListener("change", applyRangeMode);
+const redrawDet = () => { det.draw(); three.updateUniforms(); };
+csControls("pDet", CS.det, redrawDet);
+csControls("pCut", CS.cut, () => cutView.rerender());
+csControls("pAng", CS.ang, () => angView.rerender());
+attachZoom($("cDet"), () => det.view, det.zoom, redrawDet, ev => !ev.shiftKey);
+attachZoom($("cCut"), () => cutView.view, cutView.zoom, () => cutView.rerender());
+attachZoom($("cAng"), () => angView.view, angView.zoom, () => angView.rerender());
+lineControls("pTr", trace.ctl, () => trace.draw(), [[0, "all frames"], [200, "last 200"], [1000, "last 1000"], [5000, "last 5000"]]);
+lineControls("pHist", hist.ctl, () => hist.draw(), [[0, "all positions"], [20, "last 20"], [50, "last 50"], [200, "last 200"]]);
+attachLineZoom($("cTr"), trace.ctl, () => trace.draw());
+attachLineZoom($("cHist"), hist.ctl, () => hist.draw());
 for (const id of ["aMode", "aComb", "aRes", "aStored", "aLive"]) $(id).addEventListener("change", () => angView.draw());
 for (const id of ["pRes", "pExt"]) $(id).addEventListener("change", () => { cutView.draw(); planes.update3d(); });
 for (const id of ["trRoi", "trAvg"]) $(id).addEventListener("change", () => trace.draw());
