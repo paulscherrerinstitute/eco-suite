@@ -69,11 +69,15 @@ table.kv td:last-child { text-align:right; }
     <div class="row"><button id="bReset" title="restart the mean images (also done when the diffractometer moves)">reset mean</button>
       <button id="bPause">pause</button>
       <label class="w">refresh</label><input id="iRate" class="s" type="number" value="2" min="0.2" max="20" step="0.5"><span class="small">Hz</span></div>
+    <div class="row" title="How much of the detector stream leaves the DAQ node: blocks of consecutive frames (filtered on the DAQ node) or everything"><label>stream</label><select id="sBlock">
+      <option value="1">1 frame</option><option value="10">10 frames</option><option value="100">100 frames</option><option value="1000">1000 frames</option>
+      <option value="0">full stream</option></select>
+      <label class="w">every</label><input id="sInterval" class="s" type="number" value="1" min="0" step="0.5"><span class="small">s</span></div>
   </details>
 
   <details open><summary>Display</summary>
     <div class="row"><label>channel</label><select id="sChan">
-      <option value="0">last frame</option><option value="1" selected>mean (this position)</option>
+      <option value="0">last frame / block</option><option value="1" selected>mean (this position)</option>
       <option value="2">laser on</option><option value="3">laser off</option>
       <option value="4">on − off</option><option value="5">(on − off) / off</option></select></div>
     <div class="row"><label>scale</label><select id="sScale"><option value="0">linear</option><option value="1">sqrt</option>
@@ -1248,6 +1252,13 @@ async function roiSync(msg) {
   try { const r = await post("/api/roi_sync", msg); if (r.error) alert(r.error); } catch (e) { alert(e); }
   pollState();
 }
+async function setBlock() {
+  const block = +$("sBlock").value, interval = +$("sInterval").value;
+  if (block === 0 && !confirm("Take the full stream from the DAQ node? Every frame (~3 MB each at 50-100 Hz for 1.5M) is sent; over an ssh tunnel the DAQ node queues what does not get through.")) { pollState(); return; }
+  await post("/api/config", { block, interval }); pollState();
+}
+$("sBlock").onchange = setBlock;
+$("sInterval").onchange = setBlock;
 $("roiToEco").onclick = () => roiSync({ direction: "to_eco" });
 $("roiFromEco").onclick = () => roiSync({ direction: "from_eco" });
 $("roiAuto").onchange = ev => roiSync({ auto: ev.target.checked });
@@ -1260,8 +1271,14 @@ async function pollState() {
   const st = s.status;
   $("sdot").className = "dot " + (st.state === "receiving" ? "ok" : st.state === "polling" ? "warn" : "bad");
   $("sline").textContent = `${st.state} ${st.rate.toFixed(1)} Hz`;
+  if (document.activeElement !== $("sBlock") && st.block !== undefined) $("sBlock").value = String(st.block);
+  if (document.activeElement !== $("sInterval") && st.interval !== undefined) $("sInterval").value = st.interval;
+  $("sInterval").disabled = !st.block;
   const pos = s.position, a = pos.angles || {};
-  const rows = [["stream", st.address || "–"], ["received / processed", `${st.received} / ${st.processed}` + (st.dropped ? ` (${st.dropped} dropped)` : "")],
+  const mode = !st.block ? "full stream" : `${st.block} frames every ${st.interval} s` +
+    ` (${st.blocks} blocks` + (st.missed ? `, ${st.missed} missed` : "") + ")";
+  const rows = [["stream", st.address || "–"], ["taken", mode],
+    ["detector rate", st.frame_rate ? st.frame_rate.toFixed(1) + " Hz" : "–"], ["received / processed", `${st.received} / ${st.processed}` + (st.dropped ? ` (${st.dropped} dropped)` : "")],
     ["frames all / on / off", `${s.n.all} / ${s.n.on} / ${s.n.off}`], ["position #", pos.id], ["energy eV", fmt(pos.energy, 1)],
     ...["mu", "eta", "chi", "phi", "delta", "gamma"].map(k => [k, fmt(a[k], 3)]),
     ...Object.entries(pos.params || {}).map(([k, v]) => [k, typeof v === "number" ? fmtg(v) : String(v)]),

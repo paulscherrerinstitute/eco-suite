@@ -13,14 +13,15 @@ Everything the page and eco need goes over HTTP on 127.0.0.1 (or ``--host``):
 GET  /                     the page
 GET  /api/state            JSON: status, position (angles, energy, k, matrices,
                            UB, params), detector geometry, ROIs, counts, versions
-GET  /api/frame            binary float32 [4, h, w]: last frame, mean, laser
+GET  /api/frame            binary float32 [4, h, w]: last frame (block mean in
+                           block mode), mean, laser
                            on, laser off (binned; NaN = no data); X-Meta header
 GET  /api/trace?since=i    per-frame ROI sums since index i
 GET  /api/history          one record per diffractometer position: params,
                            angles, frames, ROI means (all / on / off)
 POST /api/position         {angles, energy, k, D, S, UB, params, crystal, ...}
                            from eco (``JFView``); a change starts a new position
-POST /api/config           {geometry, rois, laser_key, bin, address}
+POST /api/config           {geometry, rois, laser_key, bin, address, block, interval}
 POST /api/roi              {name, x1, x2, y1, y2}  /  {name, remove: true}
 POST /api/reset            {what: "accumulation" | "history" | "trace" | "all"}
 POST /api/acquire          {n, timeout}: waits for n new frames, returns their
@@ -118,16 +119,24 @@ class Accumulator:
             self.counts = {}
             self.n = {"all": 0, "on": 0, "off": 0}
             self.last = None
+            self._block, self._bs, self._bc = None, None, None
             self.version = getattr(self, "version", 0) + 1
 
-    def add(self, img, laser, b):
+    def add(self, img, laser, b, block=None):
+        """``block``: the frame's block (first frame number) in block mode;
+        "last" is then the mean of the block so far, not one frame."""
         if self.binner is None or self.binner.shape != img.shape or self.binner.b != b:
             self.binner = Binner(img.shape, b)
             self.reset()
         s, c = self.binner(img)
         with self.lock:
+            if block is None or block != self._block:
+                self._block, self._bs, self._bc = block, s.copy(), c.copy()
+            else:
+                self._bs += s
+                self._bc += c
             with np.errstate(invalid="ignore", divide="ignore"):
-                self.last = np.where(c > 0, s / np.maximum(c, 1), np.nan).astype(np.float32)
+                self.last = np.where(self._bc > 0, self._bs / np.maximum(self._bc, 1), np.nan).astype(np.float32)
             keys = ["all"] + ([] if laser is None else ["on" if laser else "off"])
             for k in keys:
                 if k not in self.sums:
@@ -183,13 +192,18 @@ class RoiStats:
 
 
 class JFViewServer:
+    MAX_QUEUE = 250
     def __init__(self, address=None, host="127.0.0.1", port=0, bin=None, geometry=None, rois=None,
-                 laser=default_laser, title="jfview", max_trace=20000, max_display_px=300_000):
+                 laser=default_laser, title="jfview", max_trace=20000, max_display_px=300_000,
+                 block=10, interval=1.0):
         live = _load_live()
         self._live = live
         self.address = address
         self.host, self.port = host, port
         self.bin = bin  # None: chosen from the frame size
+        # stream use: blocks of ``block`` consecutive frames every ``interval``
+        # s (0: full stream), see jungfrau_live.JFStreamReceiver
+        self.block, self.interval = int(block), float(interval)
         self.max_display_px = max_display_px
         self.geometry = (geometry if isinstance(geometry, dict) else
                          (geometry.to_dict() if geometry is not None else live.DetectorGeometry().to_dict()))
@@ -211,7 +225,9 @@ class JFViewServer:
         self._trace_index = 0
         self._acquisitions = []
         self._lock = threading.RLock()
-        self._queue = queue.Queue(maxsize=8)
+        # frames waiting for the worker: room for a whole block (the block
+        # mean needs all of it), at most MAX_QUEUE (~3 MB each for 1.5M)
+        self._queue = queue.Queue()
         self._stop = threading.Event()
         self.n_processed = 0
         self.n_dropped = 0
@@ -259,15 +275,16 @@ class JFViewServer:
         if self.receiver is not None:
             self.receiver.stop()
         self.address = address
-        self.receiver = self._live.JFStreamReceiver(address, buffer_size=4, processor=self.processor)
+        self.receiver = self._live.JFStreamReceiver(address, buffer_size=4, processor=self.processor,
+                                                    block=self.block, interval=self.interval)
         self.receiver.listeners.append(self._on_frame)
         self.receiver.start()
 
     def _on_frame(self, metadata, raw):
-        try:
-            self._queue.put_nowait((metadata, raw))
-        except queue.Full:  # the worker is behind: drop, the display only needs the latest
-            self.n_dropped += 1
+        if self._queue.qsize() >= max(8, min(2 * self.block, self.MAX_QUEUE)):
+            self.n_dropped += 1  # the worker is behind: drop, the display only needs the latest
+            return
+        self._queue.put_nowait((metadata, raw))
 
     # frame work
     def _work(self):
@@ -294,7 +311,7 @@ class JFViewServer:
         laser = self.laser(metadata)
         self.full_shape = img.shape
         b = self.bin or self._auto_bin(img.shape)
-        self.acc.add(img, laser, b)
+        self.acc.add(img, laser, b, metadata.get("block"))
         with self._lock:
             names = list(self.rois)
             vals = np.array([self.rois[n].sum(img) for n in names]) if names else np.zeros(0)
@@ -364,6 +381,14 @@ class JFViewServer:
                 self.planes = msg["planes"]
             if msg.get("bin"):
                 self.bin = int(msg["bin"])
+            if msg.get("block") is not None or msg.get("interval") is not None:
+                block = self.block if msg.get("block") is None else int(msg["block"])
+                interval = self.interval if msg.get("interval") is None else float(msg["interval"])
+                if block < 0 or (block and block != 10 ** (len(str(block)) - 1)) or interval < 0:
+                    raise ValueError(f"block must be 0 or a power of ten, interval >= 0: {block}, {interval}")
+                if self.receiver is not None:
+                    self.receiver.set_block(block, interval)  # validates
+                self.block, self.interval = block, interval
             if msg.get("laser_key"):
                 key = msg["laser_key"]
                 self.laser = lambda md, key=key: (None if md.get(key) is None else bool(md.get(key)))
@@ -487,6 +512,11 @@ class JFViewServer:
                     "processed": self.n_processed,
                     "dropped": self.n_dropped,
                     "handler": bool(self.processor.handler),
+                    "block": self.block,
+                    "interval": self.interval,
+                    "blocks": r.n_blocks if r else 0,
+                    "missed": r.n_missed if r else 0,
+                    "frame_rate": r.frame_rate if r else None,
                 },
                 "position": self.position,
                 "position_version": self.position_version,
@@ -637,13 +667,16 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=0)
     p.add_argument("--bin", type=int, default=None)
+    p.add_argument("--block", type=int, default=10,
+                   help="consecutive frames per block (1, 10, 100, 1000; 0: full stream)")
+    p.add_argument("--interval", type=float, default=1.0, help="seconds between blocks")
     p.add_argument("--config", help="JSON: geometry, rois, laser_key, title")
     p.add_argument("--parent-pid", type=int, default=None, help="exit when this process is gone")
     a = p.parse_args(argv)
     cfg = json.loads(a.config) if a.config else {}
     logging.basicConfig(level=logging.INFO, format="jfview %(levelname)s %(message)s")
     s = JFViewServer(a.address, a.host, a.port, a.bin, cfg.get("geometry"), cfg.get("rois"),
-                     title=cfg.get("title", "jfview"))
+                     title=cfg.get("title", "jfview"), block=a.block, interval=a.interval)
     if cfg.get("laser_key") or cfg.get("planes"):
         s.set_config({k: cfg[k] for k in ("laser_key", "planes") if cfg.get(k)})
     s.start()

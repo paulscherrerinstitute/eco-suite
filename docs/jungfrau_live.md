@@ -7,7 +7,8 @@ visualisation stream: ZMQ PUB, json metadata + raw image). Frames are
 converted to keV, with geometry and pixel mask, the way streamvis does it
 (`jungfrau_utils.JFDataHandler`). eco then adds ROIs and projections onto
 reciprocal-space coordinates from `recspace`. Subscribing next to streamvis
-does not disturb streamvis.
+does not disturb streamvis, and by default only blocks of 10 consecutive
+frames per second leave the DAQ node for `jf.live` (see *Stream load* below).
 
 ## Connecting
 
@@ -28,12 +29,13 @@ to find the missing ones: [jungfrau_streams](jungfrau_streams.md)):
   page (`jf.visulization_url`, `sf-daq-<daq>:<5000 + JF number>`). Where
   that file is not readable, the port is `9000 + JF number` on the same
   host (checked 2026-12-09: JF01, JF03, JF04 on `sf-daq-12:9001/9003/9004`,
-  all PUB). Any number of subscribers is fine; they do not count against
-  the browser-connection limit of the streamvis page.
-- **dap**: the DAP streamvis, fed by the DAP workers, which get every frame.
-  Its address is not in any repository readable from here (dap lives on
-  gitlab.psi.ch); once known: `jf.live.add_source("dap", "tcp://host:port")`,
-  then `jf.live.connect("dap")`.
+  all PUB). Subscribers do not count against the browser-connection limit
+  of the streamvis page, but each costs the DAQ node what it takes (below).
+- **dap**: the DAP streamvis cannot be subscribed: the DAP workers' PUB
+  sockets connect to the streamvis host, whose SUB binds (`sf-daq/dap`,
+  `worker.py`). DAP's results per frame (ROI sums, hits, ...) reach the bs
+  world as `<JF id>:<key>` channels when `enable_bsread` is set in its
+  settings. `add_source(name, address)` remains for any other stream.
 - Never `live_stream` from the buffer config: that is the full-rate PUSH
   socket feeding DAP, and a second consumer would take frames away from DAP.
 
@@ -42,7 +44,25 @@ to find the missing ones: [jungfrau_streams](jungfrau_streams.md)):
 Away from the beamline network, through an `ssh -D` SOCKS forward to a
 console (e.g. `DynamicForward 8787`), set `ECO_JF_SOCKS_PROXY=127.0.0.1:8787`
 before connecting; the receiver (and the jfview server process) then
-connect through it. A 1.5M stream at ~5 Hz is ~15 MB/s through the tunnel.
+connect through it. The tunnel carries ~15-30 MB/s, i.e. one 10-frame block
+of a 1.5M detector per 1-1.5 s.
+
+### Stream load: blocks of frames
+
+```python
+jf.live.connect()                  # default: 10 consecutive frames every 1 s
+jf.live.set_block(100, interval=5) # one 100-frame block every 5 s (applies at once)
+jf.live.set_block(0)               # the full stream (50-100 frames/s of ~3 MB)
+```
+
+Only the frames of a block leave the DAQ node (the subscription is a prefix of
+their frame numbers, filtered by sf-stream's PUB socket), so the default costs
+the DAQ node a fifth of a full subscriber at 50 Hz and builds no queue there.
+`frames(n)`/`image(n)`/`roi_values(n)` wait for n frames, so with the default
+`image(n=100)` takes ~10 s; `set_block(100)` gives one 100-frame average per
+interval. Use `block=0` only on the beamline network and only while needed:
+a subscriber that cannot keep up (a tunnel) makes sf-stream queue up to
+~1000 frames for it. Details: [jungfrau_streams](jungfrau_streams.md).
 The address, named sources, ROIs and geometry are stored in
 `eco_cnf_bernina/reference_values/jf_live_<JF id>.json`.
 

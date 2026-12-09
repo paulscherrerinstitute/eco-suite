@@ -69,6 +69,28 @@ def test_accumulator_splits_laser():
     assert a.frame() is None
 
 
+def test_accumulator_last_is_the_block_mean():
+    a = Accumulator()
+    for i in range(4):
+        a.add(np.full((4, 4), float(i)), laser=None, b=2, block=100)
+    arr, n, _ = a.frame()
+    assert arr[0, 0, 0] == pytest.approx(1.5)       # mean of block 100
+    a.add(np.full((4, 4), 10.0), laser=None, b=2, block=110)
+    assert a.frame()[0][0, 0, 0] == 10               # a new block starts over
+    a.add(np.full((4, 4), 20.0), laser=None, b=2)    # full stream: last frame
+    assert a.frame()[0][0, 0, 0] == 20
+
+
+def test_stream_block_setting(server):
+    st = server.state()["status"]
+    assert (st["block"], st["interval"]) == (10, 1.0)
+    server.set_config({"block": 100, "interval": 2})
+    st = server.state()["status"]
+    assert (st["block"], st["interval"]) == (100, 2.0)
+    with pytest.raises(ValueError):
+        server.set_config({"block": 30})
+
+
 def _pos(eta=10.0, **params):
     ub = rc.lattice_b(dict(a=5.431, b=5.431, c=5.431, alpha=90, beta=90, gamma=90))
     return position_message(dict(delta=20, eta=eta), 9000, ub, params)

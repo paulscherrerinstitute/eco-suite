@@ -38,33 +38,52 @@ ENERGY = 9000.0
 
 
 class FakeStream:
-    """PUB socket sending what sf-daq sends streamvis: json metadata + raw bytes."""
+    """What sf-stream sends streamvis: json metadata starting with
+    ``{"frame":N,`` + raw bytes, on a PUB socket (an XPUB here: it filters
+    the same way and also tells which subscriptions reached the sender)."""
 
-    def __init__(self, shape=(64, 96)):
+    def __init__(self, shape=(64, 96), dummies=True, pulse_step=1, frame0=5_000_000):
         self.ctx = zmq.Context()
-        self.sock = self.ctx.socket(zmq.PUB)
+        self.sock = self.ctx.socket(zmq.XPUB)
+        self.sock.setsockopt(zmq.XPUB_VERBOSE, 1)
         port = self.sock.bind_to_random_port("tcp://127.0.0.1")
         self.address = f"tcp://127.0.0.1:{port}"
         self.shape = shape
+        self.dummies = dummies
+        self.pulse_step = pulse_step
+        self.frame_no = frame0
         self.pulse_id = 1000
+        self.subscriptions = []  # (time, b"\x01" subscribe / b"\x00" unsubscribe + prefix)
+        self.n_sent = 0
         self._stop = threading.Event()
         self._t = None
 
     def frame(self):
-        self.pulse_id += 1
         img = np.full(self.shape, self.pulse_id % 7, dtype=np.uint16)
         img[10:20, 30:40] += 100
         return img
 
     def send(self, img, **md):
-        meta = dict(type=str(img.dtype), shape=list(img.shape), pulse_id=self.pulse_id,
-                    detector_name="TEST", **md)
-        self.sock.send_multipart([json.dumps(meta).encode(), img.tobytes()])
+        self.frame_no += 1
+        self.pulse_id += self.pulse_step
+        meta = dict(frame=self.frame_no, is_good_frame=1, daq_rec=0, pulse_id=self.pulse_id,
+                    detector_name="TEST", type=str(img.dtype), shape=list(img.shape), **md)
+        self.sock.send_multipart([json.dumps(meta, separators=(",", ":")).encode(), img.tobytes()])
+        self.n_sent += 1
+
+    def _subs(self):
+        while True:
+            try:
+                self.subscriptions.append((time.time(), self.sock.recv(zmq.NOBLOCK)))
+            except zmq.Again:
+                return
 
     def run(self, rate=200):
         def loop():
             while not self._stop.is_set():
-                self.send(np.zeros((2, 2), np.uint16))  # dummy frame, to be skipped
+                self._subs()
+                if self.dummies:
+                    self.send(np.zeros((2, 2), np.uint16))  # dummy frame, to be skipped
                 self.send(self.frame())
                 time.sleep(1 / rate)
 
@@ -176,6 +195,104 @@ def test_receiver_socks_proxy_from_environment(monkeypatch):
     monkeypatch.setenv("ECO_JF_SOCKS_PROXY", "127.0.0.1:8787")
     assert JFStreamReceiver("tcp://h:1").socks_proxy == "127.0.0.1:8787"
     assert JFStreamReceiver("tcp://h:1", socks_proxy="").socks_proxy == ""
+
+
+def test_block_prefix():
+    from eco.detector.jungfrau_live import block_prefix
+
+    assert block_prefix(5312650, 10) == b'{"frame":531265'
+    assert block_prefix(5312600, 100) == b'{"frame":53126'
+    assert block_prefix(5312651, 1) == b'{"frame":5312651,'
+    with pytest.raises(ValueError):
+        block_prefix(5312655, 10)       # not the start of a block
+    with pytest.raises(ValueError):
+        block_prefix(5312650, 20)       # not a power of ten
+    with pytest.raises(ValueError):
+        block_prefix(50, 100)           # would match every frame
+
+
+def test_block_mode_takes_only_blocks_from_the_sender():
+    """10 consecutive frames every 0.5 s of a 50 Hz stream (pulse id +2):
+    the frames in between never leave the sender."""
+    from eco.detector.jungfrau_live import JFStreamReceiver
+
+    st = FakeStream(shape=(8, 8), dummies=False, pulse_step=2).run(rate=50)
+    r = JFStreamReceiver(st.address, buffer_size=1000, block=10, interval=0.5).start()
+    try:
+        t0 = time.time()
+        while r.n_blocks < 4 and time.time() - t0 < 15:
+            time.sleep(0.05)
+        assert r.n_blocks >= 4, (r.state, r.n_received, r.n_missed)
+        assert r.frame_rate == pytest.approx(50)
+        frames = [md for md, _ in r.latest(1000)]
+        blocks = {}
+        for md in frames:
+            if "block" in md:
+                blocks.setdefault(md["block"], []).append(md["frame"])
+        assert len(blocks) >= 4
+        for start, fr in blocks.items():
+            assert start % 10 == 0 and md["block_size"] == 10
+            assert fr == list(range(start, start + 10))  # consecutive and complete
+        starts = sorted(blocks)
+        gaps = np.diff(starts)
+        assert np.all(gaps >= 20) and np.all(gaps <= 40), gaps  # ~25 frames = 0.5 s apart
+        # discovery took the whole stream once, the rest were block prefixes
+        subs = [m for _, m in st.subscriptions if m[:1] == b"\x01"]
+        assert subs.count(b"\x01") == 1
+        assert all(m.startswith(b'\x01{"frame":') for m in subs if m != b"\x01")
+        # far fewer frames received than sent
+        assert r.n_received + r.n_stray < 0.6 * st.n_sent, (r.n_received, r.n_stray, st.n_sent)
+        assert "10 frames every 0.5 s" == r.mode
+
+        # switch to the full stream and back while running
+        r.set_block(0)
+        n = r.n_received
+        time.sleep(1.0)
+        assert r.n_received - n > 30
+        r.set_block(100, 0.2)
+        n_blocks = r.n_blocks
+        t0 = time.time()
+        while r.n_blocks < n_blocks + 1 and time.time() - t0 < 10:
+            time.sleep(0.05)
+        md = r.latest(1)[0][0]
+        assert md["block_size"] == 100 and md["frame"] == md["block"] + 99
+    finally:
+        r.stop()
+        st.close()
+
+
+def test_block_mode_on_a_stream_without_frame_numbers():
+    """A stream whose header does not start with "frame" cannot be filtered:
+    block mode says so instead of quietly taking everything."""
+    from eco.detector.jungfrau_live import JFStreamReceiver
+
+    ctx = zmq.Context()
+    pub = ctx.socket(zmq.PUB)
+    addr = f"tcp://127.0.0.1:{pub.bind_to_random_port('tcp://127.0.0.1')}"
+    r = JFStreamReceiver(addr, block=10).start()
+    try:
+        t0 = time.time()
+        while "error" not in r.state and time.time() - t0 < 5:
+            pub.send_multipart([json.dumps({"type": "uint16", "shape": [2, 2], "pulse_id": 1}).encode(), bytes(8)])
+            time.sleep(0.02)
+        assert "block mode impossible" in r.state
+        assert r.n_received == 0
+    finally:
+        r.stop()
+        pub.close(0)
+        ctx.term()
+
+
+def test_set_block_validation():
+    from eco.detector.jungfrau_live import JFStreamReceiver
+
+    r = JFStreamReceiver("tcp://h:1")
+    assert (r.block, r.interval) == (10, 1.0)
+    with pytest.raises(ValueError):
+        r.set_block(20)
+    with pytest.raises(ValueError):
+        r.set_block(interval=-1)
+    assert r.set_block(0).mode == "full stream"
 
 
 def test_roi_projections():

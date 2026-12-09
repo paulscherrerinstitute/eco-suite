@@ -156,15 +156,65 @@ class JFImageProcessor:
         return out
 
 
+# SwissFEL pulse ids count at 100 Hz, whatever the detector runs at
+PULSE_ID_RATE_HZ = 100.0
+FRAME_HEADER_PREFIX = b'{"frame":'
+
+
+def block_prefix(start, block):
+    """ZMQ subscription prefix that matches exactly the frames
+    ``start .. start+block-1`` of sf-daq's visualisation stream.
+
+    sf-stream writes the header as ``{"frame":<frame_index>,...``, and a PUB
+    socket filters subscriptions on the sending side: only matching frames
+    leave the DAQ node. ``block`` is a power of ten and ``start`` a multiple
+    of it, so the block is "every frame number that starts with these
+    digits"; a single frame (block 1) is closed with the comma.
+    """
+    block = int(block)
+    k = len(str(block)) - 1
+    if block != 10 ** k:
+        raise ValueError(f"block must be a power of ten, not {block}")
+    start = int(start)
+    if start % block:
+        raise ValueError(f"block start {start} is not a multiple of {block}")
+    digits = str(start)
+    if k == 0:
+        return FRAME_HEADER_PREFIX + digits.encode() + b","
+    if len(digits) <= k:
+        raise ValueError(f"frame number {start} too small for blocks of {block}")
+    return FRAME_HEADER_PREFIX + digits[:-k].encode()
+
+
 class JFStreamReceiver:
     """Background ZMQ SUB receiver for the sf-daq JF visualisation stream.
 
     Keeps the last ``buffer_size`` frames as ``(metadata, raw_image)``;
     processing (keV, geometry, mask) happens only when a frame is asked for.
     A second subscriber next to streamvis does not disturb it (PUB/SUB).
+
+    ``block`` sets how much of the stream is taken from the DAQ node:
+
+    - ``block=10`` (default), 1, 100 or 1000: every ``interval`` seconds one
+      block of that many *consecutive* frames, by subscribing to their frame
+      numbers (:func:`block_prefix`). The DAQ node's PUB socket filters on
+      the sending side, so the frames in between never leave it: 10 frames
+      per second of a 1.5M JUNGFRAU are 30 MB/s instead of 150 MB/s at
+      50 Hz, and nothing piles up in its send queue. Each frame's metadata
+      gets ``block`` (first frame number) and ``block_size``.
+    - ``block=0``: the full stream, every frame. On the DAQ node a slow
+      subscriber (e.g. over an ssh tunnel) is not harmless: its send queue
+      holds up to 1000 frames (~3 GB for 1.5M) before dropping.
+
+    To find the current frame number and rate, block mode subscribes to
+    everything until two frames arrived (plus whatever is in flight while
+    the unsubscription travels), and again if two blocks in a row do
+    not come (detector restarted, counter reset). The frame rate comes from
+    the pulse ids (100 Hz) and is updated with every block.
     """
 
-    def __init__(self, address, buffer_size=100, connection_mode="connect", processor=None, socks_proxy=None):
+    def __init__(self, address, buffer_size=100, connection_mode="connect", processor=None, socks_proxy=None,
+                 block=10, interval=1.0, lead=0.5):
         self.address = address
         # "host:port" of a SOCKS5 proxy, e.g. an ``ssh -D`` forward when working
         # away from the beamline network; default from $ECO_JF_SOCKS_PROXY
@@ -172,8 +222,19 @@ class JFStreamReceiver:
         self.connection_mode = connection_mode
         self.buffer = deque(maxlen=buffer_size)
         self.processor = processor if processor is not None else JFImageProcessor()
+        # block mode, read by the receiver thread at every new block: may be
+        # changed while running (set_block)
+        self.block = 0
+        self.interval = 1.0
+        self.set_block(block, interval)
+        self.lead = lead  # s between subscribing and the block's first frame
         self.state = "stopped"
         self.n_received = 0
+        self.n_blocks = 0      # complete (or ended by their last frame) blocks
+        self.n_missed = 0      # blocks of which nothing came
+        self.n_stray = 0       # frames outside any block (in flight after unsubscribing)
+        self.n_discovery = 0   # full-stream subscriptions to learn the frame number
+        self.frame_rate = None  # detector frames per second, from the pulse ids
         self.last_error = None
         self._times = deque(maxlen=50)
         # callables (metadata, raw_image) run in the receiver thread for every
@@ -182,6 +243,24 @@ class JFStreamReceiver:
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._thread = None
+
+    def set_block(self, block=None, interval=None):
+        """Change block size (0: full stream) and/or interval; applies from
+        the next block, also while running."""
+        if block is not None:
+            block = int(block)
+            if block < 0 or (block and block != 10 ** (len(str(block)) - 1)):
+                raise ValueError(f"block must be 0 (full stream) or a power of ten, not {block}")
+            self.block = block
+        if interval is not None:
+            if float(interval) < 0:
+                raise ValueError("interval must be >= 0")
+            self.interval = float(interval)
+        return self
+
+    @property
+    def mode(self):
+        return "full stream" if not self.block else f"{self.block} frames every {self.interval:g} s"
 
     # lifecycle
     def start(self):
@@ -203,16 +282,53 @@ class JFStreamReceiver:
     def running(self):
         return self._thread is not None and self._thread.is_alive()
 
+    def _deliver(self, metadata, image):
+        metadata["time_recv"] = datetime.now().isoformat()
+        with self._cond:
+            self.buffer.append((metadata, image))
+            self.n_received += 1
+            self._times.append(time.time())
+            self.state = "receiving"
+            self._cond.notify_all()
+        for listener in list(self.listeners):
+            try:
+                listener(metadata, image)
+            except Exception:
+                logger.exception("jf live listener failed")
+
     def _run(self):
         import zmq
 
         ctx = zmq.Context.instance()
         sock = ctx.socket(zmq.SUB)
         sock.setsockopt(zmq.LINGER, 0)
-        sock.setsockopt(zmq.RCVHWM, 10)
-        sock.setsockopt_string(zmq.SUBSCRIBE, "")
+        # block mode: room for a whole block, so it leaves the DAQ node's
+        # send queue as fast as the network allows
+        sock.setsockopt(zmq.RCVHWM, max(10, 2 * self.block + 10))
         if self.socks_proxy and self.connection_mode != "bind":
             sock.setsockopt_string(zmq.SOCKS_PROXY, self.socks_proxy)
+        subs = set()
+
+        def subscribe(prefix):
+            if prefix not in subs:
+                sock.setsockopt(zmq.SUBSCRIBE, prefix)
+                subs.add(prefix)
+
+        def unsubscribe(prefix):
+            if prefix in subs:
+                sock.setsockopt(zmq.UNSUBSCRIBE, prefix)
+                subs.discard(prefix)
+
+        ref = None        # (frame, wall time, pulse id) of a recently received frame
+        # (arrival time, frame) of recent frames: the least delayed one tells
+        # which frame the detector is at (arrival time alone would lag by
+        # whatever queued in front, e.g. over a slow tunnel)
+        seen = deque(maxlen=50)
+        first = None      # (frame, pulse id): first frame while learning the frame number
+        prev = (0, None)  # (frame, pulse id) of the last accepted frame, for the rate
+        active = None     # the block subscribed to
+        next_due = 0.0    # wall time the next block should start at
+        misses = 0
         try:
             if self.connection_mode == "bind":
                 sock.bind(self.address)
@@ -222,35 +338,113 @@ class JFStreamReceiver:
             poller.register(sock, zmq.POLLIN)
             self.state = "polling"
             while not self._stop.is_set():
-                if sock not in dict(poller.poll(200)):
-                    if self._times and time.time() - self._times[-1] > 2:
+                now = time.time()
+                block = self.block
+                if not block:  # full stream
+                    if active:
+                        unsubscribe(active["prefix"])
+                        active = None
+                    subscribe(b"")
+                elif ref is None:  # learn the frame number: everything until one frame came
+                    if active:
+                        unsubscribe(active["prefix"])
+                        active = None
+                    if b"" not in subs:
+                        self.n_discovery += 1
+                    subscribe(b"")
+                else:
+                    unsubscribe(b"")
+                    if active is not None and now > active["deadline"]:
+                        unsubscribe(active["prefix"])
+                        logger.debug(f"block {active['start']} ended by its deadline with {active['got']} frames")
+                        if active["got"]:
+                            self.n_blocks += 1
+                            misses = 0
+                        else:
+                            self.n_missed += 1
+                            misses += 1
+                        next_due = active["t"] + self.interval if active["got"] else now
+                        active = None
+                        if misses >= 2:  # counter reset or detector stopped: look again
+                            ref, first, misses = None, None, 0
+                            seen.clear()
+                            continue
+                    if active is None:
+                        rate = self.frame_rate or PULSE_ID_RATE_HZ
+                        t = max(next_due, now + self.lead)
+                        offset = min(ta - f / rate for ta, f in seen) if seen else ref[1] - ref[0] / rate
+                        start = -(-int(rate * (t - offset)) // block) * block
+                        try:
+                            prefix = block_prefix(start, block)
+                        except ValueError as e:
+                            self.state = f"error: {e}"
+                            self._stop.wait(1)
+                            continue
+                        subscribe(prefix)
+                        active = {"start": start, "n": block, "prefix": prefix, "t": t, "got": 0,
+                                  "deadline": t + block / rate + 3 + self.lead}
+                        logger.debug(f"block {start}+{block}: predicted for {t - now:.2f} s from now "
+                                     f"(detector at frame {rate * (now - offset):.0f} now, {rate:.1f} Hz)")
+                if not dict(poller.poll(100)).get(sock):
+                    if self._times and time.time() - self._times[-1] > max(2, 2 * self.interval if block else 0):
                         self.state = "polling"
                     continue
                 parts = sock.recv_multipart(copy=False)
                 if len(parts) < 2:
                     continue
+                head = bytes(parts[0].buffer)
+                try:
+                    metadata = json.loads(head)
+                except Exception as e:
+                    self.last_error = e
+                    continue
+                frame, pulse = metadata.get("frame"), metadata.get("pulse_id")
+                if block and ref is None:
+                    if not head.startswith(FRAME_HEADER_PREFIX) or not isinstance(frame, int):
+                        unsubscribe(b"")
+                        self.state = (f"error: header does not start with {FRAME_HEADER_PREFIX.decode()}, "
+                                      "block mode impossible on this stream (block=0 for the full stream)")
+                        self._stop.wait(2)
+                        continue
+                    seen.append((time.time(), frame))
+                    if first is None or not (isinstance(pulse, int) and isinstance(first[1], int)
+                                             and frame > first[0] and pulse > first[1]):
+                        first = (frame, pulse)  # one more frame, for the rate
+                    else:
+                        self.frame_rate = PULSE_ID_RATE_HZ * (frame - first[0]) / (pulse - first[1])
+                        ref, first = (frame, time.time(), pulse), None
+                        unsubscribe(b"")
+                        next_due = time.time()
+                elif block:
+                    if active is None or not isinstance(frame, int) or not (
+                            active["start"] <= frame < active["start"] + active["n"]):
+                        self.n_stray += 1
+                        continue
+                    seen.append((time.time(), frame))
+                    active["got"] += 1
+                    active["deadline"] = max(active["deadline"], time.time() + 3)
+                    if isinstance(pulse, int) and isinstance(prev[1], int) and \
+                            frame > prev[0] and pulse > prev[1]:
+                        self.frame_rate = PULSE_ID_RATE_HZ * (frame - prev[0]) / (pulse - prev[1])
+                    prev = (frame, pulse)
+                    metadata["block"] = active["start"]
+                    metadata["block_size"] = active["n"]
+                    if frame == active["start"] + active["n"] - 1:  # its last frame: done
+                        unsubscribe(active["prefix"])
+                        self.n_blocks += 1
+                        misses = 0
+                        next_due = active["t"] + self.interval
+                        active = None
                 if len(parts[1].buffer) == 0:  # meta-only message of the reduced stream
                     continue
                 try:
-                    metadata = json.loads(bytes(parts[0].buffer))
                     image = np.frombuffer(parts[1].buffer, dtype=metadata["type"]).reshape(metadata["shape"])
                 except Exception as e:
                     self.last_error = e
                     continue
                 if image.shape == (2, 2):  # sf-daq's dummy frames between real ones
                     continue
-                metadata["time_recv"] = datetime.now().isoformat()
-                with self._cond:
-                    self.buffer.append((metadata, image))
-                    self.n_received += 1
-                    self._times.append(time.time())
-                    self.state = "receiving"
-                    self._cond.notify_all()
-                for listener in list(self.listeners):
-                    try:
-                        listener(metadata, image)
-                    except Exception:
-                        logger.exception("jf live listener failed")
+                self._deliver(metadata, image)
         except Exception as e:
             self.last_error = e
             self.state = f"error: {e}"
@@ -600,8 +794,13 @@ class JungfrauLive:
     # settings; off until explicitly switched on (read-only add-on)
     allow_dap_write = False
 
-    def __init__(self, jungfrau=None, stream_address=None, settings_file=None, buffer_size=100):
+    def __init__(self, jungfrau=None, stream_address=None, settings_file=None, buffer_size=100,
+                 block=10, interval=1.0):
         self._jf = jungfrau
+        # how much of the stream to take: blocks of ``block`` consecutive frames
+        # every ``interval`` s (see JFStreamReceiver); block=0: everything
+        self.block = block
+        self.interval = interval
         self.stream_address = stream_address  # explicit address, overrides "single"
         self.sources = {}  # more named streams, e.g. {"dap": "tcp://..."}
         self.source = None  # name or address connected to
@@ -689,11 +888,18 @@ class JungfrauLive:
         self.sources[name] = address
         self.save()
 
-    def connect(self, source=None, buffer_size=None):
+    def connect(self, source=None, buffer_size=None, block=None, interval=None):
         """Subscribe in the background to ``source``: "single" (default, the
         stream of the single-shot streamvis, from the sf-daq buffer config),
         a name added with ``add_source``, or ``tcp://host:port`` (kept as the
-        default from then on)."""
+        default from then on).
+
+        By default only ``block`` (10) consecutive frames every ``interval``
+        (1) s leave the DAQ node; ``block=0`` takes the full stream (50-100
+        frames/s of ~3 MB for 1.5M: only on the beamline network, and only
+        when needed). ``block``/``interval`` given here become the defaults."""
+        if block is not None or interval is not None:
+            self.set_block(block, interval)
         if source and "://" in source:
             self.stream_address = source
             self.save()
@@ -703,7 +909,22 @@ class JungfrauLive:
                 return self
             self.receiver.stop()
         self.source = source or self.stream_address or "single"
-        self.receiver = JFStreamReceiver(address, buffer_size or self.buffer_size).start()
+        self.receiver = JFStreamReceiver(address, buffer_size or self.buffer_size,
+                                         block=self.block, interval=self.interval).start()
+        return self
+
+    def set_block(self, block=None, interval=None):
+        """Blocks of ``block`` consecutive frames (1, 10, 100, 1000; 0: the
+        full stream) every ``interval`` s; applies to a running receiver
+        from its next block. ``frames(n)``/``image(n)`` wait for n frames,
+        so with blocks of 10 every second ``image(n=100)`` takes ~10 s; use
+        ``set_block(100)`` for one 100-frame average per interval."""
+        if block is not None:
+            self.block = int(block)
+        if interval is not None:
+            self.interval = float(interval)
+        if self.receiver is not None:
+            self.receiver.set_block(block, interval)
         return self
 
     def disconnect(self):
@@ -717,7 +938,7 @@ class JungfrauLive:
             return f"not connected ({self.stream_address or 'single'})"
         md = r.latest(1)
         last = md[0][0] if md else {}
-        return (f"{r.state} from {r.address}: {r.n_received} frames, {r.rate:.1f} Hz"
+        return (f"{r.state} from {r.address} ({r.mode}): {r.n_received} frames, {r.rate:.1f} Hz"
                 + (f", last pulse_id {last.get('pulse_id')}, shape {last.get('shape')}" if last else ""))
 
     def _ensure(self):

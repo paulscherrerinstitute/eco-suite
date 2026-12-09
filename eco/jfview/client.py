@@ -5,7 +5,8 @@ diffractometer, and brings ROI results back into eco (scan counter).
 
 - starts ``eco/jfview/server.py`` as a subprocess (or a thread with
   ``inprocess=True``) on the stream of ``jf.live``, with its geometry and
-  ROIs;
+  ROIs; by default it takes 10 consecutive frames every second from the DAQ
+  node, not the full stream (``block=``/``block_interval=``, ``set_block()``);
 - a feeder thread reads the crystal's diffractometer angles, energy and UB
   (``rob.recspace.si``; or ``angles=``/``energy=``/``ub=`` callables) and any
   watched parameters (``watch(delay=las.delay)``), computes hklforge's
@@ -82,7 +83,7 @@ class JFView:
 
     def __init__(self, live, crystal=None, angles=None, energy=None, ub=None, address=None,
                  host="127.0.0.1", port=0, bin=None, laser_key=None, interval=0.5, inprocess=False,
-                 title=None, planes=None):
+                 title=None, planes=None, block=None, block_interval=None):
         self.live = live
         self.crystal = crystal
         self._angles_src, self._energy_src, self._ub_src = angles, energy, ub
@@ -93,6 +94,10 @@ class JFView:
         self.inprocess = inprocess
         self.title = title or f"jfview {live._name() if live is not None else ''}".strip()
         self.planes = planes  # default planes of the page: [[u, v, w, name, c], ...]
+        # stream use (see JFStreamReceiver): default from jf.live, else 10 frames every 1 s
+        self.block = block if block is not None else getattr(live, "block", 10)
+        self.block_interval = (block_interval if block_interval is not None
+                               else getattr(live, "interval", 1.0))
         self.watched = {}
         self.proc = None
         self.server = None
@@ -116,13 +121,15 @@ class JFView:
             from .server import JFViewServer
 
             self.server = JFViewServer(address, self.host, self.port, self.bin, cfg.get("geometry"),
-                                       cfg.get("rois"), title=self.title).start()
+                                       cfg.get("rois"), title=self.title, block=self.block,
+                                       interval=self.block_interval).start()
             if self.laser_key or self.planes:
                 self.server.set_config({"laser_key": self.laser_key, "planes": self.planes})
             port = self.server.port
         else:
             cmd = [sys.executable, str(HERE / "server.py"), "--host", self.host, "--port", str(self.port),
-                   "--config", json.dumps(cfg), "--parent-pid", str(os.getpid())]
+                   "--config", json.dumps(cfg), "--parent-pid", str(os.getpid()),
+                   "--block", str(int(self.block)), "--interval", str(float(self.block_interval))]
             if address:
                 cmd += ["--address", address]
             if self.bin:
@@ -243,6 +250,13 @@ class JFView:
             live.rois = {n: Roi(*r, name=n) for n, r in rep["rois"].items()}
             live.save()
 
+    def set_block(self, block=None, interval=None):
+        """Blocks of ``block`` consecutive frames (1, 10, 100, 1000; 0: full
+        stream) every ``interval`` s, from the next block on."""
+        self.http.post("/api/config", {"block": block, "interval": interval})
+        st = self.state()["status"]
+        self.block, self.block_interval = st["block"], st["interval"]
+
     def push_config(self):
         """jf.live's ROIs and geometry -> the page."""
         self.http.post("/api/config", {"geometry": self.live.geometry.to_dict(),
@@ -276,7 +290,8 @@ class JFView:
             return "<JFView (not started)>"
         try:
             st = self.state()["status"]
-            return (f"<JFView {self.url} {st['state']} {st['address']}: {st['received']} frames, "
+            mode = "full stream" if not st.get("block") else f"{st['block']} frames / {st['interval']:g} s"
+            return (f"<JFView {self.url} {st['state']} {st['address']} ({mode}): {st['received']} frames, "
                     f"{st['rate']:.1f} Hz, processed {st['processed']}, dropped {st['dropped']}>")
         except Exception as e:
             return f"<JFView {self.url} (no answer: {e})>"

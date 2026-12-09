@@ -70,6 +70,32 @@ Every plot has its own range control in its header:
 Zooming into the angular map or plane cut magnifies the binned map. For finer
 detail, raise "grid" (angular map) or "cut grid" (planes).
 
+## On a console, viewed from elsewhere
+
+Run it in the eco session on the console, where the stream and the
+diffractometer are local (no `ECO_JF_SOCKS_PROXY` there):
+
+```python
+v = rob.det_diff.live.viewer(crystal=rob.recspace.si, open_browser=False, port=8795)
+v.url          # http://127.0.0.1:8795/  -- only on the console's loopback
+```
+
+The page has no login, so it binds to 127.0.0.1 only. From a workstation
+with an ssh connection multiplexed to that console (`ControlMaster`), add a
+port forward to the running connection instead of opening a new one:
+
+```bash
+ssh -O forward -L 8795:127.0.0.1:8795 saresb-cons-05   # then http://127.0.0.1:8795/
+ssh -O cancel  -L 8795:127.0.0.1:8795 saresb-cons-05   # when done
+```
+
+Without a master connection, `ssh -N -L 8795:127.0.0.1:8795 <console>` does
+the same. The forward must go to the console the session runs on, since
+`127.0.0.1` there is that console's own. A dynamic (`-D`) forward also
+reaches it, but browsers bypass proxies for `localhost`/`127.0.0.1` unless
+told otherwise. If port 8795 is taken on the shared console, pick another one;
+`port=0` picks a free one (see `v.url`).
+
 ## Architecture
 
 ```
@@ -84,9 +110,15 @@ JFView client thread, every `interval` s:     Binner, Accumulator (last/all/on/o
 
 - **Stream.** The server connects as a passive SUB to the sf-daq
   `streamvis_stream` (see [jungfrau_streams](jungfrau_streams.md); never
-  connect to `live_stream`). It runs the streamvis conversion
-  (`jungfrau_utils`) and bins on the fly. Frames that arrive while it is busy are dropped
-  (queue of 8), so it never holds the DAQ back.
+  connect to `live_stream`). By default it subscribes only to blocks of 10
+  consecutive frames every second (filtered on the DAQ node by frame number,
+  "stream" in the Status panel, `v.set_block(100, 5)`, `viewer(block=,
+  block_interval=)`; 0 = full stream, after a confirmation in the page). In
+  block mode the "last frame / block" channel is the mean of the current
+  block. It runs the streamvis conversion (`jungfrau_utils`) and bins on the
+  fly. Frames that arrive while it is busy wait in a queue of up to two blocks
+  (at most 250 frames), beyond that they are dropped; the DAQ is never held
+  back.
 - **Geometry.** The client uses `recspace`/hklforge (`rc.GEOMETRY`) to build
   the detector matrix D, the sample matrix S, the beam and UB, and sends them
   with every position. The page maps each pixel as `kout = D·v`,
@@ -124,18 +156,21 @@ clears the stored data on the server. The 3D patches live in the page ("clear 3D
 | `GET /api/trace?since=` | per-frame ROI sums |
 | `GET /api/history` | per-position ROI sums and parameters |
 | `POST /api/position` | angles, energy, matrices, parameters (from the client) |
-| `POST /api/config` | geometry, ROIs, bin, laser key, planes, address |
+| `POST /api/config` | geometry, ROIs, bin, laser key, planes, address, block, interval |
 | `POST /api/roi`, `/api/reset`, `/api/acquire`, `/api/stop` | |
 
 ## Untested on the beamline
 
-It was developed and tested on simulated data only (`eco/jfview/simulate.py`,
-`tests/test_jfview.py`). Still to check at Bernina:
+Developed on simulated data (`eco/jfview/simulate.py`, `tests/test_jfview.py`)
+and run against JF01's real stream through an ssh tunnel (2026-12-09: stream
+address, message format, conversion, ROIs and block subscriptions work).
+Still to check at Bernina:
 
-- the real stream address and message format;
-- `jungfrau_utils` conversion speed at full rate;
-- the DAP stream address;
+- with diffractometer positions from a real eco session (on a console);
 - the sign conventions of the detector orientation for the real mounting.
+
+The DAP's own streamvis stream cannot be subscribed (its workers' PUB sockets
+connect to streamvis), see [jungfrau_streams](jungfrau_streams.md).
 
 Set the geometry in the "Detector geometry" section and press "save to eco"
 once it fits.

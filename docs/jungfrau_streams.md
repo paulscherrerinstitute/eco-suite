@@ -2,16 +2,18 @@
 
 Working notes for `jf.live` (`eco/detector/jungfrau_live.py`): what is known
 about sf-daq's live streams, what is not, and how to find out on the
-beamline. Status 2026-12; sources are the public repos
-`paulscherrerinstitute/sf_daq_broker` and `paulscherrerinstitute/sf_daq_buffer`.
+beamline. Status 2026-12; sources are `sf-daq/sf_daq_broker`,
+`sf-daq/sf_daq_buffer`, `sf-daq/dap` and `sf-daq/custom_dap_scripts` on
+gitea.psi.ch, and `paulscherrerinstitute/streamvis`.
 
 ## What is known
 
 | stream | who sends | socket | rate | who may connect | address from |
 |---|---|---|---|---|---|
-| **streamvis (single shot)** | sf-stream (`sf_daq_buffer/sf-stream/src/ZmqLiveSender.cpp`) | PUB, binds | metadata every pulse, images reduced (`streamvis_rate`, 1 image in N, random), the rest as empty buffers | anyone, any number (SUB) | `streamvis_stream` in `/gpfs/photonics/swissfel/buffer/config/<JF id>.json` |
+| **streamvis (single shot)** | sf-stream (`sf_daq_buffer/sf-stream/src/ZmqLiveSender.cpp`) | PUB, binds | every detector frame; images reduced only if `reduction_factor_streamvis` > 1 (1 in N, random, the rest 2x2 dummies). JF01 measured 2026-12-09: **unreduced, 50 Hz** (pulse id +2), 3 MB each, ~150 MB/s | anyone (SUB), but each subscriber costs the DAQ node (see below) | `streamvis_stream` in `/gpfs/photonics/swissfel/buffer/config/<JF id>.json` |
 | **live / DAP input** | sf-stream | PUSH, binds | every frame (`live_rate`) | **DAP only**: PUSH gives each frame to one receiver; a second consumer steals frames from DAP | `live_stream` in the same file. **never connect to it** |
-| **DAP streamvis** | DAP workers / accumulator (`gitlab.psi.ch/sf-daq/dap`, not public) | ? (streamvis connects with SUB, so a PUB somewhere) | all frames DAP processed, images reduced again? | presumably anyone (SUB) | **unknown**, see below |
+| **DAP streamvis** | DAP workers (`gitea.psi.ch/sf-daq/dap`, `dap/worker.py`) | each worker's PUB **connects** to the streamvis host, whose SUB binds | metadata of every processed frame; image only for hits, aggregates (`apply_aggregation`) and a random part of the rest (`--skip_frames`), else 2x2 dummies | **nobody else**: the only listening socket is streamvis' own SUB | not subscribable; streamvis host unknown |
+| **DAP results to bs** | DAP accumulator (`dap/accumulator.py`) | bsread PUSH, binds | every processed frame, sorted by pulse id (1000-pulse window), only if `enable_bsread` in the DAP settings | one consumer (presumably the dispatcher) | channels `<JF id>:<result key>`, e.g. `JF01T03V01:roi_intensities` |
 | streamvis web page | streamvis (bokeh) | http | | browser | broker `get_allowed_detectors` -> `visualisation_address` = `sf-daq-<daq>:<5000 + JF number>` (`sf_daq_broker/detector/utils.py::get_streamvis_address`), eco: `jf.get_vis_url()` |
 
 Message format on both image streams (Array 1.0, `sf_daq_buffer/jf-assembler/README.md`):
@@ -35,6 +37,35 @@ buffer config is not readable:
 `DAQ_PUBLIC_IP` / `DAQ_DATA_IP` (also commented out, in `detector_consts.py`)
 listed e.g. daq 3 -> 129.129.241.42 / 192.168.30.29. `DETECTOR_DAQ` there
 (not commented) says which `sf-daq-<n>` serves which detector.
+
+## Load on the DAQ node, and block subscriptions
+
+The streamvis stream is a plain ZMQ PUB: no priorities, and the sender never
+waits for a subscriber. Every subscriber gets its own send queue in sf-stream,
+left at libzmq's default limit of 1000 messages (`ZmqLiveSender.cpp` has
+`TODO: Set also LINGER and SNDHWM`). So a subscriber that keeps up costs the
+DAQ node the full stream (~150 MB/s for JF01), and one that does not, e.g.
+over an ssh tunnel (measured ~15-30 MB/s), lets up to ~1000 frames (~3 GB)
+queue in sf-stream for it before frames are dropped. Streamvis' own 1 Hz is
+only its browser refresh; its receiver takes every frame.
+
+A PUB socket filters on the sending side by the prefix of the first message
+part, and sf-stream's header starts with `{"frame":<frame_index>,`. A SUB that
+subscribes to `{"frame":531265` therefore gets exactly frames 5312650-5312659
+and nothing else leaves the DAQ node for it. Checked 2026-12-09 on JF01 through
+the tunnel: four times in a row exactly 10 (and 100) consecutive frames,
+nothing before or after; the frame index counts detector frames (+1 per frame,
+pulse id +2 at 50 Hz).
+
+`JFStreamReceiver` (and so `jf.live` and jfview) uses this by default:
+`block=10, interval=1.0` takes 10 consecutive frames every second (30 MB/s
+for 1.5M instead of 150), `block=1/100/1000` other sizes, `block=0` the full
+stream. To learn the frame number and rate it subscribes to everything until
+two frames came, then only to future blocks, predicted from the least delayed
+recent frame (arrival times through a slow link lag by whatever queued in
+front of a frame); two blocks in a row that never come (detector restarted,
+counter reset) start this again. A stream whose header does not start with
+`{"frame":` is refused in block mode rather than read in full.
 
 ## What jf.live does now
 
