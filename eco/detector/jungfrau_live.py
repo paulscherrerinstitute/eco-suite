@@ -220,6 +220,8 @@ class JFStreamReceiver:
                 parts = sock.recv_multipart(copy=False)
                 if len(parts) < 2:
                     continue
+                if len(parts[1].buffer) == 0:  # meta-only message of the reduced stream
+                    continue
                 try:
                     metadata = json.loads(bytes(parts[0].buffer))
                     image = np.frombuffer(parts[1].buffer, dtype=metadata["type"]).reshape(metadata["shape"])
@@ -520,6 +522,41 @@ def project(image, coords: dict, axes, bins=200, ranges=None, mask=None):
     return Projection(axes=axes, edges=tuple(edges), sum=s, counts=c)
 
 
+# --- where the streams are -------------------------------------------------------------
+
+# sf-daq's per-detector buffer configuration (sf_daq_broker tools/buffer_config.py
+# writes it, sf_daq_buffer's sf-stream reads it): "streamvis_stream" is the PUB
+# socket (all metadata, images reduced to "streamvis_rate") that streamvis
+# subscribes to. "live_stream" next to it is the full-rate PUSH socket feeding
+# DAP: one consumer only, never connect to that one.
+SF_BUFFER_CONFIG = "/gpfs/photonics/swissfel/buffer/config/{jf_id}.json"
+
+
+def detector_number(jf_id):
+    """7 for JF07T32V02."""
+    m = re.match(r"JF(\d+)T", jf_id or "")
+    if not m:
+        raise ValueError(f"not a JUNGFRAU name: {jf_id!r}")
+    return int(m.group(1))
+
+
+def streamvis_stream_address(jf_id, vis_host=None, config_template=None):
+    """The ZMQ address of the single-shot streamvis stream of ``jf_id``.
+
+    Read from the sf-daq buffer configuration (``streamvis_stream``). A bind
+    address there (``tcp://*:9007``) gets ``vis_host``, the DAQ node, e.g.
+    the host of ``Jungfrau.get_vis_url()``.
+    """
+    fn = Path((config_template or SF_BUFFER_CONFIG).format(jf_id=jf_id))
+    addr = json.loads(fn.read_text())["streamvis_stream"]
+    m = re.match(r"^(\w+)://([^:/]+):(\d+)$", addr)
+    if m and m.group(2) in ("*", "0.0.0.0", "localhost", "127.0.0.1"):
+        if not vis_host:
+            raise ValueError(f"{fn} gives the bind address {addr}; the DAQ host is needed")
+        addr = f"{m.group(1)}://{vis_host}:{m.group(3)}"
+    return addr
+
+
 # --- the eco side: jf.live ----------------------------------------------------------------
 
 
@@ -545,7 +582,9 @@ class JungfrauLive:
 
     def __init__(self, jungfrau=None, stream_address=None, settings_file=None, buffer_size=100):
         self._jf = jungfrau
-        self.stream_address = stream_address
+        self.stream_address = stream_address  # explicit address, overrides "single"
+        self.sources = {}  # more named streams, e.g. {"dap": "tcp://..."}
+        self.source = None  # name or address connected to
         self.buffer_size = buffer_size
         self.receiver = None
         self.rois = {}
@@ -564,6 +603,7 @@ class JungfrauLive:
             logger.exception(f"cannot read {self.settings_file}")
             return
         self.stream_address = self.stream_address or d.get("stream_address")
+        self.sources = dict(d.get("sources", {}))
         self.rois = {n: Roi(*r, name=n) for n, r in d.get("rois", {}).items()}
         if "geometry" in d:
             g = d["geometry"]
@@ -575,6 +615,7 @@ class JungfrauLive:
             return
         d = {
             "stream_address": self.stream_address,
+            "sources": self.sources,
             "rois": {n: list(r.as_dap()) for n, r in self.rois.items()},
             "geometry": self.geometry.to_dict(),
         }
@@ -585,19 +626,55 @@ class JungfrauLive:
             logger.exception(f"cannot write {self.settings_file}")
 
     # stream
-    def connect(self, address=None, buffer_size=None):
-        """Subscribe to the JF stream (``tcp://host:port``) in the background."""
-        if address:
-            self.stream_address = address
+    def resolve(self, source=None):
+        """ZMQ address for ``source``: a name in ``sources``, "single" (the
+        stream streamvis shows), or an address. Default: the address given
+        before (``stream_address``), else "single"."""
+        if source is None:
+            source = self.stream_address or "single"
+        if "://" in source:
+            return source
+        if source in self.sources:
+            return self.sources[source]
+        if source == "single":
+            jf_id = getattr(self._jf, "jf_id", None)
+            if jf_id is None:
+                raise ValueError("not attached to a Jungfrau: connect('tcp://<host>:<port>')")
+            vis_host = None
+            try:
+                vis_host = self._jf.get_vis_url().split(":")[0]
+            except Exception:
+                logger.exception("cannot get the streamvis host from the broker")
+            try:
+                return streamvis_stream_address(jf_id, vis_host)
+            except (OSError, KeyError, ValueError) as e:
+                raise ValueError(
+                    f"no streamvis stream address for {jf_id} ({e}). Give it once: "
+                    f"connect('tcp://<host>:<port>'), it is 'streamvis_stream' in "
+                    f"{SF_BUFFER_CONFIG.format(jf_id=jf_id)}") from e
+        raise ValueError(f"unknown source {source!r}: 'single', an address, or one of {list(self.sources)} "
+                         f"(add with add_source(name, address))")
+
+    def add_source(self, name, address):
+        """Name another stream, e.g. ``add_source("dap", "tcp://...")``, then ``connect("dap")``."""
+        self.sources[name] = address
+        self.save()
+
+    def connect(self, source=None, buffer_size=None):
+        """Subscribe in the background to ``source``: "single" (default, the
+        stream of the single-shot streamvis, from the sf-daq buffer config),
+        a name added with ``add_source``, or ``tcp://host:port`` (kept as the
+        default from then on)."""
+        if source and "://" in source:
+            self.stream_address = source
             self.save()
-        if not self.stream_address:
-            raise ValueError("no stream address: connect('tcp://<host>:<port>'), the address streamvis "
-                             "uses for this detector (its --address)")
+        address = self.resolve(source)
         if self.receiver is not None:
-            if self.receiver.address == self.stream_address and self.receiver.running:
+            if self.receiver.address == address and self.receiver.running:
                 return self
             self.receiver.stop()
-        self.receiver = JFStreamReceiver(self.stream_address, buffer_size or self.buffer_size).start()
+        self.source = source or self.stream_address or "single"
+        self.receiver = JFStreamReceiver(address, buffer_size or self.buffer_size).start()
         return self
 
     def disconnect(self):
@@ -608,7 +685,7 @@ class JungfrauLive:
     def status(self):
         r = self.receiver
         if r is None:
-            return f"not connected ({self.stream_address or 'no address'})"
+            return f"not connected ({self.stream_address or 'single'})"
         md = r.latest(1)
         last = md[0][0] if md else {}
         return (f"{r.state} from {r.address}: {r.n_received} frames, {r.rate:.1f} Hz"

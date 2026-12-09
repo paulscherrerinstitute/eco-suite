@@ -128,8 +128,35 @@ def test_receive_frames_and_rois(stream, tmp_path):
 
 
 def test_no_address_is_explained():
-    with pytest.raises(ValueError, match="stream address"):
+    with pytest.raises(ValueError, match="not attached"):
         JungfrauLive().connect()
+
+
+def test_single_stream_address_from_the_buffer_config(tmp_path, monkeypatch):
+    import eco.detector.jungfrau_live as jl
+
+    monkeypatch.setattr(jl, "SF_BUFFER_CONFIG", str(tmp_path / "{jf_id}.json"))
+    (tmp_path / "JF07T32V02.json").write_text(json.dumps({"streamvis_stream": "tcp://*:9007"}))
+    (tmp_path / "JF03T01V02.json").write_text(json.dumps({"streamvis_stream": "tcp://129.129.1.2:9003"}))
+    assert jl.streamvis_stream_address("JF07T32V02", "sf-daq-12") == "tcp://sf-daq-12:9007"
+    assert jl.streamvis_stream_address("JF03T01V02") == "tcp://129.129.1.2:9003"
+    assert jl.detector_number("JF07T32V02") == 7
+
+    class JF:
+        jf_id = "JF07T32V02"
+
+        def get_vis_url(self):
+            return "sf-daq-12:5007"
+
+    live = JungfrauLive(JF())
+    assert live.resolve() == "tcp://sf-daq-12:9007"
+    live.add_source("dap", "tcp://dap-host:9999")
+    assert live.resolve("dap") == "tcp://dap-host:9999"
+    live.stream_address = "tcp://elsewhere:1"
+    assert live.resolve() == "tcp://elsewhere:1" and live.resolve("single") == "tcp://sf-daq-12:9007"
+    JF.jf_id = "JF99T01V01"
+    with pytest.raises(ValueError, match="streamvis_stream"):
+        JungfrauLive(JF()).resolve("single")
 
 
 def test_roi_projections():

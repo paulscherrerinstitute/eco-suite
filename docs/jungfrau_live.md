@@ -13,15 +13,29 @@ does not disturb streamvis.
 
 ```python
 jf = rob.det_diff
-jf.live.connect("tcp://<host>:<port>")   # the --address streamvis uses for this detector
-jf.live                                   # status: receiving, rate, last pulse_id, ROIs, geometry
-img = jf.live.image(n=20)                 # mean of the next 20 frames (numpy, keV)
+jf.live.connect()          # the single-shot streamvis stream, found by itself
+jf.live                    # status: receiving, rate, last pulse_id, ROIs, geometry
+img = jf.live.image(n=20)  # mean of the next 20 frames (numpy, keV)
 ```
 
-The address, the ROIs and the geometry are stored in
-`eco_cnf_bernina/reference_values/jf_live_<JF id>.json`, so after the first
-time `jf.live.image()` connects by itself. `Jungfrau(..., stream_address=...)`
-gives a default address in the configuration.
+Where the streams are (from sf_daq_broker / sf_daq_buffer):
+
+- **single** (default): sf-stream's PUB socket for streamvis, all metadata
+  but images reduced to `streamvis_rate`. Its address is `streamvis_stream`
+  in sf-daq's buffer config `/gpfs/photonics/swissfel/buffer/config/<JF id>.json`;
+  a bind address there (`tcp://*:port`) gets the DAQ host of the streamvis
+  page (`jf.visulization_url`, `sf-daq-<daq>:<5000 + JF number>`). Any
+  number of subscribers is fine.
+- **dap**: the DAP streamvis, fed by the DAP workers, which get every frame.
+  Its address is not in any repository readable from here (dap lives on
+  gitlab.psi.ch); once known: `jf.live.add_source("dap", "tcp://host:port")`,
+  then `jf.live.connect("dap")`.
+- Never `live_stream` from the buffer config: that is the full-rate PUSH
+  socket feeding DAP, and a second consumer would take frames away from DAP.
+
+`connect("tcp://host:port")` uses any address and keeps it as the default.
+The address, named sources, ROIs and geometry are stored in
+`eco_cnf_bernina/reference_values/jf_live_<JF id>.json`.
 
 ## ROIs
 
