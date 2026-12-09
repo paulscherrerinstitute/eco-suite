@@ -892,6 +892,7 @@ class LxtCompStageDelay(Assembly):
 
     def _set_comp_delay(self, delay):
         if self._feedback_enabled is not None:
+            fb_on_at_all = self._feedback_enabled.get_current_value()
             self._feedback_enabled(0)
         if self._comp_delay_adj.check_target_value_within_limits(delay):
             ## tt delay stage is within limits and can compensate
@@ -913,7 +914,7 @@ class LxtCompStageDelay(Assembly):
         for ch in changers:
             ch.wait()
         ##turn feedback on if tt delay stage is within limits
-        if self._feedback_enabled is not None:
+        if fb_on_at_all and (self._feedback_enabled is not None):
             self._feedback_enabled(feedback_after_move)
 
 

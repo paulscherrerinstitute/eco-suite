@@ -416,7 +416,7 @@ namespace.append_obj(
     illumination_mpod=[
         {
             "pvbase": "SARES20-MPD1",
-            "channel_number": 5,
+            "channel_number": 3,
             "module_string": "1",
             "name": "illumination",
         }

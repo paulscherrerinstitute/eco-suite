@@ -1085,7 +1085,7 @@ class TimetoolBerninaUSD(Assembly):
             try:
                 msg = f"<h1>Timetool calibration results:</h1>\n"
                 msg += f"Polynomial fit c0*edge_pos(px)^2 + c1*edge_pos(px) + c2:\n {p} \n\n"
-                msg += self.target_stages.__repr__()
+                msg += self.target_stages.get_display_str(tablefmt="html", show_triggers=True)
                 elog = self._get_elog()
                 elog.post(msg.replace("\n", "<br>"), fpath, dpath)
             except Exception as e:
