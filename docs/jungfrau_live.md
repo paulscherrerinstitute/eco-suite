@@ -74,7 +74,7 @@ jf.live.select_roi("peak")           # draw it with the mouse, close the window 
 jf.live.add_roi("bg", 100, 140, 20, 60)   # x1, x2, y1, y2 (columns, rows), as DAP
 jf.live.roi_values(n=50)             # {name: sum} of the mean of 50 new frames
 jf.live.roi_values(n=50, per_frame=True, what="mean")
-jf.live.allow_dap_write = True       # off by default: jf.live never changes DAP otherwise
+jf.live.allow_dap_write = False      # switches DAP writes off (default True; only rois_to_dap writes)
 jf.live.rois_to_dap()                # same ROIs in DAP online processing (roi_intensities);
                                      # DAP's other settings are read fresh and kept
 jf.live.dap_rois()                   # what DAP uses now: [[x1, x2, y1, y2], ...] (reads only)

@@ -1318,7 +1318,7 @@ $("roiAuto").onchange = ev => roiSync({ auto: ev.target.checked });
 $("roiToDap").onclick = async () => {
   const d = (ST.state && ST.state.dap) || {}, rois = ST.state ? ST.state.rois : {}, names = Object.keys(rois);
   if (!d.connected) { alert("No eco session attached: DAP is written by the eco session that started this viewer."); return; }
-  if (!d.allowed) { alert("The eco session does not allow DAP writes. In eco:\n\n    JungfrauLive.allow_dap_write = True\n\n(or jf.live.allow_dap_write = True for this detector only)"); return; }
+  if (!d.allowed) { alert("DAP writes are switched off in this eco session. To allow them, in eco:\n\n    JungfrauLive.allow_dap_write = True\n\n(or jf.live.allow_dap_write = True for this detector only)"); return; }
   if (!names.length) { alert("No ROIs to write."); return; }
   const txt = names.map((n, i) => `  DAP ${i}: ${n}  ${rois[n].join(", ")}`).join("\n");
   if (!confirm(`Replace the DAP ROIs of ${d.detector || "this detector"} with these?\n\n${txt}\n\nDAP's roi_intensities then follow this order. The other DAP settings stay as they are.`)) return;
@@ -1333,7 +1333,7 @@ function showDap(d) {
   d = d || {};
   const age = t => t ? `${Math.max(0, Math.round(Date.now() / 1000 - t))} s ago` : "";
   let line = !d.connected ? "DAP: no eco session attached" : !d.available ? "DAP: the eco session has no detector to write to"
-    : !d.allowed ? "DAP: writes off in eco (JungfrauLive.allow_dap_write = False)" : "DAP: writes allowed by eco";
+    : !d.allowed ? "DAP: writes switched off in eco (JungfrauLive.allow_dap_write = False)" : "DAP: writes allowed (after a confirmation)";
   if (d.pending) line += " — write requested, waiting for eco";
   const w = d.write;
   if (w) line += w.ok ? ` — written ${age(w.time)}` : ` — write FAILED ${age(w.time)}: ${w.error}`;

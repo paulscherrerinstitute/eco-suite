@@ -19,12 +19,12 @@ diffractometer, and brings ROI results back into eco (scan counter).
   process and returns the ROI sums (all, laser on, off, on-off);
 - DAP: the page's "ROIs -> DAP" and "show DAP ROIs" are carried out here,
   in the eco session (the frame process never talks to DAP): writes go
-  through ``jf.live.rois_to_dap()``, i.e. only with
-  ``JungfrauLive.allow_dap_write = True``; DAP's ROIs are read at most every
+  through ``jf.live.rois_to_dap()`` (``JungfrauLive.allow_dap_write = False``
+  turns them off); DAP's ROIs are read at most every
   10 s and only while a page shows them.
 
 The feeder only reads: nothing here moves anything, and nothing is written
-to DAP unless a page asks and ``allow_dap_write`` allows it.
+to DAP unless a page asks (after its confirmation dialog).
 """
 
 from __future__ import annotations
@@ -266,7 +266,7 @@ class JFView:
     # DAP (see the module docstring)
     def _dap_status(self):
         jf = getattr(self.live, "_jf", None)
-        return {"allowed": bool(getattr(self.live, "allow_dap_write", False)), "available": jf is not None,
+        return {"allowed": bool(getattr(self.live, "allow_dap_write", True)), "available": jf is not None,
                 "detector": getattr(jf, "jf_id", None), **self._dap}
 
     def _dap_requests(self, rep):

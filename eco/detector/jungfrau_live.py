@@ -793,8 +793,9 @@ class JungfrauLive:
     """
 
     # rois_to_dap() is the only path from jf.live to the detector's DAP
-    # settings; off until explicitly switched on (read-only add-on)
-    allow_dap_write = False
+    # settings (only ROIs; it is only called on request: rois_to_dap() or the
+    # viewer's "ROIs -> DAP" after a confirmation). False turns it off.
+    allow_dap_write = True
 
     def __init__(self, jungfrau=None, stream_address=None, settings_file=None, buffer_size=100,
                  block=10, interval=1.0):
@@ -997,11 +998,11 @@ class JungfrauLive:
         ``rois``: {name: (x1, x2, y1, y2)} instead of jf.live's own (the
         viewer's "ROIs -> DAP" passes its ROIs). Changes the DAP settings of
         the running detector, so it is refused unless
-        ``JungfrauLive.allow_dap_write`` is set to True first."""
+        ``JungfrauLive.allow_dap_write`` is set to False (default True)."""
         if not self.allow_dap_write:
             raise PermissionError(
-                "jf.live does not change DAP settings by default. To copy these ROIs to DAP, "
-                "set JungfrauLive.allow_dap_write = True (or use jf.set_dap_rois directly).")
+                "DAP writes from jf.live are switched off here (JungfrauLive.allow_dap_write = False); "
+                "set it to True to copy these ROIs to DAP (or use jf.set_dap_rois directly).")
         if self._jf is None:
             raise RuntimeError("not attached to a Jungfrau")
         if rois is None:

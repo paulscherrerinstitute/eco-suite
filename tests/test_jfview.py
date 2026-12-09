@@ -259,7 +259,7 @@ class _FakeJF:
 
 def test_dap_rois_from_the_page(server, tmp_path):
     """The page's "ROIs -> DAP" and "show DAP ROIs": only through eco, only
-    with allow_dap_write, DAP read only while a page shows its ROIs."""
+    refused with allow_dap_write = False, DAP read only while a page shows its ROIs."""
     u = server.url
     dap = lambda: json.loads(get(u + "api/state")[0])["dap"]
     assert dap()["connected"] is False
@@ -268,6 +268,7 @@ def test_dap_rois_from_the_page(server, tmp_path):
     jf = _FakeJF()
     live = JungfrauLive(jf, settings_file=tmp_path / "l.json")
     live.add_roi("r", 0, 4, 0, 4)
+    live.allow_dap_write = False
     v = JFView(live, angles=lambda: {"delta": 20}, energy=lambda: 9000, interval=0.05)
     from eco.jfview.client import _Http
 
@@ -285,7 +286,7 @@ def test_dap_rois_from_the_page(server, tmp_path):
         time.sleep(0.3)
         assert jf.reads == 1
 
-        # write refused while eco does not allow it, and reported
+        # write refused while switched off in eco, and reported
         post(u + "api/dap", {"write": True})
         assert _until(lambda: (dap().get("write") or {}).get("ok") is False and not dap()["pending"])
         assert "allow_dap_write" in dap()["write"]["error"] and jf.writes == 0

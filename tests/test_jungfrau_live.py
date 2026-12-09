@@ -152,7 +152,9 @@ def test_receive_frames_and_rois(stream, tmp_path):
         per = live.roi_values(4, what="mean", per_frame=True)["peak"]
         assert per.shape == (4,) and np.all(per >= 100)
 
-        # DAP is never written unless explicitly enabled
+        # DAP writes are allowed by default and can be switched off
+        assert JungfrauLive.allow_dap_write is True
+        live.allow_dap_write = False
         with pytest.raises(PermissionError, match="allow_dap_write"):
             live.rois_to_dap()
         assert jf.writes == 0

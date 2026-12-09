@@ -27,7 +27,7 @@ POST /api/reset            {what: "accumulation" | "history" | "trace" | "all"}
 POST /api/dap              {show: bool} (eco reads DAP's ROIs for the page) /
                            {write: true}: eco writes the viewer's ROIs to DAP.
                            Only eco can: this process never talks to DAP, and
-                           eco refuses unless JungfrauLive.allow_dap_write
+                           eco refuses if JungfrauLive.allow_dap_write is False
 POST /api/acquire          {n, timeout}: waits for n new frames, returns their
                            ROI sums and means (the scan counter uses this)
 POST /api/stop             ends the process

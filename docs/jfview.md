@@ -66,12 +66,12 @@ detector's DAP settings (`roi_x1 … roi_y2`, so DAP's `roi_intensities`
 follow that order), after a confirmation that lists them. The other DAP
 settings are kept: they are read from the broker just before the write.
 The write is done by the eco session (the jfview process never talks to
-DAP), through `jf.live.rois_to_dap()`. That method refuses unless the
-session allows it:
+DAP), through `jf.live.rois_to_dap()`. This is allowed by default; to
+switch DAP writes off in a session:
 
 ```python
 from eco.detector.jungfrau_live import JungfrauLive
-JungfrauLive.allow_dap_write = True     # every detector; or jf.live.allow_dap_write = True
+JungfrauLive.allow_dap_write = False    # every detector; or jf.live.allow_dap_write = False
 ```
 
 The page shows whether writes are allowed and the result of the last write
@@ -187,7 +187,7 @@ clears the stored data on the server. The 3D patches live in the page ("clear 3D
 | `GET /api/history` | per-position ROI sums and parameters |
 | `POST /api/position` | angles, energy, matrices, parameters (from the client) |
 | `POST /api/config` | geometry, ROIs, bin, laser key, planes, address, block, interval |
-| `POST /api/dap` | `{show}`: eco reads DAP's ROIs for the page; `{write: true}`: eco writes the viewer's ROIs to DAP (only with `allow_dap_write`) |
+| `POST /api/dap` | `{show}`: eco reads DAP's ROIs for the page; `{write: true}`: eco writes the viewer's ROIs to DAP (refused if `allow_dap_write` is False) |
 | `POST /api/roi`, `/api/reset`, `/api/acquire`, `/api/stop` | |
 
 ## Untested on the beamline
