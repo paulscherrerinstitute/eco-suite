@@ -16,9 +16,15 @@ diffractometer, and brings ROI results back into eco (scan counter).
 - ROIs and the detector geometry edited in the page come back to
   ``jf.live`` (and the other way around);
 - ``counter()`` is a scan counter: per step it takes N frames from the
-  process and returns the ROI sums (all, laser on, off, on-off).
+  process and returns the ROI sums (all, laser on, off, on-off);
+- DAP: the page's "ROIs -> DAP" and "show DAP ROIs" are carried out here,
+  in the eco session (the frame process never talks to DAP): writes go
+  through ``jf.live.rois_to_dap()``, i.e. only with
+  ``JungfrauLive.allow_dap_write = True``; DAP's ROIs are read at most every
+  10 s and only while a page shows them.
 
-The feeder only reads: nothing here moves anything.
+The feeder only reads: nothing here moves anything, and nothing is written
+to DAP unless a page asks and ``allow_dap_write`` allows it.
 """
 
 from __future__ import annotations
@@ -105,6 +111,12 @@ class JFView:
         self._stop = threading.Event()
         self._config_version = None
         self.last_error = None
+        # DAP: what the page asked last, and what we tell it
+        self.dap_read_period = 10.0
+        self._dap = {}              # rois, read_time, read_error, write
+        self._dap_done = 0          # id of the last write request handled
+        self._dap_read_t = 0.0
+        self._dap_busy = threading.Lock()
 
     # lifecycle
     def start(self, open_browser=True):
@@ -233,7 +245,8 @@ class JFView:
             return
         live = self.live
         rep = self.http.post("/api/eco", {"rois": {n: list(r.as_dap()) for n, r in live.rois.items()},
-                                          "applied_version": self._config_version})
+                                          "applied_version": self._config_version, "dap": self._dap_status()})
+        self._dap_requests(rep)
         if self._config_version is None:  # the viewer was started from jf.live's config
             self._config_version = rep["config_version"]
             return
@@ -249,6 +262,42 @@ class JFView:
             Roi = _roi_cls()
             live.rois = {n: Roi(*r, name=n) for n, r in rep["rois"].items()}
             live.save()
+
+    # DAP (see the module docstring)
+    def _dap_status(self):
+        jf = getattr(self.live, "_jf", None)
+        return {"allowed": bool(getattr(self.live, "allow_dap_write", False)), "available": jf is not None,
+                "detector": getattr(jf, "jf_id", None), **self._dap}
+
+    def _dap_requests(self, rep):
+        """Write / read DAP when the page asks, in a thread of its own: the
+        broker can be slow, the position feed must not wait for it."""
+        req = rep.get("dap_request")
+        write = req is not None and req.get("id", 0) > self._dap_done
+        read = rep.get("dap_show") and time.time() - self._dap_read_t > self.dap_read_period
+        if not (write or read) or getattr(self.live, "_jf", None) is None or not self._dap_busy.acquire(blocking=False):
+            return
+
+        def run():
+            try:
+                if write:
+                    self._dap_done = req["id"]
+                    try:
+                        self.live.rois_to_dap(rois=dict(zip(req["names"], req["rois"])))
+                        self._dap["write"] = {"id": req["id"], "ok": True, "time": time.time(), "names": req["names"]}
+                        self._dap_read_t = 0.0  # show what DAP has now
+                    except Exception as e:
+                        self._dap["write"] = {"id": req["id"], "ok": False, "time": time.time(), "error": str(e)}
+                if read or (write and rep.get("dap_show")):
+                    self._dap_read_t = time.time()
+                    try:
+                        self._dap.update(rois=self.live.dap_rois(), read_time=time.time(), read_error=None)
+                    except Exception as e:
+                        self._dap.update(read_error=str(e))
+            finally:
+                self._dap_busy.release()
+
+        threading.Thread(target=run, daemon=True, name="jfview-dap").start()
 
     def set_block(self, block=None, interval=None):
         """Blocks of ``block`` consecutive frames (1, 10, 100, 1000; 0: full

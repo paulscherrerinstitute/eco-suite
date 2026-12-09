@@ -11,7 +11,9 @@ JUNGFRAU-like detector:
   expands a little and the peaks lose intensity (Debye-Waller), so on-off
   differences show dipoles at the Bragg peaks;
 - published on a ZMQ PUB socket in the format sf-daq sends streamvis (json
-  metadata with pulse_id, laser_on, detector_name; raw float32 image);
+  metadata starting with the frame number, then pulse_id, laser_on,
+  detector_name; raw float32 image), so block subscriptions work as on the
+  DAQ node;
 - a scan program that moves the simulated circles (rocking curves through
   several reflections, detector moves) while it runs;
 - the interface jfview reads from a recspace crystal: ``_angles()``,
@@ -66,6 +68,7 @@ class SimBeamline:
         self.rng = np.random.default_rng(seed)
         self.address = address
         self.pulse_id = 10_000_000
+        self.frame_no = 1_000_000
         self._cache = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -165,12 +168,18 @@ class SimBeamline:
     def _publish(self):
         while not self._stop.is_set():
             t0 = time.time()
-            self.pulse_id += 10
-            laser = (self.pulse_id // 10) % 2 == 0
+            # pulse ids follow the clock (100 Hz, as SwissFEL's): the receiver
+            # takes the frame rate from them, also when a frame takes longer
+            # to compute than 1 / rate
+            self.frame_no += 1
+            self.pulse_id = max(self.pulse_id + 1, int(t0 * 100) - 177_000_000_000)
+            laser = self.frame_no % 2 == 0
             img = self.frame(laser)
-            md = dict(type="float32", shape=list(img.shape), pulse_id=self.pulse_id, laser_on=bool(laser),
+            # "frame" first, as sf-stream sends it: block subscriptions filter on that prefix
+            md = dict(frame=self.frame_no, type="float32", shape=list(img.shape), pulse_id=self.pulse_id,
+                      laser_on=bool(laser),
                       detector_name="SIM01", is_good_frame=1, htype="array-1.0")
-            self.sock.send_multipart([json.dumps(md).encode(), img.tobytes()])
+            self.sock.send_multipart([json.dumps(md, separators=(",", ":")).encode(), img.tobytes()])
             self._stop.wait(max(0.0, 1 / self.rate - (time.time() - t0)))
 
     # scans

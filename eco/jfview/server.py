@@ -24,6 +24,10 @@ POST /api/position         {angles, energy, k, D, S, UB, params, crystal, ...}
 POST /api/config           {geometry, rois, laser_key, bin, address, block, interval}
 POST /api/roi              {name, x1, x2, y1, y2}  /  {name, remove: true}
 POST /api/reset            {what: "accumulation" | "history" | "trace" | "all"}
+POST /api/dap              {show: bool} (eco reads DAP's ROIs for the page) /
+                           {write: true}: eco writes the viewer's ROIs to DAP.
+                           Only eco can: this process never talks to DAP, and
+                           eco refuses unless JungfrauLive.allow_dap_write
 POST /api/acquire          {n, timeout}: waits for n new frames, returns their
                            ROI sums and means (the scan counter uses this)
 POST /api/stop             ends the process
@@ -240,6 +244,12 @@ class JFViewServer:
         self.eco_time = 0.0
         self._eco_request = None  # "to_eco": eco should take the viewer's ROIs
         self._roi_since = {n: 0 for n in self.rois}  # n_processed when each ROI was set
+        # DAP: the page asks, eco does it (and reports back). This process
+        # never talks to DAP itself.
+        self.dap_show = False      # eco should read DAP's ROIs for the page
+        self._dap_request = None   # {"id", "rois": [[x1, x2, y1, y2], ...], "names"}: eco should write them
+        self._dap_id = 0
+        self.dap_report = {}       # from eco: allowed, available, detector, rois, read_time, write
 
     # lifecycle
     def start(self):
@@ -320,7 +330,7 @@ class JFViewServer:
             self._pos_stats.add(vals, laser)
             self._trace_index += 1
             self.trace.append({"i": self._trace_index, "t": time.time(), "pulse_id": metadata.get("pulse_id"),
-                               "laser": laser, "pos": self.position["id"],
+                               "laser": laser, "pos": self.position["id"], "block": metadata.get("block"),
                                **{n: _finite(v) for n, v in zip(names, vals)}})
             for a in self._acquisitions:
                 a["frames"].append((laser, vals, names))
@@ -424,8 +434,35 @@ class JFViewServer:
             self.eco_applied_version = msg.get("applied_version")
             self.eco_time = time.time()
             request, self._eco_request = self._eco_request, None
+            if isinstance(msg.get("dap"), dict):
+                self.dap_report = msg["dap"]
+                w = self.dap_report.get("write")
+                if self._dap_request and w and w.get("id") == self._dap_request["id"]:
+                    self._dap_request = None  # done (or failed): eco reported on it
             return {"config_version": self.config_version, "request": request, "auto": self.roi_auto_sync,
-                    "rois": {n: list(r.as_dap()) for n, r in self.rois.items()}, "geometry": self.geometry}
+                    "rois": {n: list(r.as_dap()) for n, r in self.rois.items()}, "geometry": self.geometry,
+                    "dap_show": self.dap_show, "dap_request": self._dap_request}
+
+    def dap(self, msg):
+        """From the page: {"show": bool} and / or {"write": true} (eco writes
+        the ROIs the viewer has now, in this order, to DAP)."""
+        with self._lock:
+            if "show" in msg:
+                self.dap_show = bool(msg["show"])
+            if msg.get("write"):
+                if not self.roi_sync_state()["connected"]:
+                    raise ValueError("no eco session attached: only eco writes to DAP")
+                if not self.rois:
+                    raise ValueError("no ROIs to write")
+                self._dap_id += 1
+                self._dap_request = {"id": self._dap_id, "names": list(self.rois),
+                                     "rois": [list(r.as_dap()) for r in self.rois.values()]}
+            return self.dap_state()
+
+    def dap_state(self):
+        connected = self.eco_time > 0 and time.time() - self.eco_time < 5
+        return {**(self.dap_report if connected else {}), "connected": connected, "show": self.dap_show,
+                "pending": self._dap_request is not None}
 
     def roi_sync(self, msg):
         """From the page: direction "to_eco" (eco takes the viewer's ROIs at its
@@ -528,6 +565,7 @@ class JFViewServer:
                 "geometry": self.geometry,
                 "rois": {n: list(r.as_dap()) for n, r in self.rois.items()},
                 "roi_sync": self.roi_sync_state(),
+                "dap": self.dap_state(),
                 "history_len": len(self.history),
                 "trace_index": self._trace_index,
             }
@@ -618,6 +656,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(s.eco_report(msg))
             elif u.path == "/api/roi_sync":
                 self._json(s.roi_sync(msg))
+            elif u.path == "/api/dap":
+                try:
+                    self._json(s.dap(msg))
+                except ValueError as e:
+                    self._json({"error": str(e)})
             elif u.path == "/api/roi":
                 s.set_roi(msg)
                 self._json({"ok": True, "rois": {k: list(r.as_dap()) for k, r in s.rois.items()}})

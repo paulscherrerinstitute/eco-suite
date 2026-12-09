@@ -240,6 +240,71 @@ def test_roi_sync_status_and_buttons(server, tmp_path):
         v._stop.set()
 
 
+class _FakeJF:
+    jf_id = "JFTEST"
+
+    def __init__(self):
+        self.dap = {"threshold": 3.0, "roi_x1": [], "roi_x2": [], "roi_y1": [], "roi_y2": []}
+        self.reads = self.writes = 0
+
+    def get_dap_settings(self, force=False):
+        self.reads += 1
+        return dict(self.dap)
+
+    def set_dap_settings(self, params):
+        self.writes += 1
+        self.dap = dict(params)
+        return {"status": "ok"}
+
+
+def test_dap_rois_from_the_page(server, tmp_path):
+    """The page's "ROIs -> DAP" and "show DAP ROIs": only through eco, only
+    with allow_dap_write, DAP read only while a page shows its ROIs."""
+    u = server.url
+    dap = lambda: json.loads(get(u + "api/state")[0])["dap"]
+    assert dap()["connected"] is False
+    assert "no eco session" in post(u + "api/dap", {"write": True})["error"]   # nothing can write
+
+    jf = _FakeJF()
+    live = JungfrauLive(jf, settings_file=tmp_path / "l.json")
+    live.add_roi("r", 0, 4, 0, 4)
+    v = JFView(live, angles=lambda: {"delta": 20}, energy=lambda: 9000, interval=0.05)
+    from eco.jfview.client import _Http
+
+    v.http = _Http(u)
+    threading.Thread(target=v._feed, daemon=True).start()
+    try:
+        assert _until(lambda: dap()["connected"] and dap()["available"])
+        assert dap()["allowed"] is False and dap()["detector"] == "JFTEST"
+        time.sleep(0.3)
+        assert jf.reads == 0                       # nobody shows DAP's ROIs: not read
+
+        # shown: read once, then at most every dap_read_period
+        post(u + "api/dap", {"show": True})
+        assert _until(lambda: dap().get("rois") == [])
+        time.sleep(0.3)
+        assert jf.reads == 1
+
+        # write refused while eco does not allow it, and reported
+        post(u + "api/dap", {"write": True})
+        assert _until(lambda: (dap().get("write") or {}).get("ok") is False and not dap()["pending"])
+        assert "allow_dap_write" in dap()["write"]["error"] and jf.writes == 0
+
+        # allowed: the viewer's ROIs, in its order, the rest of DAP's settings kept
+        live.allow_dap_write = True
+        post(u + "api/roi", {"name": "page", "x1": 1, "x2": 3, "y1": 1, "y2": 2})
+        assert _until(lambda: dap()["allowed"])
+        post(u + "api/dap", {"write": True})
+        assert _until(lambda: (dap().get("write") or {}).get("ok") is True)
+        assert jf.writes == 1 and jf.dap["threshold"] == 3.0
+        assert list(zip(jf.dap["roi_x1"], jf.dap["roi_x2"], jf.dap["roi_y1"], jf.dap["roi_y2"])) == [(0, 4, 0, 4), (1, 3, 1, 2)]
+        assert _until(lambda: dap().get("rois") == [[0, 4, 0, 4], [1, 3, 1, 2]])   # read again after the write
+        time.sleep(0.3)
+        assert jf.writes == 1                      # once per click
+    finally:
+        v._stop.set()
+
+
 def test_subprocess_lifecycle():
     v = JFView(None, angles=lambda: {"delta": 10}, energy=lambda: 9000, interval=0.1, title="t")
     v.start(open_browser=False)

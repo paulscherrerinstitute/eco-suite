@@ -15,12 +15,17 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
 #app { display:flex; height:100vh; }
 #side { width:300px; flex:0 0 300px; overflow-y:auto; background:var(--panel); border-right:1px solid var(--line); padding:6px 8px 40px; }
 #side.collapsed { width:0; flex-basis:0; padding:0; overflow:hidden; }
-#main { flex:1; min-width:0; display:grid; gap:4px; padding:4px; grid-template-columns:1fr 1fr 1fr;
-  grid-auto-rows:minmax(160px, 1fr); }
-.pane { position:relative; background:var(--pane); border:1px solid var(--line); border-radius:4px; display:flex; flex-direction:column; min-height:0; min-width:0; }
+#main { flex:1; min-width:0; position:relative; overflow:hidden; }
+.pane { position:absolute; background:var(--pane); border:1px solid var(--line); border-radius:4px; display:flex; flex-direction:column; min-height:0; min-width:0; }
 .pane.hidden { display:none; }
-.pane.max { position:fixed; inset:4px 4px 4px 4px; z-index:50; }
-.pane.wide { grid-column:span 2; } .pane.tall { grid-row:span 2; }
+.pane.max { position:fixed; left:4px !important; top:4px !important; right:4px; bottom:4px; width:auto !important; height:auto !important; z-index:50; }
+.ph { cursor:grab; }
+.ph input, .ph select, .ph button, .ph label { cursor:auto; }
+.split { position:absolute; z-index:5; }
+.split.v { cursor:col-resize; width:8px; } .split.h { cursor:row-resize; height:8px; }
+.split:hover, .split.act { background:rgba(78,161,255,0.35); }
+#dropHint { position:absolute; z-index:40; pointer-events:none; background:rgba(78,161,255,0.25); border:2px solid var(--acc); border-radius:4px; display:none; }
+.pane.dragging { opacity:0.5; }
 .ph { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:2px 6px; border-bottom:1px solid var(--line); background:#191c20; flex:0 0 auto; }
 .ph b { font-weight:600; letter-spacing:.02em; }
 .ph .sp { flex:1; }
@@ -98,9 +103,27 @@ table.kv td:last-child { text-align:right; }
       and shift-drag zooms to a box.</div>
   </details>
 
+  <details open><summary>ROIs, traces, history</summary>
+    <div class="small">ROIs: <b>shift-drag</b> on the detector image draws one. Dashed = sent, not confirmed yet.</div>
+    <div id="roiList"></div>
+    <div class="row"><span id="roiSync" class="small">eco: –</span></div>
+    <div class="row"><button id="roiToEco" title="eco (jf.live) takes the viewer's ROIs">→ eco</button>
+      <button id="roiFromEco" title="the viewer takes eco's (jf.live) ROIs">← eco</button>
+      <label class="w"><input type="checkbox" id="roiAuto" checked> auto → eco</label></div>
+    <div class="row"><button id="roiToDap" title="write the ROIs shown here to the detector's DAP settings (roi_x1 … roi_y2), through the eco session">ROIs → DAP</button>
+      <label class="w" title="draw the ROIs DAP uses now (read by the eco session every 10 s)"><input type="checkbox" id="dDap"> show DAP ROIs</label></div>
+    <div class="row"><span id="dapLine" class="small">DAP: –</span></div>
+    <div id="dapList" class="small"></div>
+    <div class="row"><label>x</label><select id="hX" title="time: every block (or frame) as it comes; the others: the mean per diffractometer position"></select></div>
+    <div class="row"><label>y (ROI)</label><select id="hY"></select></div>
+    <div class="row"><label class="w"><input type="checkbox" id="hSplit" checked> on / off / diff</label><button id="hReset" title="forget the per-position means">reset history</button></div>
+    <div class="row"><label>trace ROI</label><select id="trRoi"></select><label class="w">avg</label><input id="trAvg" class="s" type="number" value="1" min="1"></div>
+  </details>
+
   <details><summary>Panes</summary>
     <div class="row" id="paneToggles"></div>
-    <div class="row"><label>columns</label><select id="sCols"><option>1</option><option>2</option><option selected>3</option><option>4</option></select></div>
+    <div class="small">Drag a pane by its title bar onto another one (edges: beside or above / below, middle: swap); drag the gaps between panes to resize.</div>
+    <div class="row"><button id="layReset">reset layout</button></div>
   </details>
 
   <details><summary>Detector geometry</summary>
@@ -115,7 +138,7 @@ table.kv td:last-child { text-align:right; }
     <div class="row"><button id="gApply">apply (here)</button><button id="gSave" title="store in jf.live">save to eco</button></div>
   </details>
 
-  <details open><summary>3D reciprocal space</summary>
+  <details><summary>3D reciprocal space</summary>
     <div class="row"><label>space</label><select id="tSpace"><option value="hkl">h k l (index space)</option><option value="q">q, sample frame (1/Å)</option></select></div>
     <div class="row"><label>render</label><select id="tRender"><option value="surface">surfaces</option><option value="points">points</option></select>
       <label class="w">size</label><input id="tPt" class="s" type="number" value="2" step="0.5" min="0.5"></div>
@@ -138,7 +161,7 @@ table.kv td:last-child { text-align:right; }
     <div class="row"><button id="tPng">PNG</button><button id="tExport" title="stored patches as JSON (positions, h k l, values)">export</button></div>
   </details>
 
-  <details open><summary>Planes (h k l)</summary>
+  <details><summary>Planes (h k l)</summary>
     <div class="row"><select id="pPreset">
       <option value="hk">H K · (L = c)</option><option value="hl">H · L (K = c)</option><option value="kl">· K L (H = c)</option>
       <option value="hhl">H H L (normal 1 −1 0)</option><option value="hh0">[1 1 0] × [0 0 1] … custom ↓</option></select>
@@ -159,27 +182,15 @@ table.kv td:last-child { text-align:right; }
     <div class="row"><label class="w"><input type="checkbox" id="aStored" checked> stored patches</label><label class="w"><input type="checkbox" id="aLive" checked> live</label></div>
   </details>
 
-  <details open><summary>ROIs, traces, history</summary>
-    <div class="small">ROIs: <b>shift-drag</b> on the detector image draws one. Dashed = sent, not confirmed yet.</div>
-    <div id="roiList"></div>
-    <div class="row"><span id="roiSync" class="small">eco: –</span></div>
-    <div class="row"><button id="roiToEco" title="eco (jf.live) takes the viewer's ROIs">→ eco</button>
-      <button id="roiFromEco" title="the viewer takes eco's (jf.live) ROIs">← eco</button>
-      <label class="w"><input type="checkbox" id="roiAuto" checked> auto → eco</label></div>
-    <div class="row"><label>trace ROI</label><select id="trRoi"></select><label class="w">avg</label><input id="trAvg" class="s" type="number" value="1" min="1"></div>
-    <div class="row"><label>history x</label><select id="hX"></select></div>
-    <div class="row"><label>history y</label><select id="hY"></select></div>
-    <div class="row"><label class="w"><input type="checkbox" id="hSplit" checked> on / off / diff</label><button id="hReset">reset history</button></div>
-  </details>
   <div class="small" style="margin-top:8px">jfview: eco's live JUNGFRAU playground. Geometry: hklforge (Bernina), see eco/jfview.</div>
 </aside>
 
 <main id="main">
   <section class="pane" id="pDet" data-name="detector"><div class="ph"><b>Detector</b><span class="sp"></span>
-    <label class="small"><input type="checkbox" id="dRoi" checked> ROIs</label><span id="roiBadge" class="sync off" title="ROIs: viewer vs eco (jf.live)">eco –</span><button class="mx">⤢</button></div>
+    <label class="small"><input type="checkbox" id="dRoi" checked> ROIs</label><label class="small" title="the ROIs DAP uses now"><input type="checkbox" id="dDap2"> DAP</label><span id="roiBadge" class="sync off" title="ROIs: viewer vs eco (jf.live)">eco –</span><button class="mx">⤢</button></div>
     <div class="pb"><canvas id="cDet"></canvas></div><div class="pf" id="fDet"></div></section>
 
-  <section class="pane tall" id="p3d" data-name="3D"><div class="ph"><b>3D</b><span class="small" id="f3dInfo"></span><span class="sp"></span>
+  <section class="pane" id="p3d" data-name="3D"><div class="ph"><b>3D</b><span class="small" id="f3dInfo"></span><span class="sp"></span>
     <label class="small"><input type="checkbox" id="tSpin"> spin</label><button class="mx">⤢</button></div>
     <div class="pb" id="b3d"><canvas id="c3dLabels" class="overlay"></canvas></div><div class="pf" id="f3d"></div></section>
 
@@ -198,6 +209,7 @@ table.kv td:last-child { text-align:right; }
 
   <section class="pane" id="pHist" data-name="history"><div class="ph"><b>ROI vs parameter</b><span class="sp"></span><button class="mx">⤢</button></div>
     <div class="pb"><canvas id="cHist"></canvas></div><div class="pf" id="fHist"></div></section>
+  <div id="dropHint"></div>
 </main>
 </div>
 <button id="toggle" title="controls">☰</button>
@@ -463,6 +475,17 @@ const det = {
         ctx.strokeStyle = p ? "#ffd166" : "#ff5a5a"; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0); ctx.setLineDash([]);
         ctx.fillStyle = p ? "#ffd166" : "#ff8080"; ctx.fillText(p ? name + " …" : name, x0 + 2, y0 - 3);
       }
+    }
+    const dap = ST.state && ST.state.dap;
+    if ($("dDap").checked && dap && dap.rois) {
+      ctx.lineWidth = 1.5; ctx.font = `${11 * (window.devicePixelRatio || 1)}px sans-serif`; ctx.setLineDash([2, 2]);
+      dap.rois.forEach((r, i) => {
+        const b = ST.meta.bin, x0 = ox + (r[0] / b) * s, x1 = ox + (r[1] / b) * s;
+        const y0 = oy + (h - r[3] / b) * s, y1 = oy + (h - r[2] / b) * s;
+        ctx.strokeStyle = "#5ee0c8"; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+        ctx.fillStyle = "#5ee0c8"; ctx.fillText(`DAP ${i}`, x0 + 2, y1 + 11);
+      });
+      ctx.setLineDash([]);
     }
     if (this.drag) {
       const d = this.drag; ctx.strokeStyle = "#fff"; ctx.setLineDash([4, 3]);
@@ -1153,6 +1176,7 @@ function lineControls(paneId, ctl, redraw, windows) {
     `<label class="small"><input type="checkbox" class="lg"> log</label><button class="re" title="autoscale now (clears zoom, restarts grow / hold)">↺</button>`);
   const q = c => el.querySelector(c), ym = q(".ym"), lo = q(".lo"), hi = q(".hi");
   const sync = () => { const m = ctl.mode === "manual"; lo.style.display = hi.style.display = m ? "" : "none"; };
+  if (windows) ctl.winSel = q(".win");
   if (windows) q(".win").onchange = ev => { ctl.win = +ev.target.value; ctl.zoom = null; ctl.cur = null; redraw(); };
   ym.onchange = () => {
     if (ym.value === "manual" && ctl.cur) { const r = ctl.cur.map(y => ctl.log ? Math.pow(10, y) : y); ctl.man = r; lo.value = +r[0].toPrecision(4); hi.value = +r[1].toPrecision(4); }
@@ -1166,12 +1190,15 @@ function lineControls(paneId, ctl, redraw, windows) {
 const trace = {
   ctl: new LineCtl(),
   async poll() {
-    if ($("pTr").classList.contains("hidden")) return;
+    const tr = !$("pTr").classList.contains("hidden"), ht = hist.timeMode();
+    if (!tr && !ht) return;
     const r = await getJSON(`/api/trace?since=${ST.traceSince}`);
     if (r.rows.length) { ST.trace.push(...r.rows); ST.traceSince = r.rows[r.rows.length - 1].i; if (ST.trace.length > 20000) ST.trace.splice(0, ST.trace.length - 20000); }
-    this.draw();
+    if (tr) this.draw();
+    if (ht) hist.draw();
   },
   draw() {
+    if ($("pTr").classList.contains("hidden")) return;
     const roi = $("trRoi").value; if (!roi) { linePlot($("cTr"), [], "", "", this.ctl); return; }
     const n = +$("trAvg").value || 1, groups = { on: [], off: [], na: [] };
     for (const r of (this.ctl.win ? ST.trace.slice(-this.ctl.win) : ST.trace)) groups[r.laser === true ? "on" : r.laser === false ? "off" : "na"].push(r);
@@ -1183,23 +1210,49 @@ const trace = {
 };
 const hist = {
   ctl: new LineCtl(),
+  visible() { return !$("pHist").classList.contains("hidden"); },
+  timeMode() { return this.visible() && $("hX").value === "time"; },
   async poll() {
-    if ($("pHist").classList.contains("hidden")) return;
-    ST.history = (await getJSON("/api/history")).rows; this.options(); this.draw();
+    if (!this.visible()) return;
+    ST.history = (await getJSON("/api/history")).rows; this.options();
+    if (!this.timeMode()) this.draw();
   },
   options() {
     const keys = new Set(); ST.history.forEach(r => Object.keys(r).forEach(k => keys.add(k)));
-    const xs = ["pos", "t", ...[...keys].filter(k => k.startsWith("angle.") || k.startsWith("param.") || k === "energy")];
-    const ys = [...new Set([...keys].filter(k => /\.(all|on|off|diff)$/.test(k)).map(k => k.replace(/\.(all|on|off|diff)$/, "")))];
+    // x: time (every block / frame as it comes) is always there; the rest are means per position
+    const xs = ["time", "pos", ...[...keys].filter(k => k.startsWith("angle.") || k.startsWith("param.") || k === "energy")];
+    const rois = ST.state ? Object.keys(ST.state.rois) : [];
+    const ys = [...new Set([...rois, ...[...keys].filter(k => /\.(all|on|off|diff)$/.test(k)).map(k => k.replace(/\.(all|on|off|diff)$/, ""))])];
     for (const [sel, opts] of [[$("hX"), xs], [$("hY"), ys]]) {
       const cur = sel.value, have = [...sel.options].map(o => o.value).join();
       if (have === opts.join()) continue;
       sel.innerHTML = ""; for (const o of opts) { const e = document.createElement("option"); e.textContent = o; sel.appendChild(e); }
       if (opts.includes(cur)) sel.value = cur;
     }
+    const t = this.ctl.winSel; if (t) t.options[0].textContent = this.timeMode() ? "all blocks" : "all positions";
+  },
+  // y against time: the mean of every block per laser state (or every frame in the full stream)
+  drawTime(yk) {
+    const now = Date.now() / 1000, groups = new Map();
+    for (const r of ST.trace) {
+      const v = r[yk]; if (v === undefined || v === null) continue;
+      const las = $("hSplit").checked ? (r.laser === true ? "on" : r.laser === false ? "off" : "na") : "all";
+      const k = (r.block ?? "i" + r.i) + "|" + las;
+      let g = groups.get(k); if (!g) groups.set(k, g = { las, t: 0, v: 0, n: 0 });
+      g.t += r.t; g.v += v; g.n++;
+    }
+    let pts = [...groups.values()].map(g => ({ las: g.las, x: g.t / g.n - now, y: g.v / g.n })).sort((a, b) => a.x - b.x);
+    if (this.ctl.win) pts = pts.slice(-this.ctl.win);
+    const col = { on: "#ff6b6b", off: "#4ea1ff", na: "#aaa", all: "#ddd" };
+    const s = Object.keys(col).map(l => { const p = pts.filter(q => q.las === l); return { x: p.map(q => q.x), y: p.map(q => q.y), color: col[l], line: true, r: 2.5 }; });
+    linePlot($("cHist"), s, "time / s (0 = now)", `${yk} sum`, this.ctl);
+    const blk = ST.trace.length && ST.trace[ST.trace.length - 1].block != null && ST.state && ST.state.status.block;
+    $("fHist").textContent = `${pts.length} ${blk ? `blocks of ${blk} frames (mean per block)` : "frames"}` + ($("hSplit").checked ? "  (red on, blue off, grey n/a)" : "");
   },
   draw() {
-    const xk = $("hX").value, yk = $("hY").value; if (!xk || !yk) { linePlot($("cHist"), [], "", "", this.ctl); return; }
+    if (!this.visible()) return;
+    const xk = $("hX").value, yk = $("hY").value; if (!xk || !yk) { linePlot($("cHist"), [], "", "", this.ctl); $("fHist").textContent = yk ? "" : "no ROI yet: shift-drag on the detector image"; return; }
+    if (xk === "time") return this.drawTime(yk);
     let rows = ST.history.slice();
     if (this.ctl.win) rows = rows.sort((a, b) => (a.t ?? a.pos) - (b.t ?? b.pos)).slice(-this.ctl.win);
     rows.sort((a, b) => a[xk] - b[xk]); const x = rows.map(r => r[xk]);
@@ -1262,6 +1315,34 @@ $("sInterval").onchange = setBlock;
 $("roiToEco").onclick = () => roiSync({ direction: "to_eco" });
 $("roiFromEco").onclick = () => roiSync({ direction: "from_eco" });
 $("roiAuto").onchange = ev => roiSync({ auto: ev.target.checked });
+$("roiToDap").onclick = async () => {
+  const d = (ST.state && ST.state.dap) || {}, rois = ST.state ? ST.state.rois : {}, names = Object.keys(rois);
+  if (!d.connected) { alert("No eco session attached: DAP is written by the eco session that started this viewer."); return; }
+  if (!d.allowed) { alert("The eco session does not allow DAP writes. In eco:\n\n    JungfrauLive.allow_dap_write = True\n\n(or jf.live.allow_dap_write = True for this detector only)"); return; }
+  if (!names.length) { alert("No ROIs to write."); return; }
+  const txt = names.map((n, i) => `  DAP ${i}: ${n}  ${rois[n].join(", ")}`).join("\n");
+  if (!confirm(`Replace the DAP ROIs of ${d.detector || "this detector"} with these?\n\n${txt}\n\nDAP's roi_intensities then follow this order. The other DAP settings stay as they are.`)) return;
+  try { const r = await post("/api/dap", { write: true }); if (r.error) alert(r.error); } catch (e) { alert(e); }
+  pollState();
+};
+for (const id of ["dDap", "dDap2"]) $(id).addEventListener("change", ev => {
+  $("dDap").checked = $("dDap2").checked = ev.target.checked;
+  post("/api/dap", { show: ev.target.checked }).catch(() => {}); det.draw();
+});
+function showDap(d) {
+  d = d || {};
+  const age = t => t ? `${Math.max(0, Math.round(Date.now() / 1000 - t))} s ago` : "";
+  let line = !d.connected ? "DAP: no eco session attached" : !d.available ? "DAP: the eco session has no detector to write to"
+    : !d.allowed ? "DAP: writes off in eco (JungfrauLive.allow_dap_write = False)" : "DAP: writes allowed by eco";
+  if (d.pending) line += " — write requested, waiting for eco";
+  const w = d.write;
+  if (w) line += w.ok ? ` — written ${age(w.time)}` : ` — write FAILED ${age(w.time)}: ${w.error}`;
+  $("dapLine").textContent = line; $("dapLine").style.color = w && !w.ok ? "var(--bad)" : "";
+  $("roiToDap").disabled = !(d.connected && d.available);
+  if (!ST.dapInit && d.connected !== undefined) { ST.dapInit = true; if (d.show) $("dDap").checked = $("dDap2").checked = true; }
+  $("dapList").innerHTML = !$("dDap").checked ? "" : d.rois ? (d.rois.length ? d.rois.map((r, i) => `DAP ${i}: ${r.join(", ")}`).join("<br>") : "DAP has no ROIs")
+    + (d.read_time ? ` <span>(read ${age(d.read_time)})</span>` : "") : d.read_error ? `DAP ROIs not read: ${d.read_error}` : "DAP ROIs: waiting for eco";
+}
 $("roiBadge").onclick = () => { if ($("roiBadge").classList.contains("warn")) roiSync({ direction: "to_eco" }); };
 
 async function pollState() {
@@ -1295,10 +1376,11 @@ async function pollState() {
     const ev = f ? `${f} fr, last ${fmtg(v)}` : "no frame yet";
     return `<div class="row"><span>${n}</span><span class="small">${s.rois[n].join(", ")}</span><span style="flex:1"></span><span class="small">${ev}</span><button data-roi="${n}">✕</button></div>`;
   }).join("") || '<div class="small">no ROIs</div>';
-  showRoiSync(rs);
+  showRoiSync(rs); showDap(s.dap);
   $("roiList").querySelectorAll("button").forEach(b => b.onclick = async () => { await post("/api/roi", { name: b.dataset.roi, remove: true }); pollState(); });
   const sel = $("trRoi"), cur = sel.value;
   if ([...sel.options].map(o => o.value).join() !== names.join()) { sel.innerHTML = names.map(n => `<option>${n}</option>`).join(""); if (names.includes(cur)) sel.value = cur; }
+  hist.options();
   // a new diffractometer position: the live patch of the old one is stored
   if (pos.D && s.position_version !== ST.posVersion) {
     const first = ST.posVersion < 0;
@@ -1355,7 +1437,7 @@ for (const id of ["tSpace"]) $(id).addEventListener("change", () => { three.rebu
 for (const id of ["tRender"]) $(id).addEventListener("change", () => three.rebuildAll());
 for (const id of ["tLat", "tCell", "tLab", "tAx", "tEwald", "tLatN", "tLatTol"]) $(id).addEventListener("change", () => three.scaffold());
 for (const id of ["tOpa", "tPt", "pFocus"]) $(id).addEventListener("input", () => three.updateUniforms());
-const redrawAll = () => { det.draw(); refreshDerived(); trace.draw(); };
+const redrawAll = () => { det.draw(); refreshDerived(); trace.draw(); hist.draw(); };
 // colour ranges: a new channel, scale or percentile restarts every pane's range;
 // the sidebar's range mode and manual limits are applied to all panes
 const allCS = () => Object.values(CS);
@@ -1376,24 +1458,145 @@ attachZoom($("cDet"), () => det.view, det.zoom, redrawDet, ev => !ev.shiftKey);
 attachZoom($("cCut"), () => cutView.view, cutView.zoom, () => cutView.rerender());
 attachZoom($("cAng"), () => angView.view, angView.zoom, () => angView.rerender());
 lineControls("pTr", trace.ctl, () => trace.draw(), [[0, "all frames"], [200, "last 200"], [1000, "last 1000"], [5000, "last 5000"]]);
-lineControls("pHist", hist.ctl, () => hist.draw(), [[0, "all positions"], [20, "last 20"], [50, "last 50"], [200, "last 200"]]);
+lineControls("pHist", hist.ctl, () => hist.draw(), [[0, "all blocks"], [20, "last 20"], [200, "last 200"], [1000, "last 1000"]]);
 attachLineZoom($("cTr"), trace.ctl, () => trace.draw());
 attachLineZoom($("cHist"), hist.ctl, () => hist.draw());
 for (const id of ["aMode", "aComb", "aRes", "aStored", "aLive"]) $(id).addEventListener("change", () => angView.draw());
 for (const id of ["pRes", "pExt"]) $(id).addEventListener("change", () => { cutView.draw(); planes.update3d(); });
 for (const id of ["trRoi", "trAvg"]) $(id).addEventListener("change", () => trace.draw());
-for (const id of ["hX", "hY", "hSplit"]) $(id).addEventListener("change", () => hist.draw());
+for (const id of ["hX", "hY", "hSplit"]) $(id).addEventListener("change", () => { hist.ctl.zoom = null; hist.ctl.cur = null; hist.options(); hist.draw(); trace.poll().catch(() => {}); });
 $("dRoi").addEventListener("change", () => det.draw());
 $("toggle").onclick = () => { $("side").classList.toggle("collapsed"); };
 document.querySelectorAll(".mx").forEach(b => b.onclick = () => { b.closest(".pane").classList.toggle("max"); setTimeout(redrawAll, 30); });
-// pane toggles
+
+// ============================================================================ tiling layout
+// Columns side by side, each a stack of panes; w and h are fractions. Panes
+// not in the layout are hidden. Drag a pane by its title bar onto another
+// (left / right edge: a new column beside it; top / bottom: above / below it
+// in its column; middle: swap), drag the gaps to resize. Kept in localStorage.
+const lay = {
+  KEY: "jfview.layout.v1",
+  DEFAULT: { cols: [{ w: 0.5, panes: [{ id: "pDet", h: 1 }] }, { w: 0.5, panes: [{ id: "pHist", h: 1 }] }] },
+  MIN: 0.08,
+  cols: null,
+  redraw: debounce(() => redrawAll(), 60),
+  ids() { return this.cols.flatMap(c => c.panes.map(p => p.id)); },
+  load() {
+    try {
+      const L = JSON.parse(localStorage.getItem(this.KEY) || "null"), ok = new Set([...document.querySelectorAll(".pane")].map(p => p.id));
+      if (L && L.cols && L.cols.length && L.cols.every(c => c.panes && c.panes.length && c.panes.every(p => ok.has(p.id))) &&
+          new Set(L.cols.flatMap(c => c.panes.map(p => p.id))).size === L.cols.flatMap(c => c.panes).length) { this.cols = L.cols; return; }
+    } catch (e) { /* default */ }
+    this.reset(false);
+  },
+  reset(apply = true) { this.cols = JSON.parse(JSON.stringify(this.DEFAULT.cols)); if (apply) this.apply(); },
+  norm() {
+    this.cols = this.cols.filter(c => c.panes.length);
+    const sw = this.cols.reduce((a, c) => a + c.w, 0) || 1;
+    for (const c of this.cols) { c.w /= sw; const sh = c.panes.reduce((a, p) => a + p.h, 0) || 1; c.panes.forEach(p => p.h /= sh); }
+  },
+  find(id) { for (const c of this.cols) { const i = c.panes.findIndex(p => p.id === id); if (i >= 0) return { c, i }; } return null; },
+  remove(id) {
+    const f = this.find(id); if (!f) return;
+    const { c, i } = f, [p] = c.panes.splice(i, 1);
+    if (c.panes.length) c.panes[Math.max(0, i - 1)].h += p.h;
+    else { const j = this.cols.indexOf(c); this.cols.splice(j, 1); if (this.cols.length) this.cols[Math.max(0, j - 1)].w += c.w; }
+  },
+  add(id) {   // a shown pane: a new column while there are fewer than 3, else below in the column with the fewest panes
+    if (this.find(id)) return;
+    if (this.cols.length < 3) { const n = this.cols.length; this.cols.forEach(c => c.w *= n / (n + 1)); this.cols.push({ w: 1 / (n + 1), panes: [{ id, h: 1 }] }); }
+    else { const c = this.cols.reduce((a, b) => b.panes.length < a.panes.length ? b : a); const k = c.panes.length; c.panes.forEach(p => p.h *= k / (k + 1)); c.panes.push({ id, h: 1 / (k + 1) }); }
+  },
+  move(id, target, zone) {
+    if (id === target) return;
+    if (zone === "swap") { const a = this.find(id), b = this.find(target); [a.c.panes[a.i].id, b.c.panes[b.i].id] = [target, id]; return; }
+    this.remove(id); this.norm();
+    const t = this.find(target); if (!t) return;
+    if (zone === "left" || zone === "right") {
+      const j = this.cols.indexOf(t.c), w = t.c.w / 2; t.c.w = w;
+      this.cols.splice(zone === "left" ? j : j + 1, 0, { w, panes: [{ id, h: 1 }] });
+    } else {
+      const p = t.c.panes[t.i], h = p.h / 2; p.h = h;
+      t.c.panes.splice(zone === "top" ? t.i : t.i + 1, 0, { id, h });
+    }
+  },
+  apply() {
+    this.norm();
+    const shown = new Set(this.ids()), main = $("main");
+    main.querySelectorAll(".split").forEach(e => e.remove());
+    document.querySelectorAll(".pane").forEach(p => p.classList.toggle("hidden", !shown.has(p.id)));
+    const pct = v => `${(v * 100).toFixed(3)}%`;
+    let x = 0;
+    this.cols.forEach((c, ci) => {
+      let y = 0;
+      c.panes.forEach((p, pi) => {
+        Object.assign($(p.id).style, { left: `calc(${pct(x)} + 2px)`, top: `calc(${pct(y)} + 2px)`, width: `calc(${pct(c.w)} - 4px)`, height: `calc(${pct(p.h)} - 4px)` });
+        y += p.h;
+        if (pi < c.panes.length - 1) this.splitter("h", { left: `calc(${pct(x)} + 2px)`, width: `calc(${pct(c.w)} - 4px)`, top: `calc(${pct(y)} - 4px)` }, c.panes[pi], c.panes[pi + 1]);
+      });
+      x += c.w;
+      if (ci < this.cols.length - 1) this.splitter("v", { top: "0", height: "100%", left: `calc(${pct(x)} - 4px)` }, c, this.cols[ci + 1]);
+    });
+    document.querySelectorAll("#paneToggles input").forEach(cb => cb.checked = shown.has(cb.dataset.pane));
+    try { localStorage.setItem(this.KEY, JSON.stringify({ cols: this.cols })); } catch (e) { /* private mode */ }
+    this.redraw();
+  },
+  splitter(dir, style, a, b) {   // drag moves the boundary between a and b (columns: w, panes: h)
+    const e = document.createElement("div"), key = dir === "v" ? "w" : "h";
+    e.className = "split " + dir; Object.assign(e.style, style); $("main").appendChild(e);
+    e.addEventListener("mousedown", ev => {
+      ev.preventDefault(); e.classList.add("act");
+      const r = $("main").getBoundingClientRect(), size = dir === "v" ? r.width : r.height;
+      // a pane's h is a fraction of its column, the column's height is the main area's
+      const p0 = dir === "v" ? ev.clientX : ev.clientY, a0 = a[key], b0 = b[key];
+      const mv = m => {
+        const d = ((dir === "v" ? m.clientX : m.clientY) - p0) / size;
+        const na = Math.max(this.MIN, Math.min(a0 + b0 - this.MIN, a0 + d)); a[key] = na; b[key] = a0 + b0 - na;
+        this.apply();
+      };
+      const up = () => { window.removeEventListener("mousemove", mv); window.removeEventListener("mouseup", up); e.classList.remove("act"); };
+      window.addEventListener("mousemove", mv); window.addEventListener("mouseup", up);
+    });
+  },
+  dragPanes() {
+    const hint = $("dropHint");
+    const zoneOf = (pane, ev) => {
+      const r = pane.getBoundingClientRect(), fx = (ev.clientX - r.left) / r.width, fy = (ev.clientY - r.top) / r.height;
+      if (fx < 0.25) return "left"; if (fx > 0.75) return "right"; if (fy < 0.3) return "top"; if (fy > 0.7) return "bottom"; return "swap";
+    };
+    const target = ev => { const el = document.elementFromPoint(ev.clientX, ev.clientY); const p = el && el.closest && el.closest(".pane"); return p && !p.classList.contains("max") ? p : null; };
+    document.querySelectorAll(".pane > .ph").forEach(ph => ph.addEventListener("mousedown", ev => {
+      if (ev.button !== 0 || ev.target.closest("input,select,button,label,.sync")) return;
+      const pane = ph.parentElement; if (pane.classList.contains("max")) return;
+      const x0 = ev.clientX, y0 = ev.clientY; let on = false, drop = null;
+      const mv = m => {
+        if (!on && Math.abs(m.clientX - x0) + Math.abs(m.clientY - y0) < 6) return;
+        on = true; pane.classList.add("dragging"); document.body.style.cursor = "grabbing";
+        const t = target(m); drop = null; hint.style.display = "none";
+        if (!t || t === pane) return;
+        const z = zoneOf(t, m), r = t.getBoundingClientRect(), mr = $("main").getBoundingClientRect();
+        let L = r.left - mr.left, T = r.top - mr.top, W = r.width, H = r.height;
+        if (z === "left") W /= 2; if (z === "right") { L += W / 2; W /= 2; } if (z === "top") H /= 2; if (z === "bottom") { T += H / 2; H /= 2; }
+        Object.assign(hint.style, { display: "block", left: L + "px", top: T + "px", width: W + "px", height: H + "px" });
+        drop = { id: t.id, z };
+      };
+      const up = () => {
+        window.removeEventListener("mousemove", mv); window.removeEventListener("mouseup", up);
+        pane.classList.remove("dragging"); document.body.style.cursor = ""; hint.style.display = "none";
+        if (drop) { this.move(pane.id, drop.id, drop.z); this.apply(); }
+      };
+      window.addEventListener("mousemove", mv); window.addEventListener("mouseup", up);
+    }));
+  },
+};
 document.querySelectorAll(".pane").forEach(p => {
   const l = document.createElement("label"); l.className = "w";
-  l.innerHTML = `<input type="checkbox" checked> ${p.dataset.name}`;
-  l.querySelector("input").onchange = ev => { p.classList.toggle("hidden", !ev.target.checked); setTimeout(redrawAll, 30); };
+  l.innerHTML = `<input type="checkbox" data-pane="${p.id}"> ${p.dataset.name}`;
+  l.querySelector("input").onchange = ev => { if (ev.target.checked) lay.add(p.id); else lay.remove(p.id); lay.apply(); };
   $("paneToggles").appendChild(l);
 });
-$("sCols").onchange = () => { $("main").style.gridTemplateColumns = `repeat(${$("sCols").value}, 1fr)`; setTimeout(redrawAll, 30); };
+$("layReset").onclick = () => lay.reset();
+lay.load(); lay.dragPanes(); lay.apply();
 new ResizeObserver(debounce(redrawAll, 100)).observe($("main"));
 window.addEventListener("keydown", ev => {
   if (ev.target.tagName === "INPUT") return;

@@ -400,9 +400,11 @@ class JFStreamReceiver:
                     continue
                 frame, pulse = metadata.get("frame"), metadata.get("pulse_id")
                 if block and ref is None:
-                    if not head.startswith(FRAME_HEADER_PREFIX) or not isinstance(frame, int):
+                    # the prefix filter needs the frame number right after it, digits
+                    # only (compact json, as sf-stream writes it: no space)
+                    if not (head.startswith(FRAME_HEADER_PREFIX + str(frame).encode()) and isinstance(frame, int)):
                         unsubscribe(b"")
-                        self.state = (f"error: header does not start with {FRAME_HEADER_PREFIX.decode()}, "
+                        self.state = (f"error: header does not start with {FRAME_HEADER_PREFIX.decode()}<frame number>, "
                                       "block mode impossible on this stream (block=0 for the full stream)")
                         self._stop.wait(2)
                         continue
@@ -988,25 +990,45 @@ class JungfrauLive:
         img = self.image(n, new, timeout)
         return {k: getattr(r, what)(img) for k, r in self.rois.items()}
 
-    def rois_to_dap(self, names=None):
-        """Use these ROIs in DAP (roi_intensities, data_online_processing_roiN).
+    def rois_to_dap(self, names=None, rois=None):
+        """Use these ROIs in DAP (roi_intensities, data_online_processing_roiN),
+        in this order; DAP's other settings are kept (read fresh first).
 
-        Changes the DAP settings of the running detector, so it is refused
-        unless ``JungfrauLive.allow_dap_write`` is set to True first."""
+        ``rois``: {name: (x1, x2, y1, y2)} instead of jf.live's own (the
+        viewer's "ROIs -> DAP" passes its ROIs). Changes the DAP settings of
+        the running detector, so it is refused unless
+        ``JungfrauLive.allow_dap_write`` is set to True first."""
         if not self.allow_dap_write:
             raise PermissionError(
                 "jf.live does not change DAP settings by default. To copy these ROIs to DAP, "
                 "set JungfrauLive.allow_dap_write = True (or use jf.set_dap_rois directly).")
         if self._jf is None:
             raise RuntimeError("not attached to a Jungfrau")
-        names = names or list(self.rois)
-        self._jf.set_dap_rois(*(self.rois[n].as_dap() for n in names))
-        return {i: n for i, n in enumerate(names)}
+        if rois is None:
+            names = names or list(self.rois)
+            rois = {n: self.rois[n].as_dap() for n in names}
+        rois = {n: [int(v) for v in r] for n, r in rois.items()}
+        params = self._jf.get_dap_settings(force=True)
+        if not params:
+            raise RuntimeError(f"could not read the DAP settings of {self._name()} (broker)")
+        params = dict(params)
+        for i, key in enumerate(("roi_x1", "roi_x2", "roi_y1", "roi_y2")):
+            params[key] = [r[i] for r in rois.values()]
+        if not self._jf.set_dap_settings(params):
+            raise RuntimeError(f"the broker did not accept the DAP settings of {self._name()}")
+        return {i: n for i, n in enumerate(rois)}
+
+    def dap_rois(self, fresh=True):
+        """The ROIs DAP uses now: [[x1, x2, y1, y2], ...] (only reads)."""
+        if self._jf is None:
+            raise RuntimeError("not attached to a Jungfrau")
+        d = self._jf.get_dap_settings(force=fresh) or {}
+        return [[int(v) for v in r] for r in zip(d.get("roi_x1", []), d.get("roi_x2", []),
+                                                  d.get("roi_y1", []), d.get("roi_y2", []))]
 
     def rois_from_dap(self):
         """The ROIs DAP uses now, as dap0, dap1, ..."""
-        d = self._jf.settings_dap._base_dict()
-        for i, r in enumerate(zip(d.get("roi_x1", []), d.get("roi_x2", []), d.get("roi_y1", []), d.get("roi_y2", []))):
+        for i, r in enumerate(self.dap_rois(fresh=False)):
             self.rois[f"dap{i}"] = Roi(*r, name=f"dap{i}")
         self.save()
         return dict(self.rois)

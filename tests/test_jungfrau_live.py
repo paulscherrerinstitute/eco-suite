@@ -107,13 +107,30 @@ def stream():
 
 
 class FakeJF:
+    """Jungfrau's DAP settings API: get_dap_settings(force) -> dict,
+    set_dap_settings(dict) -> the broker answer when ok, else None."""
+
     jf_id = "JFTEST"
 
     def __init__(self):
-        self.dap_rois = None
+        self.dap = {"threshold": 3.0, "roi_x1": [1], "roi_x2": [2], "roi_y1": [3], "roi_y2": [4]}
+        self.writes = 0
+        self.accept = True
 
-    def set_dap_rois(self, *rois):
-        self.dap_rois = rois
+    def get_dap_settings(self, force=False):
+        return dict(self.dap)
+
+    def set_dap_settings(self, params):
+        if not self.accept:
+            return None
+        self.writes += 1
+        self.dap = dict(params)
+        return {"status": "ok"}
+
+    @property
+    def dap_rois(self):
+        d = self.dap
+        return tuple(zip(d["roi_x1"], d["roi_x2"], d["roi_y1"], d["roi_y2"]))
 
 
 def test_receive_frames_and_rois(stream, tmp_path):
@@ -138,10 +155,17 @@ def test_receive_frames_and_rois(stream, tmp_path):
         # DAP is never written unless explicitly enabled
         with pytest.raises(PermissionError, match="allow_dap_write"):
             live.rois_to_dap()
-        assert jf.dap_rois is None
+        assert jf.writes == 0
         live.allow_dap_write = True
         assert live.rois_to_dap() == {0: "peak"}
         assert jf.dap_rois == ((30, 40, 10, 20),)
+        assert jf.dap["threshold"] == 3.0          # the other DAP settings are kept
+        assert live.dap_rois() == [[30, 40, 10, 20]]
+        assert live.rois_to_dap(rois={"a": (1, 5, 2, 6), "b": (7, 9, 8, 10)}) == {0: "a", 1: "b"}
+        assert jf.dap_rois == ((1, 5, 2, 6), (7, 9, 8, 10))
+        jf.accept = False
+        with pytest.raises(RuntimeError, match="did not accept"):
+            live.rois_to_dap()
     finally:
         live.disconnect()
 
@@ -269,16 +293,20 @@ def test_block_mode_on_a_stream_without_frame_numbers():
     ctx = zmq.Context()
     pub = ctx.socket(zmq.PUB)
     addr = f"tcp://127.0.0.1:{pub.bind_to_random_port('tcp://127.0.0.1')}"
-    r = JFStreamReceiver(addr, block=10).start()
     try:
-        t0 = time.time()
-        while "error" not in r.state and time.time() - t0 < 5:
-            pub.send_multipart([json.dumps({"type": "uint16", "shape": [2, 2], "pulse_id": 1}).encode(), bytes(8)])
-            time.sleep(0.02)
-        assert "block mode impossible" in r.state
-        assert r.n_received == 0
+        # no frame number; and one that is not compact json ('"frame": 5', the prefix never matches)
+        for meta in ({"type": "uint16", "shape": [2, 2], "pulse_id": 1}, {"frame": 5, "type": "uint16", "shape": [2, 2]}):
+            r = JFStreamReceiver(addr, block=10).start()
+            try:
+                t0 = time.time()
+                while "error" not in r.state and time.time() - t0 < 5:
+                    pub.send_multipart([json.dumps(meta).encode(), bytes(8)])
+                    time.sleep(0.02)
+                assert "block mode impossible" in r.state
+                assert r.n_received == 0
+            finally:
+                r.stop()
     finally:
-        r.stop()
         pub.close(0)
         ctx.term()
 

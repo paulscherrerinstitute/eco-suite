@@ -40,6 +40,14 @@ python scripts/make_jfview_mockup.py jfview_mockup.html
 
 ## What the page offers
 
+The page opens with two panes side by side: the detector and "ROI vs
+parameter" (against time). The others are switched on under "Panes". Panes
+are tiled. Drag one by its title bar onto another: dropping it on a left or
+right edge puts it in a new column, top or bottom stacks it above or below,
+and the middle swaps the two. Drag the gaps between panes to resize them.
+"Reset layout" returns to the two panes. The layout is kept in the browser
+(per address and port).
+
 | Pane | Contents |
 |---|---|
 | Detector | Last frame, mean since the diffractometer last moved, laser on, laser off, on−off, (on−off)/off. Colour maps, lin/sqrt/log/asinh scales, a diverging map for differences, percentile or manual range. Hover readout of 2θ, azimuth, γ/δ, \|q\| and h k l. Shift-drag draws a ROI, which is written back to `jf.live`. |
@@ -47,8 +55,30 @@ python scripts/make_jfview_mockup.py jfview_mockup.html
 | Planes | Cutting planes in h k l: presets HK, HL, KL, HHL or any u, v, w. Each plane has an offset slider (or is dragged in 3D by its handle), a thickness and a snap. Focus dimming of everything off the plane. |
 | Plane cut | The stored intensity within the slab of the selected plane, as a 2D map in plane coordinates. |
 | Angular map | Every pixel seen so far at its detector angles: γ/δ (cartesian), γ/δ polar (a sky map: δ = 0 on the outer circle, 90° in the centre, γ around, beam at the top), polar (2θ radial, azimuth around), cake (2θ vs azimuth), \|q\| vs azimuth. Combine as mean, max or latest. |
-| ROI trace | ROI sums per frame, coloured laser on / off. |
-| ROI vs parameter | One point per diffractometer position (or per watched parameter): on, off, on−off. |
+| ROI trace | ROI sums per frame, coloured laser on / off (off by default). |
+| ROI vs parameter | x = **time** (the default): one point per block, the mean of its frames, split into laser on / off; in the full stream one point per frame. Any other x (position, angles, watched parameters, energy): one point per diffractometer position, the mean of all its frames: on, off, on−off. |
+
+### ROIs and DAP
+
+ROIs drawn in the page go to `jf.live` (with "auto → eco", or "→ eco").
+**ROIs → DAP** writes the ROIs shown in the page, in their order, into the
+detector's DAP settings (`roi_x1 … roi_y2`, so DAP's `roi_intensities`
+follow that order), after a confirmation that lists them. The other DAP
+settings are kept: they are read from the broker just before the write.
+The write is done by the eco session (the jfview process never talks to
+DAP), through `jf.live.rois_to_dap()`. That method refuses unless the
+session allows it:
+
+```python
+from eco.detector.jungfrau_live import JungfrauLive
+JungfrauLive.allow_dap_write = True     # every detector; or jf.live.allow_dap_write = True
+```
+
+The page shows whether writes are allowed and the result of the last write
+(or its error). **show DAP ROIs** (also "DAP" in the detector header) draws
+the ROIs DAP uses now, dotted, as DAP 0, 1, …. The eco session reads them from
+the broker only while a page has this on, at most every 10 s. The broker is
+single-threaded, so it is not polled faster than that.
 
 ## Scales, zoom and ranges
 
@@ -61,7 +91,7 @@ Every plot has its own range control in its header:
   all panes at once, and its percentiles define "auto". The 3D view uses the
   detector's range.
 - **Line plots** (ROI trace, ROI vs parameter): x window (all, or the latest N
-  frames or positions, scrolling), y `auto`, `grow`, `hold` or `manual`, log y,
+  frames, blocks or positions, scrolling), y `auto`, `grow`, `hold` or `manual`, log y,
   and ↺.
 - **Mouse:** the wheel zooms (on line plots x; shift-wheel y), drag pans,
   shift-drag on a line plot zooms to a box, and double-click returns to the
@@ -157,6 +187,7 @@ clears the stored data on the server. The 3D patches live in the page ("clear 3D
 | `GET /api/history` | per-position ROI sums and parameters |
 | `POST /api/position` | angles, energy, matrices, parameters (from the client) |
 | `POST /api/config` | geometry, ROIs, bin, laser key, planes, address, block, interval |
+| `POST /api/dap` | `{show}`: eco reads DAP's ROIs for the page; `{write: true}`: eco writes the viewer's ROIs to DAP (only with `allow_dap_write`) |
 | `POST /api/roi`, `/api/reset`, `/api/acquire`, `/api/stop` | |
 
 ## Untested on the beamline
