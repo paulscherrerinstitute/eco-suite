@@ -102,3 +102,27 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # A second copy of the journal on the shared tree, so the server can be
+    # diagnosed from a workstation instead of an ssh session on the console.
+    # Best-effort by design: see eco.utilities.logs - the default root is on
+    # Kerberized NFS, and a server whose ticket has expired is exactly the
+    # one you want a log from, so a failure here must not stop it serving.
+    try:
+        from eco.utilities import logs as _eco_logs
+
+        path = _eco_logs.install_file_logging(
+            f"status-server-{args.mode}",
+            level=getattr(logging, str(args.log_level).upper(), logging.INFO),
+            components={
+                # One line per HTTP request; in the journal it buries
+                # everything else.
+                "werkzeug": "requests",
+                "eco.status_server.namespace_store": "namespace",
+                "eco.epics_utils.ca_tuning": "ca",
+            },
+        )
+        if path:
+            logger.info("also logging to %s", path)
+    except Exception:  # noqa: BLE001
+        logger.warning("could not set up file logging", exc_info=True)
+
