@@ -55,6 +55,16 @@ usage: $(basename "$0") <command> [options]
                                  (nothing running anywhere) start fresh
                                  here - never starts a redundant second
                                  one next to an already-healthy remote.
+  replace [-f] [-- <extra args>]
+                                 replace the running server *without an
+                                 outage*: start a second instance that
+                                 initializes (minutes) while the old one
+                                 keeps serving, then takes the port and
+                                 asks the old one to retire. The old one
+                                 refuses to go while it is recording a
+                                 run, so this can wait - watch its log.
+                                 Needs an incumbent on THIS host that
+                                 already supports handover (see below).
   respawn [-w] [-d delay]       POST /admin/restart to \$URL: the server
                                  re-execs *itself* (os.execv) wherever it
                                  actually runs - unlike restart/stop/start
@@ -76,6 +86,14 @@ Environment (current values):
   ECO_STATUS_SERVER_PYTHON=$PYTHON
   ECO_STATUS_SERVER_URL=$URL
   ECO_STATUS_SERVER_LOG=$LOG
+
+Note on 'replace': a handover needs both instances on the same host (the
+port is shared via SO_REUSEPORT, which is per-host), and needs the
+incumbent to have been started with handover support - i.e. with a
+version of eco that sets SO_REUSEPORT on its listening socket. A server
+started before that has to be restarted the ordinary way once; every
+replacement after that is seamless. 'replace' checks both up front
+rather than finding out after a multi-minute init.
 EOF
 }
 
@@ -474,6 +492,88 @@ raise SystemExit(1)
 PYEOF
 }
 
+# Replace the running server with a new one without an outage: the new
+# instance initializes *before* binding, compares itself against the one
+# already serving, takes the port with SO_REUSEPORT and only then asks the
+# old one to retire. See eco/status_server/DESIGN.md section 16, and
+# handover.py for the sequence.
+#
+# Unlike `restart`/`respawn`, this deliberately starts a second process
+# while one is running, so it skips cmd_start's "already running" guard -
+# but it keeps the two checks that actually matter, because both fail only
+# after a multi-minute namespace init otherwise:
+#   - the incumbent has to be on THIS host (SO_REUSEPORT is per-host), and
+#   - the incumbent has to support handover at all. /health reporting a
+#     "retiring" field is the capability probe: a server from before this
+#     feature has no such field and did not set SO_REUSEPORT, so the new
+#     instance's bind would fail with EADDRINUSE at the very end.
+cmd_replace() {
+    local force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -f|--force) force=1; shift ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
+    done
+    check_prereqs
+
+    local url_host this_host
+    url_host="$(echo "$URL" | sed -E 's#^[a-zA-Z]+://([^:/]+).*#\1#')"
+    this_host="$(hostname -s)"
+
+    local health
+    health="$(curl -s --max-time 10 "$URL/health" 2>/dev/null || true)"
+    if [ -z "$health" ]; then
+        die "nothing is answering $URL/health - there is nothing to replace.
+  Use 'start' (or 'restart') instead."
+    fi
+    if [ "$url_host" != "$this_host" ] && [ "$force" -ne 1 ]; then
+        die "the server at \$URL runs on $url_host, not here ($this_host).
+  A handover shares one listening port between two processes, which only
+  works on the same host - run this on $url_host instead. ('respawn'
+  restarts it remotely, with the usual multi-minute gap.)"
+    fi
+    if ! echo "$health" | grep -q '"retiring"'; then
+        die "the server at $URL predates handover support (no 'retiring'
+  field in /health), so it did not set SO_REUSEPORT and the new instance
+  could not bind next to it. Restart it once the ordinary way:
+      $(basename "$0") respawn -w
+  Every replacement after that one is seamless."
+    fi
+    if echo "$health" | grep -q '"retiring":[[:space:]]*true'; then
+        die "that server is already retiring - a replacement is on its way in."
+    fi
+
+    local hlog="${LOG%.log}_handover.log"
+    export PYTHONPATH="$CHECKOUT${PYTHONPATH:+:$PYTHONPATH}"
+
+    # Under systemd, hand the new instance to a transient unit rather than
+    # nohup: the old unit exits 0 on its own (Restart=on-failure correctly
+    # leaves it alone) and this keeps the replacement supervised and
+    # logged in the journal like everything else. See DESIGN.md 16.7.
+    if managed_by_systemd && command -v systemd-run >/dev/null 2>&1; then
+        echo "starting the replacement as a transient systemd unit"
+        systemd-run --user --unit=eco-status-server-handover \
+            --setenv=PYTHONPATH="$PYTHONPATH" \
+            --setenv=EPICS_CA_ADDR_LIST="${EPICS_CA_ADDR_LIST:-}" \
+            "$PYTHON" -u -m eco.status_server --mode namespace \
+            --config "$CONFIG" --handover "$@"
+        echo "watch it with: journalctl --user -u eco-status-server-handover -f"
+        echo "note: the permanent unit goes inactive once it retires - see"
+        echo "  DESIGN.md section 16.7 for handing service back to it."
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$hlog")"
+    nohup "$PYTHON" -u -m eco.status_server --mode namespace \
+        --config "$CONFIG" --handover "$@" </dev/null >>"$hlog" 2>&1 &
+    echo "started replacement pid $! -> $hlog"
+    echo "it initializes for several minutes before taking the port; the"
+    echo "server now running keeps serving until then. Watch with:"
+    echo "  tail -f $hlog"
+}
+
 cmd_gui() {
     check_prereqs
     export PYTHONPATH="$CHECKOUT${PYTHONPATH:+:$PYTHONPATH}"
@@ -486,6 +586,7 @@ case "${1:-}" in
     start)   shift; cmd_start "$@" ;;
     stop)    cmd_stop ;;
     restart) shift; cmd_restart "$@" ;;
+    replace) shift; cmd_replace "$@" ;;
     respawn) shift; cmd_respawn "$@" ;;
     status)  cmd_status ;;
     wait)    shift; cmd_wait "$@" ;;

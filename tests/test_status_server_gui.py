@@ -214,3 +214,124 @@ def test_window_closes_normally_when_idle(win):
     ev = QtGui.QCloseEvent()
     win.closeEvent(ev)
     assert ev.isAccepted()
+
+
+# --------------------------------------------------------------------------
+# replacing the server in place (handover)
+
+
+def test_a_retiring_server_says_so_and_its_actions_go_away(win):
+    """Its uptime resets and its buttons stop working in a moment; saying
+    why beats looking like a fault."""
+    win._on_health(_health(retiring=False))
+    assert win.retiring_banner.isHidden()
+    assert win.btn_restart.isEnabled()
+
+    win._on_health(_health(retiring=True))
+    assert not win.retiring_banner.isHidden()
+    assert not win.btn_restart.isEnabled()
+    assert not win.btn_replace.isEnabled()
+
+
+def test_replace_is_offered_while_the_server_is_still_initializing(win):
+    """The one action that is *more* useful during a long init, not less -
+    it is what shortens the next one to nothing."""
+    win._on_health(_health(state="initializing", retiring=False))
+    assert not win.btn_restart.isEnabled()
+    assert win.btn_replace.isEnabled()
+
+
+def test_a_server_without_handover_support_cannot_be_replaced(win):
+    """No "retiring" field means it never set SO_REUSEPORT, so nothing can
+    bind beside it - the button has to say that rather than fail late."""
+    win._on_health(_health())  # no "retiring" key at all
+    assert not win.btn_replace.isEnabled()
+    assert "ordinary way" in win.btn_replace.toolTip()
+
+
+def test_replacing_a_server_on_another_host_hands_over_the_command(win, monkeypatch):
+    """The GUI is routinely opened from a workstation against a console's
+    server, and a handover is between two processes on one machine."""
+    from eco.status_server import gui as gui_module
+
+    shown = {}
+    monkeypatch.setattr(
+        gui_module.QtWidgets.QMessageBox, "information",
+        lambda parent, title, text: shown.setdefault("text", text))
+    ran = []
+    monkeypatch.setattr(gui_module.subprocess, "run",
+                        lambda *a, **k: ran.append(a))
+    monkeypatch.setattr(gui_module.socket, "gethostname", lambda: "my-laptop")
+
+    win._replace_in_place()
+
+    assert ran == [], "it must not start anything on the wrong machine"
+    assert "fake-host" in shown["text"]
+    assert "eco-status-server replace" in shown["text"]
+
+
+def test_replacing_on_the_servers_own_host_runs_the_cli(win, monkeypatch):
+    from eco.status_server import gui as gui_module
+
+    monkeypatch.setattr(gui_module.socket, "gethostname", lambda: "fake-host")
+    monkeypatch.setattr(gui_module.shutil, "which", lambda name: "/bin/eco-status-server")
+    monkeypatch.setattr(
+        gui_module.QtWidgets.QMessageBox, "question",
+        lambda *a, **k: gui_module.QtWidgets.QMessageBox.Yes)
+
+    calls = []
+
+    class Done:
+        returncode = 0
+        stdout = "started replacement pid 123"
+        stderr = ""
+
+    monkeypatch.setattr(gui_module.subprocess, "run",
+                        lambda cmd, **k: calls.append(cmd) or Done())
+
+    win._replace_in_place()
+
+    assert calls == [["/bin/eco-status-server", "replace"]]
+    assert "replacement starting" in win.action_status.text()
+
+
+def test_declining_the_confirmation_starts_nothing(win, monkeypatch):
+    from eco.status_server import gui as gui_module
+
+    monkeypatch.setattr(gui_module.socket, "gethostname", lambda: "fake-host")
+    monkeypatch.setattr(gui_module.shutil, "which", lambda name: "/bin/eco-status-server")
+    monkeypatch.setattr(
+        gui_module.QtWidgets.QMessageBox, "question",
+        lambda *a, **k: gui_module.QtWidgets.QMessageBox.No)
+    ran = []
+    monkeypatch.setattr(gui_module.subprocess, "run", lambda *a, **k: ran.append(a))
+
+    win._replace_in_place()
+    assert ran == []
+
+
+def test_a_refusal_from_the_cli_is_shown_not_swallowed(win, monkeypatch):
+    """Its refusals (wrong host, no handover support) are the whole
+    diagnosis - a silent failure here would be worse than no button."""
+    from eco.status_server import gui as gui_module
+
+    monkeypatch.setattr(gui_module.socket, "gethostname", lambda: "fake-host")
+    monkeypatch.setattr(gui_module.shutil, "which", lambda name: "/bin/eco-status-server")
+    monkeypatch.setattr(
+        gui_module.QtWidgets.QMessageBox, "question",
+        lambda *a, **k: gui_module.QtWidgets.QMessageBox.Yes)
+    warned = {}
+    monkeypatch.setattr(
+        gui_module.QtWidgets.QMessageBox, "warning",
+        lambda parent, title, text: warned.setdefault("text", text))
+
+    class Failed:
+        returncode = 1
+        stdout = ""
+        stderr = "eco-status-server: that server is already retiring"
+
+    monkeypatch.setattr(gui_module.subprocess, "run", lambda cmd, **k: Failed())
+
+    win._replace_in_place()
+    assert "already retiring" in warned["text"]
+    assert "refused" in win.action_status.text()

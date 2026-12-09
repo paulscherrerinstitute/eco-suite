@@ -1172,3 +1172,32 @@ process, nginx-style). Until then the permanent unit is inactive for as
 long as a hand-started instance is serving, which is visible in
 `systemctl --user status` and worth knowing before someone concludes the
 server is down.
+
+### 16.8 How to actually run one
+
+```bash
+eco-status-server replace          # on the server's own host
+```
+
+It refuses up front rather than after a multi-minute init when the
+handover cannot work: nothing answering `/health`, an incumbent on a
+different host (the port is shared via `SO_REUSEPORT`, which is
+per-host), an incumbent already retiring, or — the one people will hit
+first — an incumbent whose `/health` has no `retiring` field, which means
+it predates this and never set `SO_REUSEPORT`. That last case is the
+one-time ordinary restart the bootstrap needs.
+
+Under systemd it starts the replacement as a transient unit
+(`systemd-run --user --unit=eco-status-server-handover`) rather than with
+`nohup`, so it stays supervised and in the journal; otherwise it detaches
+to `$ECO_STATUS_SERVER_LOG` with a `_handover` suffix.
+
+The GUI (`eco-status-server gui`) has the same action as **Replace in
+place…**, enabled only when `/health` reports a `retiring` field, and
+greyed out with an explanatory tooltip when it does not. Because the
+handover is between two processes on one machine and the GUI is usually
+opened from a workstation, it only *launches* anything when it happens to
+be running on the server's host; otherwise it hands over the exact
+command to run there. It also shows a banner while a server is retiring,
+since that server's uptime, instance id and buttons all change in a way
+that otherwise looks like a fault.

@@ -19,8 +19,12 @@ freezing the window.
 from __future__ import annotations
 
 import argparse
+import shutil
+import socket
+import subprocess
 import sys
 import time
+from urllib.parse import urlparse
 
 from qtpy import QtCore, QtGui, QtWidgets
 
@@ -37,6 +41,16 @@ COLOR_OK = "#2e7d32"
 COLOR_WARN = "#b26a00"
 COLOR_BAD = "#b71c1c"
 COLOR_MUTED = "#757575"
+
+REPLACE_TOOLTIP = (
+    "Start a second instance that initializes while this one keeps serving, "
+    "then takes the port - no outage."
+)
+NO_HANDOVER_TOOLTIP = (
+    "This server predates handover support (no 'retiring' field in /health), "
+    "so it did not set SO_REUSEPORT and nothing can bind beside it. Restart "
+    "it once the ordinary way; replacements after that are seamless."
+)
 
 STATE_COLOR = {
     "ready": COLOR_OK,
@@ -187,6 +201,22 @@ class StatusServerMonitor(QtWidgets.QWidget):
         self.required_banner.hide()
         layout.addWidget(self.required_banner)
 
+        # A retiring server is about to be replaced by one that is already
+        # bound to the same port (see handover.py). Worth saying plainly:
+        # its uptime resets, its instance_id changes and its buttons stop
+        # working, none of which means anything is wrong.
+        self.retiring_banner = QtWidgets.QLabel(
+            "this instance is retiring - a replacement has taken the port "
+            "and this process exits in a moment"
+        )
+        self.retiring_banner.setWordWrap(True)
+        self.retiring_banner.setStyleSheet(
+            f"background-color: {COLOR_WARN}; color: black; font-weight: bold; "
+            "padding: 6px; border-radius: 3px;"
+        )
+        self.retiring_banner.hide()
+        layout.addWidget(self.retiring_banner)
+
         self.other_failed_label = QtWidgets.QLabel("")
         self.other_failed_label.setWordWrap(True)
         self.other_failed_label.setStyleSheet(f"color: {COLOR_WARN};")
@@ -210,10 +240,18 @@ class StatusServerMonitor(QtWidgets.QWidget):
         self.btn_failed = QtWidgets.QPushButton("Reinit failed")
         self.btn_full = QtWidgets.QPushButton("Reinit full")
         self.btn_restart = QtWidgets.QPushButton("Restart process")
+        self.btn_replace = QtWidgets.QPushButton("Replace in place...")
+        self.btn_restart.setToolTip(
+            "Re-exec this process: the port comes back at once but cannot "
+            "serve for the minutes init_all() takes."
+        )
+        self.btn_replace.setToolTip(REPLACE_TOOLTIP)
         self.btn_failed.clicked.connect(lambda: self._start_reinit("failed"))
         self.btn_full.clicked.connect(lambda: self._start_reinit("full"))
         self.btn_restart.clicked.connect(lambda: self._start_reinit("restart"))
-        for b in (self.btn_failed, self.btn_full, self.btn_restart):
+        self.btn_replace.clicked.connect(self._replace_in_place)
+        for b in (self.btn_failed, self.btn_full, self.btn_restart,
+                  self.btn_replace):
             buttons.addWidget(b)
         buttons.addStretch(1)
         layout.addLayout(buttons)
@@ -298,9 +336,23 @@ class StatusServerMonitor(QtWidgets.QWidget):
             else:
                 label.setText("-" if v is None else str(v))
 
+        retiring = bool(h.get("retiring"))
+        self.retiring_banner.setVisible(retiring)
+
         busy = state in ("importing", "initializing", "reinitializing")
         for b in (self.btn_failed, self.btn_full, self.btn_restart):
-            b.setEnabled(not busy and self._reinit_worker is None)
+            b.setEnabled(not busy and self._reinit_worker is None and not retiring)
+        # Replacing is the one action that still makes sense *while* the
+        # server is busy initializing - that is the situation it fixes. A
+        # server already retiring has nothing left to replace, and one
+        # whose /health has no "retiring" field at all predates handover
+        # support, so it did not set SO_REUSEPORT and nothing could bind
+        # beside it (handover.py's bootstrap note).
+        supports_handover = "retiring" in h
+        self.btn_replace.setEnabled(supports_handover and not retiring)
+        self.btn_replace.setToolTip(
+            REPLACE_TOOLTIP if supports_handover else NO_HANDOVER_TOOLTIP
+        )
 
     def _on_health_failed(self, message: str):
         self.dot.setStyleSheet(f"color: {COLOR_BAD}; font-size: 16px;")
@@ -338,6 +390,79 @@ class StatusServerMonitor(QtWidgets.QWidget):
         self.table.resizeColumnsToContents()
 
     # -- actions -----------------------------------------------------------
+
+    def _server_host(self):
+        return (urlparse(self.base_url).hostname or "").split(".")[0]
+
+    def _replace_in_place(self):
+        """Start a replacement that takes over without an outage.
+
+        The handover is between two processes on one host, so this can
+        only *launch* anything when the GUI happens to run on the
+        server's host. Everywhere else it hands over the exact command
+        instead of pretending it can act at a distance - the GUI is
+        routinely opened from a workstation against a console's server.
+        """
+        host = self._server_host()
+        here = socket.gethostname().split(".")[0]
+        command = "eco-status-server replace"
+
+        if host and host != here:
+            QtWidgets.QMessageBox.information(
+                self, "Replace in place",
+                f"The server runs on {host}, this GUI on {here}.\n\n"
+                "A handover shares one listening port between two "
+                "processes, which only works on the same machine. Run "
+                f"this on {host}:\n\n    {command}\n\n"
+                "It initializes for several minutes while the current "
+                "server keeps serving, then takes the port. "
+                "(\"Restart process\" works from here, but costs the "
+                "usual multi-minute gap.)",
+            )
+            return
+
+        exe = shutil.which("eco-status-server")
+        if exe is None:
+            QtWidgets.QMessageBox.information(
+                self, "Replace in place",
+                "eco-status-server is not on this PATH, so this button "
+                f"cannot start the replacement. Run it yourself:\n\n    {command}",
+            )
+            return
+
+        reply = QtWidgets.QMessageBox.question(
+            self, "Replace in place",
+            "Start a second server that initializes alongside this one "
+            "and then takes the port?\n\n"
+            "- the server running now keeps serving the whole time\n"
+            "- it is asked to retire only once the new one is ready and "
+            "at least as complete\n"
+            "- it refuses to go while it is recording a run, so this can "
+            "legitimately take a while\n\n"
+            f"Runs: {exe} replace",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if reply != QtWidgets.QMessageBox.Yes:
+            return
+
+        try:
+            proc = subprocess.run(
+                [exe, "replace"], capture_output=True, text=True, timeout=60,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.action_status.setText(f"replace failed to start: {exc}")
+            return
+        out = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode != 0:
+            # The CLI's own refusals are the useful message here (wrong
+            # host, an incumbent without handover support, ...).
+            QtWidgets.QMessageBox.warning(self, "Replace in place", out.strip())
+            self.action_status.setText("replace refused - see the message")
+            return
+        self.action_status.setText(
+            "replacement starting; it takes over when ready (minutes)"
+        )
 
     def _start_reinit(self, mode: str):
         if self._reinit_worker is not None:

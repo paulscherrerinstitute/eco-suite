@@ -260,8 +260,14 @@ class StatusServer(Assembly):
 
     def restart(self, wait=True, timeout=1800, progress=True):
         """Re-exec the server process - the only way to pick up new code.
-        Costs a full init_all() (minutes); see StatusServerClient.restart's
-        own docstring."""
+        Costs a full init_all() (minutes) during which the port answers but
+        cannot serve status; see StatusServerClient.restart's own docstring.
+
+        To pick up new code *without* that gap, run `eco-status-server
+        replace` on the server's own host instead: a second instance
+        initializes while this one keeps serving, then takes the port
+        (status_server/DESIGN.md section 16). It has to be started on that
+        host, which is why there is no method for it here."""
         return self._client.restart(wait=wait, timeout=timeout, progress=progress)
 
     def reinit(self, mode="failed", wait=True, **kwargs):
