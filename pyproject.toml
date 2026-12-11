@@ -8,6 +8,7 @@
 #   * [project.optional-dependencies] -> everything "complicated":
 #       - gui      : desktop / notebook widget stacks
 #       - sheets   : Google-sheets / spreadsheet export helpers
+#       - voice    : `%ei listen` speech input (local Whisper + microphone)
 #       - hardware : Raspberry-Pi / serial hardware (import-guarded in code)
 #       - psi      : git-only PSI/lab packages (no PyPI release)
 #       - docs     : Sphinx doc build
@@ -85,6 +86,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+voice = [
+    "faster-whisper",
+    "sounddevice",
+]
 gui = [
     "ipywidgets",
     "ipyevents",
@@ -155,6 +160,11 @@ dev = [
 # package) so that starting it does not import eco/__init__.py.
 [project.scripts]
 eco = "eco_cli:main"
+
+# %ei (expi, "experiment intelligence") finds what a package tells it about
+# itself through this group (see eco/ei_host.py); escape lists its own.
+[project.entry-points."expi.hosts"]
+eco = "eco.ei_eco:EcoHost"
 
 [project.urls]
 Homepage = "https://github.com/paulscherrerinstitute/eco-suite"

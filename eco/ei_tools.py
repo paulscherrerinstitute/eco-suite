@@ -20,6 +20,7 @@ the usual context; nothing else does. Every call is kept in
 Answer.tool_calls.
 """
 
+import functools
 import inspect
 import json
 
@@ -62,12 +63,6 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {
             "code": {"type": "string"},
         }, "required": ["code"]}}},
-    {"type": "function", "function": {
-        "name": "storage",
-        "description": "Where an item is kept at the beamline (cabinet and room), or what a cabinet (e.g. 'BC6') holds.",
-        "parameters": {"type": "object", "properties": {
-            "query": {"type": "string"},
-        }, "required": ["query"]}}},
 ]
 
 
@@ -75,6 +70,12 @@ class Toolbox:
     def __init__(self, assistant):
         self.asst = assistant
         self.calls = []  # [(name, arguments, result)]
+        host = getattr(assistant, "host", None)
+        self.extra = {spec["function"]["name"]: (spec, fn) for spec, fn in (host.extra_tools() if host else [])}
+
+    def specs(self):
+        """The tools offered: the core ones and the host's own (eco: storage)."""
+        return list(TOOLS) + [spec for spec, _fn in self.extra.values()]
 
     def run(self, name, arguments):
         """The text answer of one call (errors are answers too: the model
@@ -87,8 +88,10 @@ class Toolbox:
             result = f"error: arguments are not valid JSON ({exc})"
         else:
             fn = getattr(self, f"tool_{name}", None)
+            if fn is None and name in self.extra:
+                fn = functools.partial(self.extra[name][1], self.asst)
             if fn is None:
-                result = f"error: no tool {name!r}; there are {', '.join(t['function']['name'] for t in TOOLS)}"
+                result = f"error: no tool {name!r}; there are {', '.join(t['function']['name'] for t in self.specs())}"
             else:
                 try:
                     result = fn(**args)
@@ -112,7 +115,7 @@ class Toolbox:
         return "\n\n".join(self.asst.context_item(h) for h in hits)
 
     def tool_describe(self, name):
-        return describe(name, self.asst.symbols(), self.asst.namespace.entries() or ei_check.static_namespace(),
+        return describe(name, self.asst.symbols(), self.asst.namespace.entries() or self.asst.host.static_devices(),
                         self.asst.user_ns)
 
     def tool_check_code(self, code):
@@ -120,14 +123,6 @@ class Toolbox:
         if not problems:
             return "no problems found: every name, attribute and keyword that could be checked exists"
         return "\n".join(str(p) for p in problems)
-
-    def tool_storage(self, query):
-        from eco.utilities import storage_locations
-
-        st = storage_locations.load()
-        loc, found = st.lookup(query)
-        head = f"contents of {loc}:\n" if loc is not None else ""
-        return (head + st.describe(found, limit=30)) if found else f"nothing in the storage sheet matches {query!r}"
 
 
 # -- describe ----------------------------------------------------------------------------------

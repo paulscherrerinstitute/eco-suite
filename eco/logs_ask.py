@@ -633,7 +633,8 @@ def search(
     # bm25 alone ranks a long post matching one word often above a short
     # command matching three of them
     words = _query_words(query)
-    rows.sort(key=lambda r: (-_coverage(words, r[0], r[1]), r[7]))
+    # a doc wins a tie in coverage: documentation is the convention
+    rows.sort(key=lambda r: (-(_coverage(words, r[0], r[1]) + (0.5 if r[2] == "doc" else 0)), r[7]))
     hits, seen = [], set()
     for text, context, kind, status, flags, t, source, score, path in rows:
         t = float(t or 0)

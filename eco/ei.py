@@ -49,6 +49,11 @@ excerpts, are sent to that endpoint -- nothing else leaves the machine.
     %ei -b ...      answer in the browser   %ei -b       the last answer there
     %ei -m openai/gpt-oss-120b ...          another model (kept)
     %ei --paste     last answer's code to the next prompt
+    %ei listen      ask by voice: speak, a pause ends the question; it is
+                    transcribed on this machine (eco.ei_listen, needs
+                    pip install "eco-suite[voice]"). `listen question.wav`
+                    reads a recording (no microphone, e.g. over ssh),
+                    `listen -e` puts the text at the next prompt to edit
     %ei -q QUESTION quick: one answer from the found context, without the
                     lookups the model otherwise makes while answering
                     (search, describe an object, check its code, storage;
@@ -109,7 +114,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from eco import ei_gaps, ei_reading, logs_ask, logs_sources
+from eco import ei_gaps, ei_host, ei_reading, logs_ask, logs_sources
 
 CONFIG_PATH = Path.home() / ".eco" / "ei.json"
 KEY_PATH = Path.home() / ".eco" / "ei_api_key"
@@ -151,7 +156,7 @@ DEFAULT_CONFIG = {
     "timeout": 180,
     # how many search hits of each kind go to the model
     # (recent: logbook entries of the time span a question names)
-    "hits": {"command": 10, "note": 5, "elog": 3, "doc": 6, "api": 8, "example": 3, "recent": 25},
+    "hits": {"command": 6, "note": 5, "elog": 3, "doc": 8, "api": 8, "example": 3, "recent": 25},
     # what is indexed besides eco itself. packages: their API, found
     # without importing them. repos: checkouts of those packages, the
     # first existing one is used; its docs/*.md and examples/**/*.ipynb
@@ -201,6 +206,12 @@ DEFAULT_CONFIG = {
     "history_turns": 3,
     # rebuild the index at most this often (seconds; incremental, cheap)
     "reindex_interval": 600,
+    # keep the index current in the background, so a question does not wait
+    # for it: every background_interval seconds (incremental, cheap), once
+    # the first index exists (it never starts the long first indexing by
+    # itself). false: only a question updates it. ECO_EI_BACKGROUND=0 too.
+    "background_refresh": True,
+    "background_interval": 300,
 }
 
 SYSTEM_PROMPT = """\
@@ -234,6 +245,10 @@ Rules:
 users actually ran (marked ok / WARNING / FAILED with what came back), \
 logbook posts and notes. Prefer commands that worked. If the relevant \
 commands often gave warnings or failed, say so and quote the message.
+- Where a [doc ...] item and a command, logbook post or note show different \
+ways to do the same thing, follow the doc: it is the maintainers' convention. \
+Use commands, posts and notes for case-specific detail (values, device names, \
+pitfalls), not to choose the main method.
 - Logbook posts and old commands may show code from older versions of eco. \
 Use only functions, methods, keywords and components that the [api ...] \
 items, the docs or the Namespace show today; where a logbook's code differs \
@@ -268,17 +283,15 @@ USER_PACKS_DIR = Path.home() / ".eco" / "ei_packs"
 
 def load_packs(dirs=None):
     """[{"name", "title", "words", "text"}] of the knowledge packs."""
-    from eco.utilities.tips import _parse_front_matter
-
     found = {}
-    for d in dirs or (PACKS_DIR, USER_PACKS_DIR):
+    for d in dirs if dirs is not None else (PACKS_DIR, USER_PACKS_DIR):
         try:
             paths = sorted(Path(d).glob("*.md"))
         except OSError:
             continue
         for path in paths:
             try:
-                meta, text = _parse_front_matter(path.read_text())
+                meta, text = ei_host.parse_front_matter(path.read_text())
             except OSError:
                 continue
             words = meta.get("words") or []
@@ -344,14 +357,8 @@ def _continue_key(base_url):
 
 
 def _gopass_key():
-    import contextlib
-    import io
-
     try:
-        from eco.utilities.secrets_gopass import get_gopass_password
-
-        with contextlib.redirect_stdout(io.StringIO()):  # it prints its failures
-            return get_gopass_password(GOPASS_KEY, timeout=5)
+        return ei_host.default_host().secret(GOPASS_KEY)
     except Exception:
         return None
 
@@ -678,9 +685,10 @@ class Assistant:
     Thread-safe enough for one question at a time from any thread (the
     desktop runs ask() on a worker)."""
 
-    def __init__(self, namespace=None, config=None, backend=None, db_path=logs_ask.DEFAULT_DB):
+    def __init__(self, namespace=None, config=None, backend=None, db_path=logs_ask.DEFAULT_DB, host=None):
         self.config = config if config is not None else load_config()
-        self.namespace = NamespaceInfo(namespace)
+        self.host = host if host is not None else ei_host.default_host()  # what the system tells %ei about itself
+        self.namespace = self.host.devices(namespace)
         self.db_path = db_path
         self.history = []  # [(question, answer text)]
         self.last = None
@@ -805,7 +813,8 @@ class Assistant:
 
         src = self.config.get("sources", {})
         topics = self.config.get("topics", {}).values()
-        src_dirs, doc_dirs, example_dirs = [logs_ask.SRC_DIR], [logs_ask.DOCS_DIR], []
+        base = self.host.sources()
+        src_dirs, doc_dirs, example_dirs = list(base["src_dirs"]), list(base["doc_dirs"]), list(base.get("example_dirs", []))
         for package in src.get("packages", []):
             try:
                 spec = importlib.util.find_spec(package)  # a top-level package: not imported
@@ -874,7 +883,7 @@ class Assistant:
         texts = [question] + ([self.history[-1][0]] if follow_up and self.history else [])
         low = " " + " ".join(re.findall(r"[a-z0-9_%.-]+", " ".join(texts).lower())) + " "
         scored = []
-        for pack in load_packs():
+        for pack in load_packs(self.host.pack_dirs()):
             n = sum(f" {w} " in low for w in pack["words"])
             if n:
                 scored.append((n, pack["title"], pack["text"]))
@@ -900,31 +909,39 @@ class Assistant:
             pass  # an unreadable index: refresh_index reports it
         return steps
 
-    def refresh_index(self, force=False, report=print):
+    def refresh_index(self, force=False, report=print, wait=True, interval=None):
         """Incremental logs_ask.build_index(), at most every
-        reindex_interval seconds unless forced. After the first indexing
-        was declined (ask(confirm=...)), only what is indexed already is
-        updated, until forced."""
-        with self._index_lock:
-            if force:
-                self._index_choice = True
-            elif time.time() - self._indexed_at < self.config["reindex_interval"]:
-                return None
-            first_time = self._index_choice is not False
-            fresh = not Path(self.db_path).exists()
-            if fresh and not first_time:
-                return None
-            if fresh and report:
-                report("eco.ei: building the search index (docs, eco source, command history) -- the first time takes a while ...")
-            t0 = time.time()
-            result = logs_ask.build_index(db_path=self.db_path, **self.index_sources())
-            self._indexed_at = time.time()
-            if report and (fresh or force):
-                report(f"eco.ei: index has {result['items']} items ({result['files_indexed']} files updated, {time.time() - t0:.1f} s)")
-            self._refresh_scilog(report, first_time=first_time)
-            self._refresh_elog(report, first_time=first_time)
-            self._symbols = self._logcheck = None  # the source may have changed: re-read changed files
-            return result
+        reindex_interval seconds (or `interval`) unless forced. After the
+        first indexing was declined (ask(confirm=...)), only what is
+        indexed already is updated, until forced. wait=False: return None
+        at once if another thread (the background refresh) is updating."""
+        if not self._index_lock.acquire(blocking=wait):
+            return None
+        try:
+            return self._refresh_index_locked(force, report, self.config["reindex_interval"] if interval is None else interval)
+        finally:
+            self._index_lock.release()
+
+    def _refresh_index_locked(self, force, report, interval):
+        if force:
+            self._index_choice = True
+        elif time.time() - self._indexed_at < interval:
+            return None
+        first_time = self._index_choice is not False
+        fresh = not Path(self.db_path).exists()
+        if fresh and not first_time:
+            return None
+        if fresh and report:
+            report("eco.ei: building the search index (docs, eco source, command history) -- the first time takes a while ...")
+        t0 = time.time()
+        result = logs_ask.build_index(db_path=self.db_path, **self.index_sources())
+        self._indexed_at = time.time()
+        if report and (fresh or force):
+            report(f"eco.ei: index has {result['items']} items ({result['files_indexed']} files updated, {time.time() - t0:.1f} s)")
+        self._refresh_scilog(report, first_time=first_time)
+        self._refresh_elog(report, first_time=first_time)
+        self._symbols = self._logcheck = None  # the source may have changed: re-read changed files
+        return result
 
     # the code check ----------------------------------------------------------
 
@@ -1083,10 +1100,12 @@ class Assistant:
             # only through the example quota
             module_out = [t["module"] for t in self.config.get("topics", {}).values() if t.get("module")]
             groups = [
-                (("command",), quota.get("command", 10), None, None),
+                # docs first: the documented way is what the model reads
+                # first; commands and logbook posts add case-specific detail
+                (("doc",), quota.get("doc", 8), None, None),
+                (("command",), quota.get("command", 6), None, None),
                 (("scilog", "note", "note_command"), quota.get("note", 5), None, None),
                 (("elog",), quota.get("elog", 3), None, None),
-                (("doc",), quota.get("doc", 6), None, None),
                 (("api",), quota.get("api", 8), "eco." if module_out else None, None),
                 (("example",), quota.get("example", 3), None, None),
             ]
@@ -1134,7 +1153,7 @@ class Assistant:
         if self._logcheck is None:
             try:
                 self._logcheck = ei_logcheck.Checker(
-                    self.symbols(), self.namespace.entries() or ei_check.static_namespace()
+                    self.symbols(), self.namespace.entries() or self.host.static_devices()
                 )
             except Exception:
                 return None
@@ -1149,7 +1168,7 @@ class Assistant:
         findings = ei_logcheck.check_index(
             self.symbols(), db_path=self.db_path,
             since=time.time() - days * 86400 if days else None,
-            namespace=self.namespace.entries() or ei_check.static_namespace(),
+            namespace=self.namespace.entries() or self.host.static_devices(),
             progress=_every(PROGRESS_S, report, "eco.ei: {0}/{1} logbook items checked ...") if report else None,
         )
         if contains:
@@ -1179,9 +1198,7 @@ class Assistant:
         if not self.config.get("storage", True):
             return ""
         try:
-            from eco.utilities import storage_locations
-
-            return storage_locations.context_for(question)
+            return self.host.storage_context(question)
         except Exception:
             return ""
 
@@ -1197,6 +1214,8 @@ class Assistant:
             return f"{h.cite()} {h.text[:1500 if 'components: ' in h.text else 700]}"
         if h.kind == "example":
             return f"{h.cite()}\n```python\n{h.text[:1200]}\n```"
+        if h.kind == "doc":
+            return f"{h.cite()} (documentation: the preferred way)\n{h.text[:1200]}{self.outdated(h)}"
         return f"{h.cite()}\n{h.text[:1200]}{self.outdated(h)}"
 
     def messages(self, question, hits):
@@ -1212,7 +1231,7 @@ class Assistant:
             + ("\n\n".join(context) if context else "(nothing found)")
             + f"\n\nQuestion: {question}"
         )
-        system = SYSTEM_PROMPT
+        system = self.host.system_prompt() or SYSTEM_PROMPT
         topic = self.topic(question)
         primer = self.primer(topic) if topic else ""
         if primer:
@@ -1274,7 +1293,9 @@ class Assistant:
         if on_phase:
             on_phase("updating the index")
         try:
-            self.refresh_index(report=report)
+            # not waiting for a background refresh: the index it is updating
+            # is searchable meanwhile
+            self.refresh_index(report=report, wait=not Path(self.db_path).exists())
         except Exception as exc:
             if report:
                 report(f"eco.ei: index update failed ({type(exc).__name__}: {exc}); searching the existing index")
@@ -1433,7 +1454,7 @@ class Assistant:
         msgs = list(msgs)
         budget = int(self.config.get("tool_calls", ei_tools.MAX_CALLS) if budget is None else budget)
         while True:
-            offer = ei_tools.TOOLS if len(box.calls) < budget else None
+            offer = box.specs() if len(box.calls) < budget else None
             try:
                 text, calls = backend.chat_round(msgs, tools=offer, on_delta=on_delta, stop=stop)
             except Exception as exc:
@@ -1859,6 +1880,47 @@ def _shell_namespace(shell):
     return ns if hasattr(ns, "lazy_names") else None
 
 
+def _listen_request(text):
+    """(path or None, edit) if `text` is `listen [-e] [FILE]` (or --listen),
+    else None. A bare "listen" is only that command when nothing else, or an
+    existing file, follows: "listen to ..." stays a question."""
+    first = text.split("\n")[0]
+    try:
+        tokens = shlex.split(first)
+    except ValueError:
+        return None
+    if not tokens or tokens[0] not in ("listen", "--listen"):
+        return None
+    rest = [t for t in tokens[1:] if t not in ("-e", "--edit")]
+    edit = len(rest) != len(tokens) - 1
+    if len(rest) > 1 or (rest and not Path(rest[0]).expanduser().is_file()):
+        return None if tokens[0] == "listen" else (rest[0] if rest else None, edit)
+    return (rest[0] if rest else None, edit)
+
+
+def _listen_magic(asst, shell, path, edit):
+    """%ei listen: the question spoken (or in an audio file), transcribed
+    locally (eco.ei_listen), then asked like a typed one."""
+    from eco import ei_listen
+
+    names = [name for name, _cls, _module, _state in asst.namespace.entries()]
+    if not path:
+        print("eco.ei: listening ... (speak, a pause ends the question)")
+    try:
+        heard = ei_listen.listen(asst.config, names, path)
+    except ei_listen.ListenError as exc:
+        print(exc)
+        return None
+    except Exception as exc:  # model download, decoding, ...
+        print(f"eco.ei: speech input failed ({type(exc).__name__}: {exc})")
+        return None
+    print(f"eco.ei: heard: {heard}")
+    if edit:
+        shell.set_next_input(f"%ei {heard}")
+        return None
+    return ei_magic(heard)
+
+
 def ei_magic(line, cell=None):
     """%ei <question> -- ask eco (see `eco.ei` for everything it can do)."""
     from IPython import get_ipython
@@ -1883,6 +1945,9 @@ def ei_magic(line, cell=None):
     if opt in ("-h", "--help"):
         print(__doc__)
         return None
+    request = _listen_request(text)
+    if request is not None:
+        return _listen_magic(asst, shell, *request)
     if opt in ("--scan", "--scan-image", "--webcam"):
         if asst.backend() is None:
             print(NO_MODEL_FOR_SCAN)
@@ -2164,6 +2229,57 @@ def _question_mark_transform(lines):
     return [f"get_ipython().run_line_magic('ei', {line[3:].strip()!r})\n"]
 
 
+_background = {"thread": None, "stop": None}
+
+
+def stop_background_refresh():
+    """Ends the background refresh thread (it also ends with the process)."""
+    if _background["stop"] is not None:
+        _background["stop"].set()
+    _background["thread"] = None
+
+
+def start_background_refresh(shell=None, delay=30.0):
+    """A daemon thread that updates the index every "background_interval"
+    seconds, so questions find it current. Idempotent. It waits `delay`
+    seconds after the console started, does nothing until the first index
+    exists (that long build asks first, at the first question), and never
+    interrupts a question: a question that finds it busy searches the index
+    as it is. Off with config "background_refresh": false or ECO_EI_BACKGROUND=0."""
+    if os.environ.get("ECO_EI_BACKGROUND", "1") == "0":
+        return None
+    old = _background["thread"]
+    if old is not None and old.is_alive():
+        return old
+
+    stop = threading.Event()
+    _background["stop"] = stop
+
+    def work():
+        if stop.wait(delay):
+            return
+        failures = 0
+        while not stop.is_set():
+            wait = 300.0
+            try:
+                asst = assistant(_shell_namespace(shell))
+                wait = max(30.0, float(asst.config.get("background_interval", 300)))
+                if not asst.config.get("background_refresh", True):
+                    return
+                if Path(asst.db_path).exists() and asst._index_choice is not False:
+                    asst.refresh_index(report=None, wait=False, interval=0)
+                failures = 0
+            except Exception:
+                failures += 1  # a console must not be bothered by this: try again, less often
+            if stop.wait(min(wait * (1 + failures), 3600.0)):
+                return
+
+    thread = threading.Thread(target=work, name="eco-ei-index", daemon=True)
+    _background["thread"] = thread
+    thread.start()
+    return thread
+
+
 def register_magic(shell):
     """Register %ei / %%ei on an IPython shell (idempotent). Nothing with
     ECO_NO_EI=1. Cheap: no network, no index, no key lookup until the
@@ -2171,12 +2287,11 @@ def register_magic(shell):
     if shell is None or not enabled():
         return
     shell.register_magic_function(ei_magic, magic_kind="line_cell", magic_name="ei")
-    try:  # %storage: where things are kept (its own module; also cheap until used)
-        from eco.utilities import storage_locations
-
-        storage_locations.register_magic(shell)
+    try:  # the host's own magics (eco: %storage, its own module; cheap until used)
+        ei_host.default_host().register_magics(shell)
     except Exception:
         pass
     cleanup = getattr(shell, "input_transformers_cleanup", None)
     if cleanup is not None and _question_mark_transform not in cleanup:
         cleanup.append(_question_mark_transform)
+    start_background_refresh(shell)

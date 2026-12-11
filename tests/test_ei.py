@@ -216,6 +216,13 @@ class _FakeBackend:
         return self.reply
 
 
+@pytest.fixture(autouse=True)
+def _no_background_refresh(monkeypatch):
+    monkeypatch.setenv("ECO_EI_BACKGROUND", "0")  # register_magic must not start a thread in tests
+    yield
+    ei.stop_background_refresh()
+
+
 def _config():
     cfg = json.loads(json.dumps(ei.DEFAULT_CONFIG))
     cfg["reindex_interval"] = 1e9  # the test index is built by hand
@@ -343,7 +350,7 @@ def test_config_file_is_created_and_merged(tmp_path):
     assert json.loads(path.read_text()) == ei.DEFAULT_CONFIG
     path.write_text(json.dumps({"model": "other", "hits": {"api": 0}}))
     cfg = ei.load_config(path)
-    assert cfg["model"] == "other" and cfg["hits"]["api"] == 0 and cfg["hits"]["doc"] == 6
+    assert cfg["model"] == "other" and cfg["hits"]["api"] == 0 and cfg["hits"]["doc"] == 8
 
 
 # -- namespace context --------------------------------------------------------------
@@ -958,3 +965,66 @@ def test_lookups_are_the_default_and_q_answers_without(tmp_path, monkeypatch):
     ei.ei_magic("how do I set the attenuator?")
     assert seen[0] == ("how do I set the attenuator?", {"tools": False}) and seen[1][1] == {"tools": False}
     assert seen[2] == ("how do I set the attenuator?", {})  # config "tools" (true) decides
+
+
+# -- background index refresh -------------------------------------------------------
+
+
+def _counting_assistant(tmp_path, monkeypatch):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "scanning.md").write_text("# Scanning\n\nscans.scan((mot1, 0, 1, 10)) is a mesh scan.\n")
+    builds, real_build = [], la.build_index
+
+    def build_index(db_path, **kw):
+        builds.append(db_path)
+        return real_build(db_path=db_path, doc_dirs=(docs,))
+
+    monkeypatch.setattr(la, "build_index", build_index)
+    a = ei.Assistant(None, config=_config(), backend=None, db_path=tmp_path / "bg.sqlite")
+    a._no_key_until = float("inf")  # no model: an API key on this machine must not be used
+    a.refresh_index(force=True, report=None)
+    builds.clear()
+    return a, builds
+
+
+def test_background_interval_overrides_the_reindex_throttle(tmp_path, monkeypatch):
+    a, builds = _counting_assistant(tmp_path, monkeypatch)
+    assert a.refresh_index(report=None) is None and not builds  # just indexed: throttled
+    assert a.refresh_index(report=None, interval=0) is not None and len(builds) == 1
+
+
+def test_a_busy_index_is_not_waited_for(tmp_path, monkeypatch):
+    a, builds = _counting_assistant(tmp_path, monkeypatch)
+    with a._index_lock:  # the background refresh is running
+        t0 = time.time()
+        assert a.refresh_index(report=None, wait=False, interval=0) is None
+        ans = a.ask("mesh scan", report=None)  # searches the index as it is
+        assert time.time() - t0 < 5 and "scans.scan" in ans.text
+    assert not builds
+
+
+def test_background_refresh_updates_the_index_and_can_be_switched_off(tmp_path, monkeypatch):
+    a, builds = _counting_assistant(tmp_path, monkeypatch)
+    monkeypatch.setattr(ei, "assistant", lambda namespace=None: a)
+    monkeypatch.setitem(ei._background, "thread", None)
+    assert ei.start_background_refresh(None, delay=0) is None and not builds  # off by the fixture's variable
+    monkeypatch.delenv("ECO_EI_BACKGROUND")
+    thread = ei.start_background_refresh(None, delay=0)
+    assert thread is not None and thread.daemon
+    assert ei.start_background_refresh(None, delay=0) is thread  # idempotent
+    for _ in range(100):
+        if builds:
+            break
+        time.sleep(0.05)
+    assert builds
+
+
+def test_background_refresh_does_not_start_the_first_indexing(tmp_path, monkeypatch):
+    a, builds = _counting_assistant(tmp_path, monkeypatch)
+    a.db_path = tmp_path / "none.sqlite"  # no index yet
+    monkeypatch.setattr(ei, "assistant", lambda namespace=None: a)
+    monkeypatch.setitem(ei._background, "thread", None)
+    ei.start_background_refresh(None, delay=0)
+    time.sleep(0.5)
+    assert not builds and not a.db_path.exists()

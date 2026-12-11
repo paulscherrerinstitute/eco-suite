@@ -186,7 +186,7 @@ def test_the_wait_is_shown_from_the_start_and_steps_aside_for_messages(tmp_path,
     a.config["reindex_interval"] = 0
     labels = []
 
-    def refresh_index(force=False, report=print):
+    def refresh_index(force=False, report=print, **kw):
         time.sleep(0.3)
         report("eco.ei: a message while indexing")
         time.sleep(0.3)
