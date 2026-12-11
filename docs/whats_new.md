@@ -94,6 +94,32 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
 
 ## December 2026
 
+- **Docs and docstrings can tell `%ei` which way is the right one.** One
+  line marks a doc section or a docstring: `ei: preferred` ranks it first
+  and tells the model it is the maintainers' way, `ei: legacy -- use X`
+  ranks it last and makes the model offer X instead, and `ei: skip` keeps
+  it out of the index. The model now weighs its sources in a stated order:
+  guides, preferred docs, docs, API, examples, then commands and logbooks
+  (for detail only). For anyone writing eco or escape: {doc}`ei_hosts`.
+- **escape describes itself to `%ei`**, with two guides of its own
+  (analysing a recorded run, live streams) and its own paragraph in the
+  model's instructions. eco's part (the Namespace, storage, the elog
+  rules) moved into one class, `eco.ei_eco.EcoHost`; any installed package
+  can add its part the same way (entry-point group `expi.hosts`). Needs an
+  escape-fel release with `escape.ei_host` for the escape part; until then
+  escape is searched as before.
+- **`%ei` keeps its index up to date in the background** (every five
+  minutes once it exists), so questions no longer wait for an index
+  update. `"background_refresh": false` or `ECO_EI_BACKGROUND=0` turns it
+  off ({doc}`ask_eco`, "What is searched").
+- **`%ei listen` asks by voice**, transcribed on this machine with a local
+  Whisper model; `%ei listen -e` lets you correct the text first, and
+  `%ei listen FILE.wav` reads a recording. Needs
+  `pip install "eco-suite[voice]"` ({doc}`ask_eco`, "Asking by voice").
+- **`%ei` puts documentation first**: docs come before commands and
+  logbook posts in what the model reads, and a doc wins a tie in the
+  search.
+
 - **`%ei` logs the answers it could not give well**, with the model's own
   view of what was missing (a function, doc, guide, lookup, model), for
   eco's maintainers: `%ei --gaps`; `%ei --flag [note]` adds the last

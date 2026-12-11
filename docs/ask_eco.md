@@ -133,15 +133,20 @@ directories). `ECO_NO_HYPERLINKS=1` prints plain text.
 | eco docs | These pages, one item per section. |
 | eco API | Class and function signatures with the first paragraph of their docstrings, read from the source. Nothing is imported for this. |
 | Your namespace | Which top-level devices exist and their classes, plus the components of an initialized device the question names. Lazy devices are listed without being initialized. |
-| escape | The API of the installed escape package, and the docs and example notebooks of an escape checkout. |
+| escape | The API of the installed escape package, and the docs and example notebooks of an escape checkout, plus escape's own guides for the model. escape describes this itself (its "host", see {doc}`ei_hosts`). |
 | Notebooks | Code cells of more notebooks, after `%ei --examples PATH`. |
 | SciLog | Bernina's logbooks by default, or those chosen with `%ei --scilog-index ...`, as far as the account can read them. |
 | Machine elog | SwissFEL commissioning and SwissFEL Diagnostics on elog-gfa.psi.ch: operation, shift handovers, problems. |
 | Notes | After `%ei --notes PATH` or `%ei --scan ...` has indexed them. |
 
-The search index lives in `~/.eco/history_index.sqlite`. It is updated
-before a question at most every ten minutes, and only files that changed are
-read again. `%ei --rebuild` removes it and builds it again from scratch,
+The search index lives in `~/.eco/history_index.sqlite`. Once it exists, a
+background thread of the session updates it every five minutes, so a
+question does not wait for it; a question asked while an update runs
+searches the index as it is. Only files that changed are read again. The
+background thread never starts the long first indexing: that waits for
+your first question and asks first. `"background_refresh": false` in
+`~/.eco/ei.json` (or `ECO_EI_BACKGROUND=0`) leaves updating to the
+questions, at most every ten minutes as before. `%ei --rebuild` removes it and builds it again from scratch,
 with SciLog and the elog (a few minutes); notes added with `--notes` or
 `--scan` then need adding again, and so does a SciLog choice made with
 `--scilog-index` (it falls back to Bernina's logbooks).
@@ -164,13 +169,22 @@ The context then comes mainly from escape's API, docs and example notebooks:
 %ei how do I load a run and bin a detector by the delay?
 ```
 
-The answer is only as good as escape's examples: the model copies their
-style, and their mistakes. A short primer in `~/.eco/ei_primer_escape.md`
-(core objects and idioms, written by someone who knows escape) is added to
-the model's instructions for every escape question.
+escape tells `%ei` about itself: its docs, code, example notebooks, a
+paragraph for the model's instructions, and two guides of its own, for
+analysing a recorded run (loading, normalising, filtering, binning) and for
+live streams (live binning, 2-D maps). They live in escape
+(`escape/ei_host.py`, `escape/ei_packs/`) and come with an escape that has
+them; an older escape is still searched as before.
+
+The answer is only as good as escape's docs and examples: the model copies
+their style, and their mistakes. Where they disagree with a guide, the guide
+wins. A short primer in `~/.eco/ei_primer_escape.md` (core objects and
+idioms, written by someone who knows escape) is added to the model's
+instructions for every escape question, for your account only.
 
 Where the escape docs and examples are read from is set under `"sources"` in
-`~/.eco/ei.json`. The first existing checkout from the list is used.
+`~/.eco/ei.json`. The first existing checkout from the list is used; a
+directory escape's host names as well is read only once.
 
 ## Notes on paper: photos, scans, webcam
 
@@ -402,11 +416,17 @@ What they return goes to the model endpoint like the usual context.
 For questions about scans and queues, motors, the DAQ and runs, or the
 logbooks, the model also gets a short guide written for it: the calls that
 exist today and the mistakes answers tend to make. They are the
-Markdown files in `eco/ei_packs/`. A test checks their code against eco, so
-a guide that goes out of date fails the test suite. A file of the same name
-in `~/.eco/ei_packs/` replaces one (to try a change), and a new file there
-adds a guide. Its front matter's `words` decide which questions get it.
+Markdown files in `eco/ei_packs/`, and escape adds its own for analysis and
+live streams (`escape/ei_packs/`). A test checks their code, so a guide that
+goes out of date fails the test suite. A file of the same name in
+`~/.eco/ei_packs/` replaces one (to try a change), and a new file there adds
+a guide. Its front matter's `words` decide which questions get it.
 `"packs": 0` switches them off.
+
+Guides are the strongest of four ways to tell `%ei` which way is the right
+one. Docs and docstrings can also mark themselves `ei: preferred`,
+`ei: legacy -- use X` or `ei: skip`; how and when is on
+{doc}`ei_hosts`.
 
 ## Follow-up questions
 
@@ -510,6 +530,28 @@ The log is `~/.eco/ei_gaps.jsonl`, readable only by your account
 `"auto"` (default), `true` (assess every answer), `"signals"` (log the
 warning signs without the extra model call), `false` (off).
 
+## Asking by voice: `%ei listen`
+
+```python
+%ei listen               # speak; a pause of about a second ends the question
+%ei listen -e            # put what was heard at the next prompt, to correct it first
+%ei listen question.wav  # a recording instead of the microphone (over ssh)
+```
+
+The speech is turned into text on this machine with a local Whisper model;
+nothing of it is sent anywhere. The text then goes the same way as a typed
+question, and `%ei` prints what it heard. Device names are hard for a
+speech recogniser, so the session's names are given to it as a spelling
+hint; check them, or use `-e` and fix them before asking.
+
+It needs the optional extra: `pip install "eco-suite[voice]"`
+(faster-whisper, and sounddevice for the microphone, which needs the
+system's PortAudio). The first use downloads the model (`base.en`, about
+150 MB). Settings go under `"listen"` in `~/.eco/ei.json`: `model`
+(`"small.en"` is slower and better), `language`, `silence_s`, `max_s`,
+`wait_s`. Only tested with recordings so far, not yet with a microphone at
+the beamline.
+
 ## In a terminal
 
 From the moment you ask, a terminal shows a spinner with the step `%ei`
@@ -598,6 +640,7 @@ indexes a notes folder.
 | `%ei -s WORDS`, `--search` | Only search, without the model: the matching docs, API, command history, logbook entries and notes. |
 | `%ei -m MODEL [QUESTION]`, `--model` | Switch the model (kept for the session). |
 | `%ei --paste` | Put the last answer's code at the next prompt. |
+| `%ei listen [-e] [FILE]` | Ask by voice (or from an audio file), transcribed on this machine; `-e` to edit the text first. |
 | `%ei --open N` | Source N of the last answer (or listing) in its context. |
 | `%ei --bad TEXT` | Commands containing TEXT that gave warnings or errors, worst first. |
 | `%ei --check-logs [DAYS\|TEXT]` | Code in the indexed logbooks that does not fit eco today, most frequent first. |

@@ -214,62 +214,55 @@ DEFAULT_CONFIG = {
     "background_interval": 300,
 }
 
-SYSTEM_PROMPT = """\
-You are the help assistant of eco, the Python experiment-control system of \
-the Bernina beamline at SwissFEL (PSI). Users work in an IPython session in \
-which the instrument's devices are top-level names (listed under "Namespace" \
-below) and ask how to do things.
+#: the system prompt, assembled from the host(s): BASE_PROMPT with their
+#: intro paragraphs and their own rules (eco.ei_host). A host's
+#: system_prompt() replaces all of it.
+BASE_PROMPT = """\
+You are the help assistant of {systems}. Users work in an IPython session or \
+a notebook and ask how to do things.
 
-eco basics -- trust the context below over this summary where they differ:
-- Everything is a Detector (has get_current_value()) or an Adjustable (also \
-has set_target_value(value), which returns a Changer with .wait()/.stop()). \
-Adjustables have spec-style shortcuts: obj.mv(v) (move and wait), \
-obj.mvr(dv) (relative), obj.umv(v) (with progress), obj.wm() (where/read), \
-obj.tweak(step).
-- A device is an Assembly: a tree of Adjustables, Detectors and \
-sub-Assemblies (`dev.child.grandchild`). dev.status(), dev.settings(), \
-dev.get_tree(); typing the name shows its status.
-- Scans are calls on `scans`, e.g. scans.ascan(adj, start, end, n_intervals, \
-N_pulses), scans.dscan(...) (relative), scans.scan((adj, start, end, n), ...) \
-for meshes and co-moving axes. queue=... appends a scan to a task queue \
-(%queue magic) instead of running it.
-- Namespace entries marked [lazy] are not initialised yet: they initialise on \
-first use, which is fine to suggest.
-- Data analysis is done with escape (package escape-fel, `import escape`), \
-usually in a Jupyter notebook, not with eco devices. Context items tagged \
-[api escape...], [doc escape: ...] and [example escape: ...] show its API and \
-real usage; write analysis code in the style of those examples.
+{intro}
 
 Rules:
-- Answer from the context below: eco docs, eco API signatures, and commands \
+- Answer from the context below: docs, API signatures, examples, commands \
 users actually ran (marked ok / WARNING / FAILED with what came back), \
 logbook posts and notes. Prefer commands that worked. If the relevant \
 commands often gave warnings or failed, say so and quote the message.
-- Where a [doc ...] item and a command, logbook post or note show different \
-ways to do the same thing, follow the doc: it is the maintainers' convention. \
-Use commands, posts and notes for case-specific detail (values, device names, \
-pitfalls), not to choose the main method.
-- Logbook posts and old commands may show code from older versions of eco. \
-Use only functions, methods, keywords and components that the [api ...] \
-items, the docs or the Namespace show today; where a logbook's code differs \
-from the API, follow the API. Your code is checked against eco's source \
-after you answer.
+- The sources do not weigh the same. From most to least binding: the guides \
+in these instructions; [doc ...] items marked "preferred"; other [doc ...] \
+items; [api ...] items (what exists); [example ...] items; commands, \
+logbook posts and notes (what people did once). Where they show different \
+ways to do the same thing, follow the more binding one: it is the \
+maintainers' convention. Use commands, posts and notes for case-specific \
+detail (values, device names, pitfalls), not to choose the main method.
+- An item marked "legacy" shows an old way: do not propose it. If the user \
+asks about it, say it is legacy and show the replacement it names.
+- Logbook posts and old commands may show code from older versions. Use only \
+functions, methods, keywords and components that the [api ...] items, the \
+docs or the Namespace show today; where a logbook's code differs from the \
+API, follow the API. Your code is checked against the source after you \
+answer.
 - Never invent device names, attributes, PVs or functions. Use names from the \
 Namespace list and the context. If the context does not answer the question, \
 say so plainly and say what to look at (e.g. `dev.get_tree()`, `help(...)`).
 - Be brief: a short explanation and one runnable Python block. Cite the \
 context items you used by their [tag].
-- [elog ...] items are the accelerator's logbook (SwissFEL commissioning: \
-operation, shift handovers, problems and fixes). For a question about a time \
-span ("since yesterday", "last week"), summarise what the logbook entries of \
-that span report, in order, with their times and tags; no code needed.
 - The user runs the code themselves. Warn when a suggestion moves hardware \
 or starts an acquisition.
-- A context item marked "!! code check" holds code that does not fit eco \
-today: never copy it; say it is outdated if it is the only source.
-- [storage] rows are the beamline's storage spreadsheet: answer where things \
-are kept from them, with cabinet and room.
-"""
+- A context item marked "!! code check" holds code that does not fit today's \
+code: never copy it; say it is outdated if it is the only source.
+{rules}"""
+
+
+def system_prompt(host):
+    """The system prompt for `host` (an eco.ei_host.Host): its own
+    system_prompt() if it has one, else BASE_PROMPT with its intro and rules."""
+    own = host.system_prompt()
+    if own:
+        return own
+    rules = "".join(f"- {r.strip()}\n" for r in host.prompt_rules() if r and r.strip())
+    systems = " and ".join(getattr(h, "name", "?") for h in getattr(host, "hosts", [host]))
+    return BASE_PROMPT.format(systems=systems, intro=host.prompt_intro().strip() or "(no description)", rules=rules)
 
 
 # -- configuration ---------------------------------------------------------------
@@ -833,7 +826,10 @@ class Assistant:
                 example_dirs.append((repo / "examples", label))
         for label, paths in src.get("example_dirs", {}).items():
             example_dirs += [(Path(p).expanduser(), label) for p in paths]
-        return {"src_dirs": src_dirs, "doc_dirs": doc_dirs, "example_dirs": example_dirs}
+        # a host and the config may name the same directory (escape's host
+        # and config "sources"): index it once, under the first name
+        return {"src_dirs": _unique_dirs(src_dirs), "doc_dirs": _unique_dirs(doc_dirs),
+                "example_dirs": _unique_dirs(example_dirs)}
 
     #: share of the best doc/api/example matches that must belong to a
     #: topic for a question without any of its words to count as about it
@@ -1210,12 +1206,13 @@ class Assistant:
             return f"{h.cite()} ({logs_ask._status_label(h)}{flag}) >>> {h.text[:400]}{out}{self.outdated(h)}"
         if h.kind == "note_command":
             return f"{h.cite()} (from notes, outcome unknown) >>> {h.text[:400]}{self.outdated(h)}"
+        mark = _mark_label(h)
         if h.kind == "api":
-            return f"{h.cite()} {h.text[:1500 if 'components: ' in h.text else 700]}"
+            return f"{h.cite()}{mark} {h.text[:1500 if 'components: ' in h.text else 700]}"
         if h.kind == "example":
             return f"{h.cite()}\n```python\n{h.text[:1200]}\n```"
         if h.kind == "doc":
-            return f"{h.cite()} (documentation: the preferred way)\n{h.text[:1200]}{self.outdated(h)}"
+            return f"{h.cite()} (documentation{mark.strip(' ()') and ', ' + mark.strip(' ()')})\n{h.text[:1200]}{self.outdated(h)}"
         return f"{h.cite()}\n{h.text[:1200]}{self.outdated(h)}"
 
     def messages(self, question, hits):
@@ -1231,7 +1228,7 @@ class Assistant:
             + ("\n\n".join(context) if context else "(nothing found)")
             + f"\n\nQuestion: {question}"
         )
-        system = self.host.system_prompt() or SYSTEM_PROMPT
+        system = system_prompt(self.host)
         topic = self.topic(question)
         primer = self.primer(topic) if topic else ""
         if primer:
@@ -1873,6 +1870,32 @@ def _show_in_browser(asst):
 
 
 # -- %ei -----------------------------------------------------------------------------
+
+
+def _unique_dirs(entries):
+    """Directories or (directory, label) pairs, each directory once (first wins)."""
+    out, seen = [], set()
+    for entry in entries:
+        d = entry[0] if isinstance(entry, (tuple, list)) else entry
+        try:
+            key = str(Path(d).expanduser().resolve())
+        except (OSError, RuntimeError, TypeError):
+            key = str(d)
+        if key not in seen:
+            seen.add(key)
+            out.append(entry)
+    return out
+
+
+def _mark_label(hit):
+    """" (preferred: ...)" / " (legacy: ...)" for an item its authors marked
+    (logs_ask ei: markers), "" otherwise."""
+    mark, note = logs_ask.item_mark(hit)
+    if mark == "preferred":
+        return " (preferred: the maintainers' way to do this)"
+    if mark == "legacy":
+        return f" (legacy: do not propose{'; ' + note if note else ''})"
+    return ""
 
 
 def _shell_namespace(shell):

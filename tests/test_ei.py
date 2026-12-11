@@ -142,7 +142,10 @@ def test_index_sources_find_packages_without_importing(tmp_path, monkeypatch):
     cfg = _config()
     cfg["sources"]["repos"]["escape: "] = [str(tmp_path / "missing"), str(repo)]
     cfg["sources"]["example_dirs"] = {"mine: ": [str(tmp_path / "nbs")]}
-    src = ei.Assistant(None, config=cfg, db_path=tmp_path / "x.sqlite").index_sources()
+    from eco.ei_eco import EcoHost
+
+    # eco's host alone: escape's own host (a checkout on PYTHONPATH) would add its directories
+    src = ei.Assistant(None, config=cfg, db_path=tmp_path / "x.sqlite", host=EcoHost()).index_sources()
     assert src["src_dirs"] == [la.SRC_DIR, pkg]
     assert src["doc_dirs"] == [la.DOCS_DIR, (repo / "docs", "escape: ")]
     assert src["example_dirs"] == [(pkg, "escape: "), (repo / "examples", "escape: "), (tmp_path / "nbs", "mine: ")]

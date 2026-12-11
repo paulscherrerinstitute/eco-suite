@@ -3,7 +3,10 @@
 What is eco's in %ei, as one class: the Namespace as the device listing,
 the knowledge packs (eco/ei_packs and ~/.eco/ei_packs), eco's source and
 docs, the instrument definition for checking code outside a session, the
-storage sheet with its tool, the gopass key lookup and the %storage magic.
+storage sheet with its tool, the gopass key lookup, the %storage magic, and
+eco's part of the system prompt (INTRO, RULES). It builds on escape's host
+(escape.ei_host), which comes first. How eco says which way is the
+preferred one: docs/ei_hosts.md.
 Registered as entry point "eco" in the group "expi.hosts".
 """
 
@@ -31,8 +34,51 @@ def tool_storage(assistant, query):
     return (head + st.describe(found, limit=30)) if found else f"nothing in the storage sheet matches {query!r}"
 
 
+INTRO = """\
+eco is the Python experiment-control system of the Bernina beamline at \
+SwissFEL (PSI). In an eco session the instrument's devices are top-level \
+names (listed under "Namespace" below).
+
+eco basics -- trust the context below over this summary where they differ:
+- Everything is a Detector (has get_current_value()) or an Adjustable (also \
+has set_target_value(value), which returns a Changer with .wait()/.stop()). \
+Adjustables have spec-style shortcuts: obj.mv(v) (move and wait), \
+obj.mvr(dv) (relative), obj.umv(v) (with progress), obj.wm() (where/read), \
+obj.tweak(step).
+- A device is an Assembly: a tree of Adjustables, Detectors and \
+sub-Assemblies (`dev.child.grandchild`). dev.status(), dev.settings(), \
+dev.get_tree(); typing the name shows its status.
+- Scans are calls on `scans`, e.g. scans.ascan(adj, start, end, n_intervals, \
+N_pulses), scans.dscan(...) (relative), scans.scan((adj, start, end, n), ...) \
+for meshes and co-moving axes. queue=... appends a scan to a task queue \
+(%queue magic) instead of running it.
+- Namespace entries marked [lazy] are not initialised yet: they initialise on \
+first use, which is fine to suggest.
+- Data analysis is done with escape (package escape-fel, `import escape`), \
+usually in a Jupyter notebook, not with eco devices. Context items tagged \
+[api escape...], [doc escape: ...] and [example escape: ...] show its API and \
+real usage; write analysis code in the style of those examples."""
+
+RULES = [
+    "[elog ...] items are the accelerator's logbook (SwissFEL commissioning: operation, shift handovers, "
+    "problems and fixes). For a question about a time span (\"since yesterday\", \"last week\"), summarise "
+    "what the logbook entries of that span report, in order, with their times and tags; no code needed.",
+    "[storage] rows are the beamline's storage spreadsheet: answer where things are kept from them, "
+    "with cabinet and room.",
+]
+
+
 class EcoHost(Host):
     name = "eco"
+    #: escape's host (docs, packs, API of the analysis package) comes first;
+    #: eco's, the more specific, wins where the two disagree
+    requires = ("escape",)
+
+    def prompt_intro(self):
+        return INTRO
+
+    def prompt_rules(self):
+        return list(RULES)
 
     def devices(self, namespace):
         from eco import ei

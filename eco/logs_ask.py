@@ -109,7 +109,7 @@ SRC_DIR = Path(__file__).resolve().parent
 _SRC_SKIP = ("textual test", "__pycache__")
 _MAX_OUTCOME = 400  # chars of result/error/output kept per command
 _SCHEMA_VERSION = 2
-_API_VERSION = "2"  # bump when _api_chunks changes: re-extracts the api items only
+_API_VERSION = "3"  # bump when _api_chunks/_doc_chunks change: re-extracts the api and doc items only
 
 #: output (results, printed text, logged warnings) matching one of these
 #: marks the command it followed as "warning". Case-insensitive. Extend it
@@ -245,28 +245,108 @@ def _command_episodes(path):
     return episodes
 
 
-def _doc_chunks(path, label=""):
-    """(heading path, chunk text) per markdown section; `label` prefixes
-    the heading path ("escape: quickstart.md > Loading a run")."""
+# -- what the authors say about their own docs and code: "ei:" markers ----------
+#
+# One line, in a doc's front matter (`ei: preferred`), in a doc section
+# (`<!-- ei: legacy -- use scans.scan -->`, invisible on the rendered page),
+# or in a docstring (`ei: preferred`). Three marks:
+#   preferred  ranked first; the model is told this is the way to do it
+#   legacy     ranked last; the model does not propose it, and names the
+#              replacement given after "--"
+#   skip       not indexed at all (drafts, internal notes)
+# A docstring's `.. deprecated::` counts as legacy. See docs/ei_hosts.md.
+
+MARKS = ("preferred", "legacy", "skip")
+_MARK_RX = re.compile(
+    r"^[ \t]*(?:<!--[ \t]*)?ei:[ \t]*(preferred|legacy|skip)\b[ \t]*(?:--[ \t]*(.*?))?[ \t]*(?:-->)?[ \t]*$",
+    re.I | re.M,
+)
+_DEPRECATED_RX = re.compile(r"^[ \t]*\.\. deprecated::[^\n]*\n?((?:[ \t]+\S[^\n]*\n?)*)", re.M)
+#: search-rank bonus of a mark (in "query words covered"; a doc gets 0.5 besides)
+MARK_BONUS = {"preferred": 1.0, "legacy": -1.0}
+
+
+def find_mark(text):
+    """(mark, note, text without the marker line): the first ei: marker of
+    `text` ("" when there is none; a `.. deprecated::` directive is legacy)."""
+    text = text or ""
+    m = _MARK_RX.search(text)
+    if m:
+        return m.group(1).lower(), (m.group(2) or "").strip(), (text[: m.start()] + text[m.end() :]).strip("\n")
+    d = _DEPRECATED_RX.search(text)
+    if d:
+        return "legacy", " ".join(d.group(1).split()), text
+    return "", "", text
+
+
+def mark_flag(mark, note=""):
+    """The flags column of a marked item: "preferred", "legacy", "legacy: use X"."""
+    if mark == "legacy" and note:
+        return f"legacy: {note}"
+    return mark if mark in ("preferred", "legacy") else ""
+
+
+def item_mark(hit):
+    """(mark, note) of an indexed doc/api/example item."""
+    if hit.kind not in ("doc", "api", "example") or not hit.flags:
+        return "", ""
+    mark, _, note = hit.flags.partition(":")
+    return (mark, note.strip()) if mark in ("preferred", "legacy") else ("", "")
+
+
+def _front_matter(text):
+    """(dict of the simple `key: value` lines, rest) of a markdown text."""
+    if not text.startswith("---\n"):
+        return {}, text
+    end = text.find("\n---\n", 4)
+    if end < 0:
+        return {}, text
+    meta = {}
+    for line in text[4:end].splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            meta[key.strip().lower()] = value.strip()
+    return meta, text[end + 5 :]
+
+
+def _doc_chunks_marked(path, label=""):
+    """(heading path, chunk text, flags) per markdown section; `label`
+    prefixes the heading path ("escape: quickstart.md > Loading a run").
+    A front-matter `ei:` marks every section, a marker line in a section
+    marks that one (and wins); "skip" leaves sections out."""
+    meta, text = _front_matter(path.read_text(errors="replace"))
+    file_mark, file_note, _ = find_mark("ei: " + meta["ei"]) if meta.get("ei") else ("", "", "")
+    if file_mark == "skip":
+        return []
     chunks, title, heading, buf = [], path.stem, "", []
-    text = path.read_text(errors="replace")
-    if text.startswith("---\n"):  # YAML front matter (docs/did_you_know)
-        end = text.find("\n---\n", 4)
-        text = text[end + 5 :] if end > 0 else text
+
+    def flush():
+        body = "\n".join(buf).strip()
+        mark, note, body = find_mark(body)
+        body = body.strip()
+        if not body or mark == "skip":
+            return
+        if not mark:
+            mark, note = file_mark, file_note
+        chunks.append((f"{label}{path.name} > {heading or title}", body, mark_flag(mark, note)))
+
     for line in text.splitlines():
         m = re.match(r"^(#{1,3})\s+(.*)", line)
         if m:
-            if "".join(buf).strip():
-                chunks.append((f"{label}{path.name} > {heading or title}", "\n".join(buf).strip()))
+            flush()
             buf = []
             if len(m.group(1)) == 1:
                 title = m.group(2)
             heading = m.group(2)
         else:
             buf.append(line)
-    if "".join(buf).strip():
-        chunks.append((f"{label}{path.name} > {heading or title}", "\n".join(buf).strip()))
+    flush()
     return chunks
+
+
+def _doc_chunks(path, label=""):
+    """(heading path, chunk text) per markdown section (see _doc_chunks_marked)."""
+    return [(where, text) for where, text, _flags in _doc_chunks_marked(path, label)]
 
 
 def _first_paragraph(doc, limit=600):
@@ -283,12 +363,22 @@ def _signature(node):
     return f"({sig[:200]})"
 
 
-def _api_chunks(path, src_root=SRC_DIR):
-    """(qualified name, text) per public class and function of one source
-    file of the package in `src_root` (named after that directory):
+def _docstring_mark(node, inherited=("", "")):
+    """(mark, note, docstring without the marker) of a def/class node."""
+    mark, note, doc = find_mark(ast.get_docstring(node) or "")
+    if not mark:
+        mark, note = inherited
+    return mark, note, doc
+
+
+def _api_chunks_marked(path, src_root=SRC_DIR):
+    """(qualified name, text, flags) per public class and function of one
+    source file of the package in `src_root` (named after that directory):
     signature plus first docstring paragraph; a class also lists its
     public methods and the components it _append()s, so "what can `att`
-    do" and "the fel energy" find them."""
+    do" and "the fel energy" find them. An `ei:` line (or `.. deprecated::`)
+    in a docstring marks the item; a class's mark holds for its methods
+    unless they have their own; "skip" leaves the item out."""
     try:
         module = ".".join((Path(src_root).name, *path.relative_to(src_root).with_suffix("").parts))
     except ValueError:
@@ -300,6 +390,9 @@ def _api_chunks(path, src_root=SRC_DIR):
     chunks = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            cmark, cnote, cdoc = _docstring_mark(node)
+            if cmark == "skip":
+                continue
             bases = ", ".join(ast.unparse(b) for b in node.bases)[:120]
             methods, init_sig = [], ""
             for item in node.body:
@@ -308,23 +401,33 @@ def _api_chunks(path, src_root=SRC_DIR):
                 if item.name == "__init__":
                     init_sig = _signature(item).replace("(self, ", "(").replace("(self)", "()")
                 elif not item.name.startswith("_") or item.name.startswith("_widget_"):
+                    mmark, mnote, mdoc = _docstring_mark(item, (cmark, cnote))
+                    if mmark == "skip":
+                        continue
                     methods.append(item.name)
-                    doc = _first_paragraph(ast.get_docstring(item))
+                    doc = _first_paragraph(mdoc)
                     if doc:
                         sig = _signature(item).replace("(self, ", "(").replace("(self)", "()")
-                        chunks.append((f"{module}.{node.name}.{item.name}", f"{node.name}.{item.name}{sig}: {doc}"))
-            text = f"class {node.name}({bases}){init_sig and ' ' + node.name + init_sig}: {_first_paragraph(ast.get_docstring(node))}"
+                        chunks.append((f"{module}.{node.name}.{item.name}", f"{node.name}.{item.name}{sig}: {doc}",
+                                       mark_flag(mmark, mnote)))
+            text = f"class {node.name}({bases}){init_sig and ' ' + node.name + init_sig}: {_first_paragraph(cdoc)}"
             if methods:
                 text += "\nmethods: " + ", ".join(methods)[:800]
             components = _appended_components(node)
             if components:
                 text += "\ncomponents: " + ", ".join(components)[:1500]
-            chunks.append((f"{module}.{node.name}", text))
+            chunks.append((f"{module}.{node.name}", text, mark_flag(cmark, cnote)))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
-            doc = _first_paragraph(ast.get_docstring(node))
-            if doc:
-                chunks.append((f"{module}.{node.name}", f"{node.name}{_signature(node)}: {doc}"))
+            mark, note, doc = _docstring_mark(node)
+            doc = _first_paragraph(doc)
+            if doc and mark != "skip":
+                chunks.append((f"{module}.{node.name}", f"{node.name}{_signature(node)}: {doc}", mark_flag(mark, note)))
     return chunks
+
+
+def _api_chunks(path, src_root=SRC_DIR):
+    """(qualified name, text) per public class and function (see _api_chunks_marked)."""
+    return [(name, text) for name, text, _flags in _api_chunks_marked(path, src_root)]
 
 
 def _appended_components(class_node):
@@ -401,15 +504,15 @@ def _dir_and_label(entry):
 
 
 def _invalidate_old_api_items(con):
-    """Forget the api items of an older _api_chunks, so their files are read
-    again -- without dropping SciLog posts and transcribed notes, which
-    cost a download or a model call to get back."""
+    """Forget the api and doc items of an older _api_chunks/_doc_chunks, so
+    their files are read again -- without dropping SciLog posts and
+    transcribed notes, which cost a download or a model call to get back."""
     row = con.execute("SELECT value FROM meta WHERE key = 'api_version'").fetchone()
     if row and row[0] == _API_VERSION:
         return
     with con:
-        paths = [p for (p,) in con.execute("SELECT DISTINCT path FROM items WHERE kind = 'api'")]
-        con.execute("DELETE FROM items WHERE kind = 'api'")
+        paths = [p for (p,) in con.execute("SELECT DISTINCT path FROM items WHERE kind IN ('api', 'doc')")]
+        con.execute("DELETE FROM items WHERE kind IN ('api', 'doc')")
         con.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in paths])
         con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('api_version', ?)", (_API_VERSION,))
 
@@ -473,14 +576,14 @@ def build_index(db_path=DEFAULT_DB, log_dir=None, doc_dirs=(DOCS_DIR,), src_dirs
             ], ""
         what, arg = what
         if what == "api":
-            chunks = _api_chunks(path, src_root=arg)
+            chunks = _api_chunks_marked(path, src_root=arg)
         elif what == "example":
             chunks = [(arg + where, code) for where, code in _notebook_chunks(path)]
             t = path.stat().st_mtime
             return [(code, where, "example", "ok", "", t, str(path), str(path)) for where, code in chunks], ""
         else:
-            chunks = _doc_chunks(path, label=arg)
-        return [(text, where, what, "ok", "", 0.0, str(path), str(path)) for where, text in chunks], ""
+            chunks = _doc_chunks_marked(path, label=arg)
+        return [(text, where, what, "ok", flags, 0.0, str(path), str(path)) for where, text, flags in chunks], ""
 
     n, _notes = _index_files(con, sources, rows_for)
     total = con.execute("SELECT count(*) FROM items").fetchone()[0]
@@ -633,8 +736,15 @@ def search(
     # bm25 alone ranks a long post matching one word often above a short
     # command matching three of them
     words = _query_words(query)
-    # a doc wins a tie in coverage: documentation is the convention
-    rows.sort(key=lambda r: (-(_coverage(words, r[0], r[1]) + (0.5 if r[2] == "doc" else 0)), r[7]))
+    # a doc wins a tie in coverage (documentation is the convention); an
+    # item its authors marked preferred / legacy moves up / down by a word
+    def rank(r):
+        bonus = 0.5 if r[2] == "doc" else 0.0
+        if r[2] in ("doc", "api") and r[4]:
+            bonus += MARK_BONUS.get(r[4].partition(":")[0], 0.0)
+        return (-(_coverage(words, r[0], r[1]) + bonus), r[7])
+
+    rows.sort(key=rank)
     hits, seen = [], set()
     for text, context, kind, status, flags, t, source, score, path in rows:
         t = float(t or 0)

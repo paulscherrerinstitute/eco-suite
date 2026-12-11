@@ -14,8 +14,20 @@ system is not in that machinery but in a *host*: a small class that says
   storage_context()   rows to add for questions the host can answer itself
   extra_tools()       tools only this system has: [(spec, function)]
   secret(key)         a secret (the model's API key) from the host's store
-  system_prompt()     the system prompt, if not the default one
+  prompt_intro()      a paragraph: what the system is, its main objects and
+                      idioms (goes into the system prompt)
+  prompt_rules()      rules only this system needs ("[storage] rows are ...")
+  system_prompt()     the whole system prompt, replacing the composed one
+                      (rarely needed)
   register_magics()   IPython magics of the host
+
+A host class does not have to import this module: any class with `name`
+and some of these methods works (missing ones get the neutral default), so
+a package can ship its host without depending on eco or expi. escape does.
+
+How a package says which of its ways is the preferred one -- knowledge
+packs, `ei: preferred` / `ei: legacy` markers in docs and docstrings, the
+ranking -- is described in docs/ei_hosts.md.
 
 Every method has a neutral default, so a host overrides only what it has. A
 Jupyter notebook that has only the escape package needs a host of a few
@@ -35,8 +47,9 @@ escape's. This is plain Python packaging: not MCP. (An MCP server for %ei
 would be one more frontend on the same machinery, for clients outside
 Python.)
 
-Stage 1 of splitting %ei out of eco: the adapter is defined and used here,
-no file moved yet.
+Splitting %ei out of eco (into expi-core): the adapter is defined and used
+here, eco's part is eco.ei_eco.EcoHost (including its part of the system
+prompt), escape ships its own (escape.ei_host). No core file has moved yet.
 """
 
 #: the entry-point group of the host classes
@@ -98,12 +111,44 @@ class Host:
     def secret(self, key):
         return None
 
+    def prompt_intro(self):
+        """A paragraph for the system prompt: what this system is, its main
+        objects and idioms. Keep it short and general; details belong in
+        docs and packs, where they are found when a question needs them."""
+        return ""
+
+    def prompt_rules(self):
+        """[str]: rules for the model that only this system needs."""
+        return []
+
     def system_prompt(self):
-        """The whole system prompt, or None for the default one."""
+        """The whole system prompt, or None for the composed one."""
         return None
 
     def register_magics(self, shell):
         return None
+
+
+#: what a host may define; a duck-typed host gets Host's default for the rest
+HOST_METHODS = ("devices", "pack_dirs", "sources", "static_devices", "storage_context", "extra_tools",
+                "secret", "prompt_intro", "prompt_rules", "system_prompt", "register_magics")
+
+
+def adapt(obj):
+    """A Host from any object with some of HOST_METHODS (a package's host
+    class that does not import eco): the missing methods are Host's."""
+    if isinstance(obj, Host):
+        return obj
+    import types
+
+    for method in HOST_METHODS:
+        if not callable(getattr(obj, method, None)):
+            setattr(obj, method, types.MethodType(getattr(Host, method), obj))
+    if not getattr(obj, "name", None):
+        obj.name = type(obj).__name__
+    if not hasattr(obj, "requires"):
+        obj.requires = ()
+    return obj
 
 
 class MergedDevices(Devices):
@@ -174,6 +219,15 @@ class CompositeHost(Host):
                 return value
         return None
 
+    def prompt_intro(self):
+        return "\n\n".join(t.strip() for t in (h.prompt_intro() for h in self.hosts) if t and t.strip())
+
+    def prompt_rules(self):
+        out = []
+        for h in self.hosts:
+            out += [r for r in h.prompt_rules() if r not in out]
+        return out
+
     def system_prompt(self):
         for h in reversed(self.hosts):
             text = h.system_prompt()
@@ -230,12 +284,27 @@ def combine(found):
     for name in ordered(found):
         obj = found[name]
         try:
-            hosts.append(obj() if isinstance(obj, type) else obj)
+            hosts.append(adapt(obj() if isinstance(obj, type) else obj))
         except Exception:
             continue
     if not hosts:
         return Host()
     return hosts[0] if len(hosts) == 1 else CompositeHost(hosts)
+
+
+#: hosts looked for by module when their package is used from a checkout
+#: (PYTHONPATH), where no entry point is installed
+KNOWN_HOSTS = {"escape": "escape.ei_host:EscapeHost"}
+
+
+def _import_host(spec):
+    import importlib
+
+    module, _, attr = spec.partition(":")
+    try:
+        return getattr(importlib.import_module(module), attr)
+    except Exception:
+        return None
 
 
 _default = {"host": None}
@@ -251,6 +320,11 @@ def default_host(refresh=False):
             from eco.ei_eco import EcoHost
 
             found["eco"] = EcoHost
+        for name, module in KNOWN_HOSTS.items():  # a checkout on PYTHONPATH has no entry point
+            if name not in found:
+                cls = _import_host(module)
+                if cls is not None:
+                    found[name] = cls
         _default["host"] = combine(found)
     return _default["host"]
 

@@ -124,6 +124,8 @@ def test_discovery_orders_by_requires_and_skips_broken_hosts(monkeypatch):
 def test_eco_host_is_always_part_of_the_default_host(monkeypatch):
     from importlib import metadata
 
+    monkeypatch.setattr(eh, "KNOWN_HOSTS", {})  # not escape from a checkout on PYTHONPATH
+
     monkeypatch.setattr(metadata, "entry_points", lambda group=None: [
         types.SimpleNamespace(name="base", load=lambda: Base)])
     host = eh.default_host(refresh=True)
@@ -183,3 +185,100 @@ def test_a_host_of_a_few_lines_runs_the_assistant_without_eco(tmp_path, monkeypa
     assert box.run("ping", "{}") == "pong" and "no tool 'nope'" in box.run("nope", "{}")
     assert "storage" not in [t["function"]["name"] for t in box.specs()]
     assert a.storage_context("where is the cable stored") == ""
+
+
+# -- the system prompt is composed from the hosts ----------------------------------
+
+
+class _DuckEscape:
+    """A host the way a package writes it without importing eco: no base class."""
+
+    name = "escape"
+
+    def prompt_intro(self):
+        return "escape analyses runs."
+
+    def pack_dirs(self):
+        return ()
+
+
+def test_a_duck_typed_host_gets_the_defaults_and_the_prompt_is_composed():
+    duck = eh.adapt(_DuckEscape())
+    assert duck.requires == () and duck.secret("k") is None and duck.prompt_rules() == []
+    host = eh.combine({"escape": _DuckEscape, "eco": ee.EcoHost})
+    assert [h.name for h in host.hosts] == ["escape", "eco"]  # eco requires escape: escape first
+    prompt = ei.system_prompt(host)
+    assert prompt.startswith("You are the help assistant of escape and eco.")
+    assert prompt.index("escape analyses runs.") < prompt.index("eco is the Python experiment-control system")
+    assert "[storage] rows" in prompt and "legacy" in prompt
+    mini = ei.system_prompt(eh.Host())
+    assert "Bernina" not in mini and "[storage]" not in mini  # nothing of eco in a bare host
+
+
+def test_the_real_escape_host_when_escape_has_one():
+    escape_host = pytest.importorskip("escape.ei_host")
+    host = eh.combine({"escape": escape_host.EscapeHost, "eco": ee.EcoHost})
+    dirs = [str(d) for d in host.pack_dirs()]
+    assert dirs[0].endswith("ei_packs") and "escape" in dirs[0] and str(ei.PACKS_DIR) in dirs
+    names = {p["name"] for p in ei.load_packs(host.pack_dirs())}
+    assert {"analysis", "live", "scans", "daq"} <= names
+    assert "escape (package escape-fel" in ei.system_prompt(host)
+
+
+# -- ei: markers in docs and docstrings --------------------------------------------
+
+
+def _marked_tree(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "scanning.md").write_text(
+        "# Scanning\n\n## Mesh scans\n<!-- ei: preferred -->\nA mesh scan: scans.scan((m1, 0, 1, 10), (m2, 0, 1, 5)).\n\n"
+        "## Old mesh scans\n<!-- ei: legacy -- use scans.scan -->\nA mesh scan: scans.meshscan(m1, 0, 1, 10, m2, 0, 1, 5).\n\n"
+        "## Draft\n<!-- ei: skip -->\nA mesh scan idea nobody should read yet.\n")
+    (docs / "old_guide.md").write_text("---\nei: legacy -- see scanning.md\n---\n# Old guide\n\nA mesh scan the old way.\n")
+    (docs / "internal.md").write_text("---\nei: skip\n---\n# Internal\n\nA mesh scan on host secret-host-01.\n")
+    pkg = tmp_path / "demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        'def new_mesh(a, b):\n    """A mesh scan over two axes.\n\n    ei: preferred\n    """\n\n'
+        'def old_mesh(a, b):\n    """A mesh scan the old way.\n\n    ei: legacy -- use new_mesh\n    """\n\n'
+        'def older_mesh(a, b):\n    """A mesh scan, older still.\n\n    .. deprecated:: 2.0\n       Use new_mesh.\n    """\n\n'
+        'def hidden_mesh(a, b):\n    """A mesh scan for maintainers.\n\n    ei: skip\n    """\n\n'
+        'class OldScanner:\n    """Scans meshes.\n\n    ei: legacy -- use new_mesh\n    """\n\n'
+        '    def mesh(self, a):\n        """A mesh scan with the old scanner."""\n')
+    return docs, pkg
+
+
+def test_markers_are_read_from_docs_and_docstrings(tmp_path):
+    docs, pkg = _marked_tree(tmp_path)
+    chunks = {where.split(" > ")[1]: flags for where, _t, flags in la._doc_chunks_marked(docs / "scanning.md")}
+    assert chunks == {"Mesh scans": "preferred", "Old mesh scans": "legacy: use scans.scan"}  # the draft is skipped
+    assert [f for _w, _t, f in la._doc_chunks_marked(docs / "old_guide.md")] == ["legacy: see scanning.md"]
+    assert la._doc_chunks_marked(docs / "internal.md") == []
+    assert all("ei:" not in text for _w, text, _f in la._doc_chunks_marked(docs / "scanning.md"))
+    api = {name.split(".", 1)[1]: (flags, text) for name, text, flags in la._api_chunks_marked(pkg / "__init__.py", pkg)}
+    assert api["new_mesh"][0] == "preferred" and "ei:" not in api["new_mesh"][1]
+    assert api["old_mesh"][0] == "legacy: use new_mesh"
+    assert api["older_mesh"][0] == "legacy: Use new_mesh."
+    assert "hidden_mesh" not in api
+    assert api["OldScanner"][0] == api["OldScanner.mesh"][0] == "legacy: use new_mesh"  # a method inherits
+
+
+def test_marked_items_rank_and_read_as_their_authors_say(tmp_path):
+    docs, pkg = _marked_tree(tmp_path)
+    db = tmp_path / "idx.sqlite"
+    la.build_index(db_path=db, log_dir=tmp_path / "nologs", doc_dirs=(docs,), src_dirs=(pkg,))
+    hits = la.search("mesh scan", k=20, db_path=db, kinds=("doc",))
+    contexts = [h.context for h in hits]
+    assert contexts[0] == "scanning.md > Mesh scans"
+    assert contexts.index("scanning.md > Old mesh scans") > 0 and "internal.md > Internal" not in contexts
+    assert not any("secret-host-01" in h.text or "nobody should read" in h.text for h in hits)
+    api = la.search("mesh scan", k=20, db_path=db, kinds=("api",))
+    assert api[0].context == "demo.new_mesh"
+    cfg = json.loads(json.dumps(ei.DEFAULT_CONFIG))
+    a = ei.Assistant(None, config=cfg, backend=None, db_path=db, host=eh.Host())
+    by = {h.context: a.context_item(h) for h in hits + api}
+    assert "(documentation, preferred: the maintainers' way to do this)" in by["scanning.md > Mesh scans"]
+    assert "(documentation, legacy: do not propose; use scans.scan)" in by["scanning.md > Old mesh scans"]
+    assert by["demo.old_mesh"].startswith("[api demo.old_mesh] (legacy: do not propose; use new_mesh)")
+    assert "(documentation, legacy: do not propose; see scanning.md)" in by["old_guide.md > Old guide"]

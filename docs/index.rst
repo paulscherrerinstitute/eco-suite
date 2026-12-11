@@ -183,6 +183,7 @@ scientific Python libraries.
    tweak
    command_history
    ask_eco
+   ei_hosts
    tab_completion
    recspace
    recspace_crystals
