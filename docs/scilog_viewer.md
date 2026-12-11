@@ -35,7 +35,7 @@ python -m eco.scilog_app    # --port 8798, --no-browser
 ```
 
 On a console, forward the port from your own machine first,
-`ssh -L 8798:localhost:8798 saresb-cons-05`, then open the printed address
+`ssh -L 8798:localhost:8798 <console>`, then open the printed address
 there. It contains a one-time key; after the first visit a cookie keeps it.
 
 ## What it shows
@@ -71,8 +71,8 @@ token never reaches the browser.
 The page's **Read SciLog as …** window (the badge in the bar opens it again)
 offers what is possible where the viewer runs:
 
-- **the beamline account** (swissfelaramis-bernina, where its password is
-  readable): reads this beamline's logbooks; what you write is saved as the
+- **the beamline account** (where the session can log in as it): reads
+  this beamline's logbooks; what you write is saved as the
   beamline account, and the editor says so;
 - **your kept token** (~/.eco/scilog_token, readable only by you): never on a
   shared account;

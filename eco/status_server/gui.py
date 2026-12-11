@@ -6,7 +6,7 @@ Standalone on purpose - it talks to the server over plain HTTP
 (StatusServerClient), the same as any other client, so it needs no eco
 namespace import and starts in under a second. Launch it with:
 
-    python -m eco.status_server.gui --url http://saresb-cons-04:8091
+    python -m eco.status_server.gui --url http://<status-server>:8091
 
 or `eco-status-server gui`, which does exactly that, detached.
 
@@ -530,7 +530,7 @@ def main(argv=None):
         description="Qt status/reinit monitor for one eco.status_server"
     )
     parser.add_argument("--url", required=True,
-                        help="server base URL, e.g. http://saresb-cons-04:8091")
+                        help="server base URL, e.g. http://<status-server>:8091")
     args = parser.parse_args(argv)
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)

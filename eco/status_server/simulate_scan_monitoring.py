@@ -25,18 +25,18 @@ usage regardless of how long the loop runs.
 
 Usage:
     python -m eco.status_server.simulate_scan_monitoring \\
-        --url http://saresb-cons-04:8091 --duration 600 \\
+        --url http://<status-server>:8091 --duration 600 \\
         --out-dir /sf/bernina/exp/itcom/res/testing
 
     # lighter-weight, against production, a handful of channels only:
     python -m eco.status_server.simulate_scan_monitoring \\
-        --url http://saresb-cons-04:8091 --duration 60 \\
+        --url http://<status-server>:8091 --duration 60 \\
         --names bernina.mono.energy bernina.izero
 
     # repeat 10-minute "scans" back to back for 24 hours (soak test),
     # filtering waveforms and keeping only the last 5 runs on disk:
     python -m eco.status_server.simulate_scan_monitoring \\
-        --url http://saresb-cons-04:8091 --duration 600 --repeat-for-hours 24 \\
+        --url http://<status-server>:8091 --duration 600 --repeat-for-hours 24 \\
         --out-dir /sf/bernina/exp/itcom/res/testing \\
         --max-value-elements 100 --keep-last 5
 """
@@ -231,7 +231,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--url", required=True,
-        help="status server base URL, e.g. http://saresb-cons-04:8091 (production) "
+        help="status server base URL, e.g. http://<status-server>:8091 (production) "
              "or a disposable test-server URL",
     )
     parser.add_argument(

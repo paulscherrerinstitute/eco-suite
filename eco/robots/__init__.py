@@ -19,7 +19,9 @@ Quick start against the real controller::
 
     from eco.robots import connect_bernina_robot
 
-    robot = connect_bernina_robot("129.129.243.106", 1234)
+    from eco.utilities import site_config
+
+    robot = connect_bernina_robot(site_config.require("robot_host", "the robot controller"), 1234)
     robot.setup()
     robot.start_polling()
     robot.get_spherical_pos()          # {'r': ..., 'gamma': ..., 'delta': ...}

@@ -11,7 +11,7 @@ on a plain TCP socket. It speaks one request/response pair per line:
 text). A payload containing ``'|'`` is a list; VAL3 pads its fields to fixed
 width, so every field needs stripping before conversion.
 
-Verified against the live Bernina controller (129.129.243.106:1234)::
+Verified against the live Bernina controller::
 
     TX '000 get_status_fast None\\n'
     RX '000 -78.88|105   |-12.57|-0.57|10.2 |3.12|2359.25|...|846.72|\\n'

@@ -3,7 +3,7 @@
 Everything runs against eco.robots.simulation.SimulatedController, which
 answers the real VAL3 line protocol. The framing assertions in
 TestVal3Protocol are transcribed from captured traffic with the live Bernina
-controller at 129.129.243.106:1234, so they pin the wire format rather than
+controller, so they pin the wire format rather than
 just the port's self-consistency.
 """
 

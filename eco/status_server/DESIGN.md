@@ -181,7 +181,7 @@ worth testing rather than guessing at.
 ### 6.1 Does the namespace alias file cover everything that should be monitored?
 
 No - not by a long way. There's a `pv_list.pkl` in the home directory
-(`/photonics/home/gac-bernina/pv_list.pkl`, 7062 unique PV name strings,
+(a pickled PV list in the beamline account's home, 7062 unique PV name strings,
 generated 2026-06-13, presumably by walking the live namespace's device
 objects more deeply than the alias tree does). Comparing it against
 `eco/aliases/namespaces/bernina.json` (1121 entries):
@@ -694,8 +694,8 @@ comes up.
 
 Everything from section 12 onwards was written as a proposal against an
 untested prototype. This section records what the namespace-hosted mode
-actually does now, and what was measured running it on `saresb-cons-04`
-against the real `bernina` namespace with a client on `saresb-cons-05`. It
+actually does now, and what was measured running it on a beamline console
+against the real `bernina` namespace with a client on another console. It
 supersedes earlier statements where they conflict - notably the
 "`max_workers` must be 1" constraint, which no longer holds (see 13:
 `Namespace._run_init_pass` now attaches every worker to the shared CA
@@ -782,7 +782,7 @@ section is the record of what was found, not the manual.
    10 s timeout made every real snapshot fail. Client and `Daq` now carry
    both.
 
-### 14.3 Measured on `saresb-cons-04` (bernina namespace, 8 init workers)
+### 14.3 Measured on the server's console (bernina namespace, 8 init workers)
 
 | what | measured |
 | --- | --- |
@@ -858,7 +858,7 @@ just in tests. That matters: a reinit tears down and re-registers the very
 
 `Daq(status_server=...)` was exercised with real `ascan`s over
 `dummy_adjustable` (3 steps x 10 pulses) in `p19641`, from a session on
-`saresb-cons-05` while the server ran on `saresb-cons-04`. The same script
+another console while the server ran on its own. The same script
 was run both ways:
 
 | | server (run 331) | local, today's behaviour (run 330) |
@@ -890,9 +890,9 @@ theoretical floor of the local one.
 
 `/recording/start` attaches a CA monitor to every `MonitorableValueUpdate`
 detector in the namespace, buffers updates, and `/recording/stop` writes them
-as one `escape.ArrayTimestamps` per channel. Measured on `saresb-cons-04`
+as one `escape.ArrayTimestamps` per channel. Measured on the server's console
 against the live bernina namespace, 180 s per run, client on
-`saresb-cons-05`.
+another console.
 
 Scale of one run: **10 139 monitorable detectors**, of which **7 785 attach**
 (the rest are `MonitorableValueUpdate` implementations whose
@@ -1057,7 +1057,7 @@ refusing connections, but the consequence is a long window in which the
 port answers and the server cannot serve status. A run acquired in that
 window loses its namespace monitor.
 
-Measured on the live bernina server (saresb-cons-04, 2026-12-09): 1007 MB
+Measured on the live bernina server (2026-12-09): 1007 MB
 RSS, 92 threads, 13 % of one core averaged over 6.8 h of uptime, on a host
 with 62 GB of RAM and 8 cores. Two instances side by side are therefore
 cheap — which is what makes the approach below possible at all.

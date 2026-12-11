@@ -5,7 +5,7 @@ its own tiny module (not a copy of that one) since the surface here is a
 few endpoints, not a whole namespace API:
 
     from eco.manual_control.box_server_client import BoxServerClient
-    c = BoxServerClient("http://saresb-cons-05:8092")
+    c = BoxServerClient("http://<console>:8092")
     c.health()
     c.disconnect()   # the safety button
     c.reconnect()    # offer a session again; the box operator must accept

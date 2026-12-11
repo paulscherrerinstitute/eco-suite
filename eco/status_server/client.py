@@ -6,7 +6,7 @@ constructed with ``status_server="http://<host>:<port>"`` - see
 usable standalone from any eco session to inspect or drive a server:
 
     from eco.status_server.client import StatusServerClient
-    c = StatusServerClient("http://saresb-cons-04:8091")
+    c = StatusServerClient("http://<status-server>:8091")
     c.health()
     c.wait_ready(timeout=900, progress=True)
     c.get_status()                      # same dict as namespace.get_status()

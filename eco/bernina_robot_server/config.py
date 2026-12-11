@@ -9,6 +9,7 @@ port, and the paths.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -22,8 +23,11 @@ DEFAULT_ADJUSTABLES_PATH = (
 @dataclass
 class RobotServerConfig:
     # --- controller ---------------------------------------------------
-    #: The VAL3 TCP dispatcher. Was hard-coded in RobotBernina.py.
-    robot_host: str = "129.129.243.106"
+    #: The VAL3 TCP dispatcher's host. Not in the code (eco is public): the
+    #: config file, --robot-host, $ECO_ROBOT_HOST, or "robot_host" in the
+    #: beamline configuration (eco.utilities.site_config) -- see
+    #: controller_host().
+    robot_host: str | None = None
     robot_port: int = 1234
     #: Per-call reply timeout, seconds. Also bounds abort latency.
     robot_timeout: float = 1.0
@@ -71,6 +75,18 @@ class RobotServerConfig:
     def __post_init__(self):
         self.robot_port = int(self.robot_port)
         self.port = int(self.port)
+
+    def controller_host(self):
+        """The controller's host: robot_host, else $ECO_ROBOT_HOST, else
+        "robot_host" in the beamline configuration; a LookupError saying
+        where to set it when none is."""
+        if self.robot_host:
+            return self.robot_host
+        if os.environ.get("ECO_ROBOT_HOST"):
+            return os.environ["ECO_ROBOT_HOST"]
+        from eco.utilities import site_config
+
+        return site_config.require("robot_host", "the robot controller's host")
 
     @classmethod
     def from_file(cls, path):

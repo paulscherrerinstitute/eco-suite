@@ -55,7 +55,7 @@ thread is stuck on a controller round trip.
    └──────────────────────────────┬───────────────────────────────┘
                                   │ one TCP socket, line protocol
                                   ▼
-                   Stäubli VAL3 controller  129.129.243.106:1234
+                   Stäubli VAL3 controller  <controller-host>:1234
 ```
 
 Four thread groups, all daemons:

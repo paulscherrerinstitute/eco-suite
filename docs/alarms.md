@@ -115,10 +115,10 @@ Pushover app (a one-off licence of about $5 per platform after a 30-day trial)
 and registers their *user key* once:
 
 ```python
-alarms.set_phone_key("Henrik", "u...")   # name as in the shift sheet
+alarms.set_phone_key("Your Name", "u...")  # name as in the shift sheet
 alarms.people()                          # who has a key, preferences
-alarms.send_test("Henrik")               # a normal test message
-alarms.send_test("Henrik", critical=True)  # the real thing, repeats until acknowledged
+alarms.send_test("Your Name")            # a normal test message
+alarms.send_test("Your Name", critical=True)  # the real thing, repeats until acknowledged
 ```
 
 To have critical alarms sound even when the phone is set to silent, turn this

@@ -25,8 +25,10 @@ used from a plain Python process, a test, or the server in
 
 ```python
 from eco.robots import connect_bernina_robot
+from eco.utilities import site_config
 
-robot = connect_bernina_robot("129.129.243.106", 1234)   # real hardware
+# real hardware: the controller's host is "robot_host" in the beamline configuration
+robot = connect_bernina_robot(site_config.require("robot_host", "the robot"), 1234)
 robot = connect_bernina_robot(simulated=True)            # no hardware
 
 robot.setup()            # applies persisted frame/tool, creates the motors

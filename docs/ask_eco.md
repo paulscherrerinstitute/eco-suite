@@ -38,7 +38,8 @@ eco looks for it in this order:
 2. the file `~/.eco/ei_api_key`, which should be readable only by you:
    `(umask 077; cat > ~/.eco/ei_api_key)`, paste the key, Enter, Ctrl-D
    (it then stays out of the shell history);
-3. the gopass entry `ai/psi-api-key`;
+3. the beamline's secret store (gopass), where the shared beamline
+   accounts have one;
 4. the key the VS Code extension Continue uses for the same server
    (`~/.continue/config.yaml`).
 
@@ -101,10 +102,10 @@ find it:
       /sf/bernina/.../eco/xoptics/attenuator_aramis.py:57
 [2] [2026-10-14 09:12 console:bernina · 091204]
       /photonics/home/.../kernel_logs/20261014_091204_console_3f2a.jsonl:118
-[3] [scilog 2026-10-13 10:02 henrik.lemke@psi.ch [26j_kern_p23618 (p23618)]]
-      https://scilog.psi.ch/logbooks/6703.../dashboard
-[4] [elog 2026-11-02 08:02 Graf, Streich, Holz [SwissFEL commissioning] [Problem, ...]]
-      https://elog-gfa.psi.ch/SwissFEL+commissioning/43530
+[3] [scilog 2026-10-13 10:02 someone@psi.ch [26x_example_p12345 (p12345)]]
+      https://scilog.psi.ch/logbooks/.../dashboard
+[4] [elog 2026-11-02 08:02 A. Name, B. Name [SwissFEL commissioning] [Problem, ...]]
+      https://elog-gfa.psi.ch/SwissFEL+commissioning/12345
 ```
 
 `%ei --open 2` shows that source in its context: for a command, the commands
@@ -218,10 +219,9 @@ values), but its data points are not read off.
 
 - **as yourself**, with a personal token: every logbook your PSI groups can
   read, across pgroups and beamlines;
-- **as the beamline account** (`swissfelaramis-bernina`), when there is no
-  personal token, and always on the shared gac-bernina account. This needs
-  no token: it logs in with the password eco's SciLog client already uses
-  (gopass `elog/scilog-password`, or `~/.scilog_psi`).
+- **as the beamline account**, when there is no personal token, and
+  always on the shared gac-bernina account. This needs no token: it logs in
+  the way eco's SciLog client already does on the beamline accounts.
 
 Either way, `%ei` reads only what that account can read *now*. Every update
 lists the readable logbooks again and removes indexed posts of logbooks the
@@ -296,8 +296,8 @@ version until `%ei --elog --rebuild`. Which logbooks are read is set by
 tabs, `[]` for none).
 
 Both logbooks can be read without logging in. A logbook that asks for a
-login is read as the beamline account gac-bernina, with the elog password
-eco's elog client uses (gopass `elog/elog-password`, or `~/.elog_psi`).
+login is read as the beamline account, the way eco's elog client already
+logs in on the beamline accounts.
 
 elog-gfa.psi.ch sends its certificate without the intermediate one, which
 browsers fetch by themselves and Python does not. eco does the same as the
@@ -358,7 +358,7 @@ at once:
 eco.ei: 129 kinds of outdated or wrong code in 1199 logbook lines (checked against eco's source, not run):
 
   `las.pulse_energy_pump` -- LaserBernina has no pulse_energy_pump  (284x, last 2024-05-25)
-      newest: [scilog 2024-05-25 22:57 swissfelaramis-bernina@psi.ch [24d_qiu_p21619 (p21619)]]
+      newest: [scilog 2024-05-25 22:57 beamline@psi.ch [24x_example_p12345 (p12345)]]
   `mono.mono_und_energy_time_corrected.energy_delay_c` -- MonoTimecompensation has no energy_delay_c (did you mean energy_delay_corr, mono_delay_corr?)  (10x, last 2026-01-29)
   ...
 ```

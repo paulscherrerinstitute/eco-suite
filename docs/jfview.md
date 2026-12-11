@@ -115,8 +115,8 @@ with an ssh connection multiplexed to that console (`ControlMaster`), add a
 port forward to the running connection instead of opening a new one:
 
 ```bash
-ssh -O forward -L 8795:127.0.0.1:8795 saresb-cons-05   # then http://127.0.0.1:8795/
-ssh -O cancel  -L 8795:127.0.0.1:8795 saresb-cons-05   # when done
+ssh -O forward -L 8795:127.0.0.1:8795 <console>   # then http://127.0.0.1:8795/
+ssh -O cancel  -L 8795:127.0.0.1:8795 <console>   # when done
 ```
 
 Without a master connection, `ssh -N -L 8795:127.0.0.1:8795 <console>` does

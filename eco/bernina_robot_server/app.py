@@ -123,8 +123,9 @@ class RobotServerApp:
         self._stop_lock = threading.Lock()
         self._poll_stall_logged = False
 
+        self.controller_host = None if config.simulated else config.controller_host()
         self.robot = connect_bernina_robot(
-            host=None if config.simulated else config.robot_host,
+            host=self.controller_host,
             port=config.robot_port,
             simulated=config.simulated,
             timeout=config.robot_timeout,
@@ -390,7 +391,7 @@ class RobotServerApp:
                 "override_remote_safety": self.robot.override_remote_safety,
             },
             "controller": {
-                "host": self.config.robot_host,
+                "host": self.controller_host,
                 "port": self.config.robot_port,
             },
             "motors": sorted(self.robot.motors),

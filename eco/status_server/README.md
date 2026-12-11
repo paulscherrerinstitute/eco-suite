@@ -89,7 +89,7 @@ service inherits almost nothing, and it captures the current `EPICS_*`
 variables into its `EnvironmentFile` for exactly that reason: without
 `EPICS_CA_ADDR_LIST` the server starts happily and then talks to the local
 broadcast domain instead of the beamline gateway. Measured on
-`saresb-cons-04`, that is the difference between 77 of 87 components
+the server's console, that is the difference between 77 of 87 components
 initializing and 49 of 87.
 
 `kill -USR1 <mainpid>` dumps every thread's stack into the log (or the
@@ -100,12 +100,12 @@ sitting in. A stale system-level unit template is kept in
 ## 2. Check it
 
 ```bash
-curl -s http://saresb-cons-04:8091/health | python -m json.tool
+curl -s http://<status-server>:8091/health | python -m json.tool
 ```
 
 ```python
 from eco.status_server.client import StatusServerClient
-c = StatusServerClient("http://saresb-cons-04:8091")
+c = StatusServerClient("http://<status-server>:8091")
 
 c.health()                    # state, progress, failures, cpu/rss/threads
 c.wait_ready(progress=True)   # block until usable, printing progress
@@ -122,7 +122,7 @@ which polling `ready` alone cannot.
 
 ```python
 from eco.status_server.client import StatusServerClient
-c = StatusServerClient("http://saresb-cons-04:8091")
+c = StatusServerClient("http://<status-server>:8091")
 
 # read it - the same dict as namespace.get_status(base=None)
 st = c.get_status()
@@ -143,8 +143,8 @@ local call was budgeted for.
 Same thing from a shell, if you just want to look:
 
 ```bash
-curl -s http://saresb-cons-04:8091/health | python -m json.tool
-curl -s -X POST http://saresb-cons-04:8091/status/snapshot \
+curl -s http://<status-server>:8091/health | python -m json.tool
+curl -s -X POST http://<status-server>:8091/status/snapshot \
      -H 'Content-Type: application/json' \
      -d '{"save": true, "pgroup": "p19641", "run_number": 331}'
 ```
@@ -152,7 +152,7 @@ curl -s -X POST http://saresb-cons-04:8091/status/snapshot \
 ### Reachability and access
 
 The server binds `0.0.0.0`, so any host that can route to it can use it —
-verified from `saresb-cons-01/02/05` against `saresb-cons-04`, a few
+verified from three other consoles against the server's, a few
 milliseconds each. There is **no authentication**: whoever can reach port
 8091 can also `POST /admin/reinit` and `/admin/restart`. That is fine inside
 the beamline network and is the reason not to expose the port beyond it.
@@ -163,14 +163,14 @@ can `import eco` — a scan script, a notebook, another beamline's console.
 ## 4. Use it from the DAQ
 
 ```python
-daq = Daq(..., status_server="http://saresb-cons-04:8091")
+daq = Daq(..., status_server="http://<status-server>:8091")
 ```
 
 For bernina this is already wired to an environment variable, so a session
 opts in without editing anything:
 
 ```bash
-ECO_STATUS_SERVER=http://saresb-cons-04:8091 scripts/eco-dev -s bernina
+ECO_STATUS_SERVER=http://<status-server>:8091 scripts/eco-dev -s bernina
 ```
 
 `init_namespace` then waits for the server instead of running `init_all()`
@@ -406,7 +406,7 @@ to answer them with.
 
 ## 9. What it costs and what it saves
 
-Measured on bernina (server on `saresb-cons-04`, client on `saresb-cons-05`,
+Measured on bernina (server on one console, client on another,
 87 target components, ~16 600 status detectors), running the same `ascan`
 over `dummy_adjustable` both ways:
 

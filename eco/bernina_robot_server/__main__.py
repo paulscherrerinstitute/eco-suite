@@ -2,7 +2,11 @@
 
     python -m eco.bernina_robot_server --simulated          # no hardware
     python -m eco.bernina_robot_server --config robot.json  # deployment
-    python -m eco.bernina_robot_server --robot-host 129.129.243.106 --no-epics
+    python -m eco.bernina_robot_server --robot-host <controller-host> --no-epics
+
+Without --robot-host or "robot_host" in the config file, the controller's
+host comes from $ECO_ROBOT_HOST or "robot_host" in the beamline
+configuration (eco.utilities.site_config).
 """
 
 from __future__ import annotations
@@ -110,7 +114,8 @@ def main(argv=None):
         signal.signal(sig, shutdown)
 
     logger.info("robot server listening on http://%s:%d (robot %s:%d%s)",
-                config.host, config.port, config.robot_host, config.robot_port,
+                config.host, config.port,
+                "simulated" if config.simulated else config.controller_host(), config.robot_port,
                 ", SIMULATED" if config.simulated else "")
     try:
         http.serve_forever()

@@ -7,7 +7,7 @@ the server over plain HTTP (BoxServerClient), so it needs no eco import and
 starts in under a second, and can run on a different machine than the
 server itself (any console that can reach it over the network).
 
-    python -m eco.manual_control.box_server_gui --url http://saresb-cons-05:8092
+    python -m eco.manual_control.box_server_gui --url http://<console>:8092
 
 or ``eco-box-server gui``, which does exactly that, detached.
 
@@ -279,7 +279,7 @@ def main(argv=None):
         description="Qt monitor/control panel for one eco.manual_control.box_server"
     )
     parser.add_argument("--url", required=True,
-                        help="server base URL, e.g. http://saresb-cons-05:8092")
+                        help="server base URL, e.g. http://<console>:8092")
     args = parser.parse_args(argv)
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)

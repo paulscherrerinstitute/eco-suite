@@ -53,7 +53,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from eco.status_server import relay  # noqa: E402
 from eco.status_server.client import StatusServerClient  # noqa: E402
 
-DEFAULT_URL = os.environ.get("ECO_STATUS_SERVER", "http://saresb-cons-04:8091")
+# the production server: $ECO_STATUS_SERVER, else "status_server_url" in the
+# beamline configuration (eco.utilities.site_config); none -> --url is required
+from eco.utilities import site_config  # noqa: E402
+
+DEFAULT_URL = os.environ.get("ECO_STATUS_SERVER") or site_config.get("status_server_url")
 
 
 # -- small output helpers --------------------------------------------------
@@ -515,7 +519,7 @@ def main(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="See eco/status_server/CLIENT_WRITE.md for what this checks.",
     )
-    parser.add_argument("--url", default=DEFAULT_URL,
+    parser.add_argument("--url", default=DEFAULT_URL, required=DEFAULT_URL is None,
                         help=f"status server base url (default {DEFAULT_URL})")
     parser.add_argument("--out-dir", default=None,
                         help="where the collected files are written "

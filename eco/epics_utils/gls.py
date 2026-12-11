@@ -2,7 +2,7 @@
 ("GLS"/"OSFA" -- room climate, HVAC -- as distinct from the accelerator
 control system) as bridged into datahub's retrieval service.
 
-Confirmed 2026-11-08, from a real console (saresb-cons-05) against the real
+Confirmed 2026-11-08, from a real beamline console against the real
 service -- re-check rather than assume still true:
 
 - These channels are **archive-only**: `caget` of the equivalent-looking PV
