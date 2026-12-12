@@ -16,6 +16,7 @@ import faulthandler
 import logging
 import signal
 import sys
+import threading
 import time
 
 from .app import RobotServerApp
@@ -106,9 +107,14 @@ def main(argv=None):
     http = _make_server(flask_app, config.host, config.port)
 
     def shutdown(signum, _frame):
+        # The handler runs on the main thread, which is the one inside
+        # serve_forever(); http.shutdown() waits for that loop to end, so
+        # calling it here directly deadlocks (SIGTERM and Ctrl-C then never
+        # stopped the server). Ask from another thread; serve_forever()
+        # returns and the finally below stops the app once.
         logger.info("signal %s received, shutting down", signum)
-        server_app.stop()
-        http.shutdown()
+        threading.Thread(target=http.shutdown, name="http-shutdown",
+                         daemon=True).start()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, shutdown)

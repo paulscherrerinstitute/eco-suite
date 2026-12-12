@@ -1,0 +1,314 @@
+#!/bin/bash
+# eco Bernina robot server (Staeubli TX200) - start/stop/status wrapper.
+#
+# Same shape as scripts/eco-status-server and scripts/eco-box-server (see
+# those for the reasoning behind each piece). Canonical copy lives in the eco
+# repo at scripts/; /sf/bernina/bin/eco-robot-server is meant to be a symlink
+# to this file, so editing the checkout takes effect without redeploying.
+# It replaces the hand-written /sf/bernina/bin/robot_server_eco{,_dev}.
+#
+# Runs in the FOREGROUND by default (what systemd's Type=simple wants); `-b`
+# detaches for interactive use.
+#
+#   ECO_ROBOT_SERVER_CHECKOUT  eco checkout to run (prepended to PYTHONPATH)
+#   ECO_ROBOT_SERVER_CONFIG    server config JSON
+#   ECO_ROBOT_SERVER_PYTHON    interpreter
+#   ECO_ROBOT_SERVER_URL       where the one production server answers
+#   ECO_ROBOT_SERVER_LOG       log file used by -b
+#
+# A file at /sf/bernina/config/eco_robot_server/env (or $ECO_ROBOT_SERVER_ENV)
+# is sourced first if it exists, so a site can set those in one place.
+set -euo pipefail
+
+ENV_FILE="${ECO_ROBOT_SERVER_ENV:-/sf/bernina/config/eco_robot_server/env}"
+# shellcheck source=/dev/null
+[ -r "$ENV_FILE" ] && . "$ENV_FILE"
+
+CHECKOUT="${ECO_ROBOT_SERVER_CHECKOUT:-/sf/bernina/code/gac-bernina/eco}"
+CONFIG="${ECO_ROBOT_SERVER_CONFIG:-/sf/bernina/code/gac-bernina/eco_cnf_bernina/configuration/robot/robot_server.json}"
+PYTHON="${ECO_ROBOT_SERVER_PYTHON:-/sf/bernina/applications/python/.pixi/envs/bpy312/bin/python}"
+URL="${ECO_ROBOT_SERVER_URL:-http://saresb-robot:8080}"
+LOG="${ECO_ROBOT_SERVER_LOG:-$HOME/.eco/robot_server_$(hostname -s).log}"
+UNIT_NAME=eco-robot-server
+
+# Matches only the running server, never this script or an ssh command line
+# that mentions it (the bracket keeps the pattern from matching itself).
+PGREP_PATTERN='[e]co\.bernina_robot_server'
+
+usage() {
+    cat <<EOF
+usage: $(basename "$0") <command> [options]
+
+  start [-b] [-f] [-- <extra args>]
+                         run the server (foreground; -b to detach). Refuses
+                         while anything answers at \$URL, and unless this
+                         account owns the config's adjustables_path;
+                         -f/--force skips both checks.
+  stop                   stop the server running on this host
+  restart [-- <args>]    stop, then start detached (this host only)
+  reinit                 GET \$URL/reinit: the running server re-runs its
+                         controller setup, wherever and as whoever it runs
+  status                 local process, plus \$URL's version/health/config
+  logs [-f]              show the detached-mode log
+  install-user-service [--force]
+                         write ~/.config/systemd/user/$UNIT_NAME.service
+                         (ExecStart: this script's 'start')
+  config                 print the resolved configuration
+
+Environment (current values):
+  ECO_ROBOT_SERVER_CHECKOUT=$CHECKOUT
+  ECO_ROBOT_SERVER_CONFIG=$CONFIG
+  ECO_ROBOT_SERVER_PYTHON=$PYTHON
+  ECO_ROBOT_SERVER_URL=$URL
+  ECO_ROBOT_SERVER_LOG=$LOG
+
+Extra args go to 'python -m eco.bernina_robot_server' (e.g. --log-level,
+--override-remote-safety); see its --help.
+EOF
+}
+
+die() { echo "$(basename "$0"): $*" >&2; exit 1; }
+
+check_prereqs() {
+    [ -d "$CHECKOUT/eco/bernina_robot_server" ] \
+        || die "no eco checkout with bernina_robot_server at $CHECKOUT (set ECO_ROBOT_SERVER_CHECKOUT)"
+    [ -r "$CONFIG" ] || die "no server config at $CONFIG (set ECO_ROBOT_SERVER_CONFIG)"
+    [ -x "$PYTHON" ] || die "no interpreter at $PYTHON (set ECO_ROBOT_SERVER_PYTHON)"
+}
+
+server_pid() { pgrep -f "$PGREP_PATTERN" | head -1; }
+
+server_owner() {
+    local pid="$1"
+    [ -n "$pid" ] && ps -o user= -p "$pid" 2>/dev/null | tr -d ' '
+}
+
+# Same guard as eco-status-server's managed_by_systemd: a unit-owned server
+# must be stopped/restarted through systemd, and the unit's own ExecStart
+# (INVOCATION_ID set) must not refuse itself.
+managed_by_systemd() {
+    [ -n "${INVOCATION_ID:-}" ] && return 1
+    command -v systemctl >/dev/null 2>&1 || return 1
+    case "$(systemctl --user is-active "$UNIT_NAME" 2>/dev/null)" in
+        active|activating|reloading) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Any HTTP answer at all counts, not only a healthy one: a server in Fault
+# or still connecting holds (or keeps retrying) the controller's single
+# client connection just the same, and a second one would fight it and
+# publish the same SARES20-ROB: PVs.
+url_answers() {
+    curl -s -o /dev/null --max-time 5 "$URL/version"
+}
+
+# The directory the server persists frame/tool/recorded motions into.
+adjustables_path() {
+    "$PYTHON" - "$CONFIG" <<'PYEOF'
+import json, sys
+print(json.load(open(sys.argv[1])).get("adjustables_path") or "")
+PYEOF
+}
+
+# The persisted state belongs to one account (gac-bernina in production).
+# A server run by another account either cannot save a taught frame at all,
+# or - where the files are group-writable - takes them over and locks the
+# owner's server out of its own state. Both have happened with
+# bernina_robot/adjustables_fs.
+check_state_owner() {
+    local path owner me
+    path="$(adjustables_path)"
+    [ -n "$path" ] || return 0
+    [ -e "$path" ] || die "adjustables_path $path (from $CONFIG) does not exist"
+    owner="$(stat -c %U "$path")"
+    me="$(id -un)"
+    [ "$owner" = "$me" ] || die "adjustables_path $path belongs to '$owner', not '$me'.
+  Run the server as $owner, or point ECO_ROBOT_SERVER_CONFIG at a config
+  with a state directory of your own (-f skips this check)."
+}
+
+cmd_start() {
+    local background=0 force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -b|--background) background=1; shift ;;
+            -f|--force) force=1; shift ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
+    done
+    if managed_by_systemd; then
+        die "the systemd user service is running this host's server; use
+  systemctl --user restart $UNIT_NAME"
+    fi
+    check_prereqs
+    local pid; pid="$(server_pid || true)"
+    if [ -n "$pid" ]; then
+        die "already running here (pid $pid, user $(server_owner "$pid")); use 'restart' or 'stop' first"
+    fi
+    if [ "$force" -ne 1 ]; then
+        if url_answers; then
+            die "a robot server already answers at $URL. The controller accepts one
+  client; a second server would fight it for the connection. Stop that one
+  first ('status' shows where it runs), or pass -f if \$URL is not the
+  server you are about to replace."
+        fi
+        check_state_owner
+    fi
+
+    export PYTHONPATH="$CHECKOUT${PYTHONPATH:+:$PYTHONPATH}"
+    if [ "$background" -eq 1 ]; then
+        mkdir -p "$(dirname "$LOG")"
+        nohup "$PYTHON" -u -m eco.bernina_robot_server --config "$CONFIG" "$@" \
+            </dev/null >>"$LOG" 2>&1 &
+        echo "started pid $! -> $LOG"
+    else
+        exec "$PYTHON" -u -m eco.bernina_robot_server --config "$CONFIG" "$@" </dev/null
+    fi
+}
+
+cmd_stop() {
+    if managed_by_systemd; then
+        echo "stopping via systemd (the service owns this host's server)"
+        systemctl --user stop "$UNIT_NAME"
+        return 0
+    fi
+    local pid; pid="$(server_pid || true)"
+    if [ -z "$pid" ]; then
+        echo "not running on $(hostname -s)"
+        url_answers && echo "(but a server answers at $URL - stop it on its own host)"
+        return 0
+    fi
+    local owner; owner="$(server_owner "$pid")"
+    if [ -n "$owner" ] && [ "$owner" != "$(id -un)" ]; then
+        die "pid $pid belongs to '$owner', not you - stop it from that account"
+    fi
+    # SIGTERM is handled: the server closes the controller socket and stops
+    # the CA server before exiting.
+    kill "$pid"
+    for _ in $(seq 1 25); do
+        sleep 1
+        pgrep -f "$PGREP_PATTERN" >/dev/null || { echo "stopped (was pid $pid)"; return 0; }
+    done
+    die "pid $pid did not exit after 25 s"
+}
+
+cmd_reinit() {
+    curl -s --max-time 60 "$URL/reinit" || die "no answer from $URL/reinit"
+    echo
+}
+
+cmd_status() {
+    local pid; pid="$(server_pid || true)"
+    if [ -n "$pid" ]; then
+        local managed="unmanaged"
+        managed_by_systemd && managed="systemd user service"
+        echo "process: pid $pid, user $(server_owner "$pid") ($managed)"
+        echo "         $(tr '\0' ' ' </proc/"$pid"/cmdline 2>/dev/null)"
+        local pp
+        pp="$(tr '\0' '\n' </proc/"$pid"/environ 2>/dev/null | grep '^PYTHONPATH=' || true)"
+        [ -n "$pp" ] && echo "         $pp"
+    else
+        echo "process: none on $(hostname -s)"
+    fi
+    "$PYTHON" - "$URL" <<'PYEOF' || true
+import json, sys, urllib.error, urllib.request
+
+base = sys.argv[1].rstrip("/")
+
+def get(path):
+    try:
+        with urllib.request.urlopen(base + path, timeout=10) as r:
+            return r.read().decode()
+    except urllib.error.HTTPError as exc:  # /api/health answers 503 when unhealthy
+        return exc.read().decode()
+
+try:
+    version = get("/version").strip()
+except Exception as exc:
+    print(f"server:  no answer from {base} ({exc})")
+    raise SystemExit(1)
+h = json.loads(get("/api/health"))
+c = json.loads(get("/config"))
+print(f"server:  {base}, version {version}")
+print(f"health:  {'healthy' if h['healthy'] else 'NOT healthy'}, state {h['state']}, "
+      f"controller {'connected' if h['connected'] else 'DISCONNECTED'}, "
+      f"poll age {h['poll_age_s']} s{' (STALLED)' if h['poll_stalled'] else ''}")
+print(f"robot:   {c['robot_host']}:{c['robot_port']}"
+      f"{' (SIMULATED)' if c.get('simulated') else ''}")
+print(f"epics:   {c['epics_prefix'] if c.get('epics_enabled') else 'off'}")
+print(f"state:   {c.get('adjustables_path')}")
+if c.get("override_remote_safety"):
+    print("WARNING: override_remote_safety is ON")
+PYEOF
+}
+
+cmd_install_user_service() {
+    local force=0
+    [ "${1:-}" = "--force" ] && force=1
+    local self unit_dir unit
+    self="$(readlink -f "${BASH_SOURCE[0]}")"
+    unit_dir="$HOME/.config/systemd/user"
+    unit="$unit_dir/$UNIT_NAME.service"
+    if [ -e "$unit" ] && [ "$force" -eq 0 ]; then
+        die "$unit already exists; re-run with --force to overwrite"
+    fi
+    mkdir -p "$unit_dir"
+    # The ECO_ROBOT_SERVER_* values of this shell are written into the unit,
+    # so the service runs exactly what 'config' shows here.
+    cat > "$unit" <<EOF
+[Unit]
+Description=eco Bernina Staeubli TX200 robot server
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=ECO_ROBOT_SERVER_CHECKOUT=$CHECKOUT
+Environment=ECO_ROBOT_SERVER_CONFIG=$CONFIG
+Environment=ECO_ROBOT_SERVER_PYTHON=$PYTHON
+Environment=ECO_ROBOT_SERVER_URL=$URL
+ExecStart=$self start
+# The server survives a controller dropout by itself (reports Fault, re-runs
+# setup on reconnect); a restart here is only for a crashed process.
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
+EOF
+    echo "wrote $unit"
+    cat <<EOF
+
+Stop any hand-started server first (one instance only), then:
+
+  loginctl enable-linger $USER
+  systemctl --user daemon-reload
+  systemctl --user enable --now $UNIT_NAME
+  journalctl --user -u $UNIT_NAME -f
+EOF
+}
+
+case "${1:-}" in
+    start)   shift; cmd_start "$@" ;;
+    stop)    cmd_stop ;;
+    restart)
+        if managed_by_systemd; then
+            echo "restarting via systemd"
+            systemctl --user restart "$UNIT_NAME"
+        else
+            shift; cmd_stop; cmd_start -b "$@"
+        fi ;;
+    reinit)  cmd_reinit ;;
+    status)  cmd_status ;;
+    logs)    shift; [ "${1:-}" = "-f" ] && tail -f "$LOG" || tail -n 100 "$LOG" ;;
+    install-user-service) shift; cmd_install_user_service "$@" ;;
+    config)  usage ;;
+    ""|-h|--help|help) usage ;;
+    *)       usage; exit 2 ;;
+esac

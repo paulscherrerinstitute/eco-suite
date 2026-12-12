@@ -17,14 +17,24 @@ Swing GUI plugins). The hardware driver underneath is
 # no hardware at all — full stack against a simulated controller
 python -m eco.bernina_robot_server --simulated --no-epics --port 8099
 
-# production
-python -m eco.bernina_robot_server \
-    --config /sf/bernina/config/src/python/bernina_robot/robot_server.json
+# production, as gac-bernina (the account owning the persisted state)
+scripts/eco-robot-server start -b      # or: status / stop / restart / reinit / logs
 ```
 
-Under systemd: see `systemd/eco-bernina-robot-server.service`. Config
-reference: `example_config/robot_server.json`, fields documented in
-`config.py`.
+`scripts/eco-robot-server` is the wrapper to use, the robot's counterpart of
+`scripts/eco-status-server`: `/sf/bernina/bin/eco-robot-server` is meant to be
+a symlink to the shared checkout's copy, replacing the hand-written
+`/sf/bernina/bin/robot_server_eco{,_dev}`. Its defaults are the production
+setup: the shared checkout, the config
+`eco_cnf_bernina/configuration/robot/robot_server.json`, and
+`http://saresb-robot:8080`; each is overridable by `ECO_ROBOT_SERVER_*`
+variables (`eco-robot-server config` lists them). `start` refuses while any
+server answers at that URL, and unless the running account owns the config's
+`adjustables_path` (`-f` skips both). `status` shows the local process (with
+its command line and `PYTHONPATH`) and the server's version, health and
+config. Under systemd: `eco-robot-server install-user-service` writes a user
+unit whose `ExecStart` is the wrapper. Config reference:
+`example_config/robot_server.json`, fields documented in `config.py`.
 
 > **Run one instance only.** The VAL3 dispatcher accepts a single client, and
 > two servers would also both publish `SARES20-ROB:` PVs.
