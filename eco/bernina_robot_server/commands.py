@@ -280,6 +280,28 @@ class CommandExecutor:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
 
+def _numpy_scalar_types():
+    """``np.float64`` & co. -- only the scalar types, not numpy itself.
+
+    eco clients write arguments with repr(), and numpy 2 writes a numpy
+    scalar as ``np.float64(20.0)``. Those constructors are all such a
+    statement needs; the whole module would also bring file I/O
+    (``np.load``, ``np.loadtxt``) into reach of every evaluated statement.
+    """
+    import types
+
+    import numpy
+
+    names = ("float16", "float32", "float64", "longdouble", "int8", "int16",
+             "int32", "int64", "uint8", "uint16", "uint32", "uint64", "bool_",
+             "bool", "str_")
+    return types.SimpleNamespace(**{n: getattr(numpy, n) for n in names
+                                    if hasattr(numpy, n)})
+
+
+_NUMPY_SCALARS = _numpy_scalar_types()
+
+
 def build_namespace(robot):
     """The names an evaluated statement can see.
 
@@ -287,7 +309,7 @@ def build_namespace(robot):
     every pseudo-motor under its bare axis name (``gamma``, ``j3``, ``z_lin``,
     ...), and the high-level motion functions from ``script/motion/*.py``.
     """
-    namespace = {"robot": robot}
+    namespace = {"robot": robot, "np": _NUMPY_SCALARS, "numpy": _NUMPY_SCALARS}
     namespace.update(robot.motors)
     namespace.update(_motion_functions(robot))
     return namespace

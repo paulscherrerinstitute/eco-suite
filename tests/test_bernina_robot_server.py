@@ -111,9 +111,20 @@ class TestEvalNamespace:
         result = submit(client, "robot.cart2sph(**{'x': 0.0, 'y': 0.0, 'z': 1000.0})")
         assert result["return"]["r"] == pytest.approx(1000.0)
 
+    def test_numpy_scalars_written_by_numpy_2_evaluate(self, client):
+        # numpy 2 writes repr(np.float64(20.0)) as "np.float64(20.0)"; an eco
+        # client older than _plain_value sends exactly that.
+        result = submit(client, "robot.cart2sph(**{'x': np.float64(0.0), "
+                                "'y': numpy.float64(0.0), 'z': np.float64(1000.0)})")
+        assert result["status"] == "completed"
+        assert result["return"]["r"] == pytest.approx(1000.0)
+
     def test_dangerous_builtins_are_not_reachable(self, client):
         for statement in ("__import__('os').system('true')",
-                          "open('/etc/passwd').read()"):
+                          "open('/etc/passwd').read()",
+                          # only numpy's scalar types are in scope, not numpy
+                          "np.loadtxt('/etc/passwd')",
+                          "numpy.load('/etc/passwd')"):
             assert submit(client, statement)["status"] == "failed"
 
 

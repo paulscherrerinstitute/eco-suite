@@ -26,6 +26,43 @@ class RobotError(Exception):
     pass
 
 
+def _plain_value(name, value):
+    """A value as the robot server can evaluate it: plain Python, finite.
+
+    Statements are sent as text and evaluated on the server, with the
+    arguments written out by repr(). numpy 2 writes a numpy scalar as
+    ``np.float64(20.0)``, which the server cannot evaluate, so a move with a
+    value taken from numpy (a scan position, ``np.linspace``, a readback
+    calculation) failed. numpy scalars and one-element arrays become Python
+    numbers; NaN or infinity is refused here rather than sent as a target.
+    """
+    if isinstance(value, np.ndarray):
+        if value.size != 1:
+            raise RobotError(f"{name}: expected one number, got an array of "
+                             f"shape {value.shape}")
+        value = value.reshape(()).item()
+    elif isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not np.isfinite(value):
+            raise RobotError(f"{name}: {value} is not a valid target")
+        return value
+    try:
+        value = float(value)    # e.g. a Decimal or another numeric type
+    except (TypeError, ValueError):
+        raise RobotError(f"{name}: {value!r} is not a number") from None
+    if not np.isfinite(value):
+        raise RobotError(f"{name}: {value} is not a valid target")
+    return value
+
+
+def _kwargs_literal(kwargs):
+    """``a=1.0, b=2.0`` for a server statement, with every value plain."""
+    return ", ".join(f"{k}={_plain_value(k, v)!r}" for k, v in kwargs.items())
+
+
 _URDF_FILES = {
     "Tx200_Ceiling": "tx200_ceiling.urdf",
     "Tx200_Ceiling_16M": "tx200_ceiling_16M.urdf",
@@ -397,6 +434,7 @@ class StaeubliTx200(Assembly):
         )
         if sum([cart_kwargs, sph_kwargs, joint_kwargs]) > 1:
             raise RobotError("Please only pass cartesian, spherical or joint keywords")
+        kwargs = {k: _plain_value(k, v) for k, v in kwargs.items()}
         coordinates = None
         for c, b in zip(
             ["cartesian", "spherical", "joint"], [cart_kwargs, sph_kwargs, joint_kwargs]
@@ -419,7 +457,7 @@ class StaeubliTx200(Assembly):
             kwargs["r"] = t
 
         self._set_eval_cmd(
-            f"robot.general_motion(**{kwargs})",
+            f"robot.general_motion({_kwargs_literal(kwargs)})",
             stopper=self.abort_record,
             timeout=1200,
             background=False,
@@ -438,7 +476,7 @@ class StaeubliTx200(Assembly):
         vals = {k: v for k, v in zip(["x", "y", "z"], [x, y, z]) if not v is None}
         if None not in (rx, ry, rz):
             vals.update(rx=rx, ry=ry, rz=rz, with_det=True)
-        return self.get_eval_result(cmd=f"robot.cart2sph(**{vals})")
+        return self.get_eval_result(cmd=f"robot.cart2sph({_kwargs_literal(vals)})")
 
     def sph2cart(self, gamma=None, delta=None, t_det=None, return_dict=True,
                  rx_det=None, ry_det=None, rz_det=None):
@@ -451,7 +489,7 @@ class StaeubliTx200(Assembly):
                             [gamma, delta, t_det, rx_det, ry_det, rz_det])
             if not v is None
         }
-        return self.get_eval_result(cmd=f"robot.sph2cart(**{vals})")
+        return self.get_eval_result(cmd=f"robot.sph2cart({_kwargs_literal(vals)})")
 
     def remote_connection_to_server(self, resolution="2048x1280"):
         cmd = f"xfreerdp /v:PC14742 /size:{resolution} /u:gac-bernina@psich"
@@ -566,7 +604,7 @@ class StaeubliTx200(Assembly):
             t = kwargs.pop("t_det")
             kwargs["r"] = t
         self._set_eval_cmd(
-            f"robot.record_motion(**{kwargs})",
+            f"robot.record_motion({_kwargs_literal(kwargs)})",
             stopper=self.abort_record,
             timeout=1200,
             background=False,
@@ -590,7 +628,9 @@ class StaeubliTx200(Assembly):
         """
         if not index is None:
             return self.get_eval_result(
-                cmd=f"robot.reset_recorded_motions(index={index}, motion={motion})"
+                # motion is a name ("spherical"): it was sent unquoted, which
+                # the server could not evaluate.
+                cmd=f"robot.reset_recorded_motions(index={int(index)}, motion={motion!r})"
             )
         else:
             return self.get_eval_result(cmd=f"robot.reset_recorded_motions()")
@@ -686,7 +726,7 @@ class StaeubliTx200(Assembly):
         """
         # Detector rotations only when given: a server older than them would
         # reject the keywords.
-        det = "".join(f", {k}={v}" for k, v in
+        det = "".join(f", {k}={_plain_value(k, v)!r}" for k, v in
                       (("rx_det", rx_det), ("ry_det", ry_det), ("rz_det", rz_det))
                       if v is not None)
         sim = np.array(
