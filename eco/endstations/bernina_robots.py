@@ -428,12 +428,17 @@ class StaeubliTx200(Assembly):
         cart_kwargs = np.any(
             [s in kwargs.keys() for s in ["x", "y", "z", "rx", "ry", "rz"]]
         )
-        sph_kwargs = np.any([s in kwargs.keys() for s in ["r", "gamma", "delta"]])
+        sph_kwargs = np.any(
+            [s in kwargs.keys() for s in
+             ["r", "t_det", "gamma", "delta", "rx_det", "ry_det", "rz_det"]]
+        )
         joint_kwargs = np.any(
             [s in kwargs.keys() for s in ["j1", "j2", "j3", "j4", "j5", "j6"]]
         )
         if sum([cart_kwargs, sph_kwargs, joint_kwargs]) > 1:
             raise RobotError("Please only pass cartesian, spherical or joint keywords")
+        if not (cart_kwargs or sph_kwargs or joint_kwargs):
+            raise RobotError(f"No known coordinate among {sorted(kwargs)}")
         kwargs = {k: _plain_value(k, v) for k, v in kwargs.items()}
         coordinates = None
         for c, b in zip(
