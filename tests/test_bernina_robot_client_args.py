@@ -57,6 +57,21 @@ def _fake_robot(limits, values=None):
     )
     rob._warn_kept_det_rotations = MethodType(
         StaeubliTx200._warn_kept_det_rotations, rob)
+    # power handling: manual mode by default, so nothing happens
+    rob.power_for_motion = "ask"
+    rob.powered = True
+    rob.evals = []
+
+    def get_eval_result(cmd, *a, **kw):
+        rob.evals.append(cmd)
+        if cmd == "robot.is_powered()":
+            return rob.powered
+        if cmd.startswith("robot.set_powered("):
+            rob.powered = cmd == "robot.set_powered(True)"
+        return None
+    rob.get_eval_result = get_eval_result
+    rob._decide_motion_power = MethodType(StaeubliTx200._decide_motion_power, rob)
+    rob._motion_power = MethodType(StaeubliTx200._motion_power, rob)
     return rob, sent
 
 
@@ -126,3 +141,101 @@ def test_single_axis_motor_move_warns(capsys):
     m.name_pshell = "rz_det"
     PshellMotor.move(m, 1)
     assert calls == [{"gamma"}]
+
+
+def _remote_unpowered_robot():
+    rob, sent = _fake_robot({"gamma": (-180, 180)})
+    rob.info.mode = lambda: "remote"
+    rob.powered = False
+    return rob, sent
+
+
+def _move(rob, **kw):
+    from eco.endstations.bernina_robots import StaeubliTx200
+    StaeubliTx200.move(rob, gamma=10, **kw)
+
+
+def test_remote_ask_yes_powers_on_and_off_around_the_motion(monkeypatch):
+    rob, sent = _remote_unpowered_robot()
+    order = []
+    rob._set_eval_cmd = lambda cmd, **kw: order.append(("move", rob.powered))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    _move(rob)
+    assert order == [("move", True)]
+    assert rob.evals == ["robot.is_powered()", "robot.set_powered(True)",
+                         "robot.set_powered(False)"]
+    assert rob.powered is False
+
+
+def test_remote_ask_no_cancels_without_moving(monkeypatch):
+    rob, sent = _remote_unpowered_robot()
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    with pytest.raises(robots.RobotError, match="cancelled"):
+        _move(rob)
+    assert sent == [] and "robot.set_powered(True)" not in rob.evals
+
+
+def test_power_true_does_not_ask_and_switches_off_after_failure(monkeypatch):
+    rob, sent = _remote_unpowered_robot()
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked"))
+
+    def failing(cmd, **kw):
+        raise robots.RobotError("refused")
+    rob._set_eval_cmd = failing
+    with pytest.raises(robots.RobotError, match="refused"):
+        _move(rob, power_for_motion=True)
+    assert rob.powered is False and "robot.set_powered(False)" in rob.evals
+
+
+def test_already_powered_or_not_remote_or_false_never_asks_nor_switches(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked"))
+    rob, sent = _remote_unpowered_robot()
+    rob.powered = True                       # powered before: left on
+    _move(rob)
+    assert rob.powered is True and not any("set_powered" in c for c in rob.evals)
+    rob, sent = _fake_robot({"gamma": (-180, 180)})   # manual mode
+    rob.powered = False
+    _move(rob)
+    assert rob.evals == []
+    rob, sent = _remote_unpowered_robot()
+    _move(rob, power_for_motion=False)
+    assert not any("set_powered" in c for c in rob.evals) and len(sent) == 1
+
+
+def test_bad_power_for_motion_value_is_refused():
+    rob, sent = _remote_unpowered_robot()
+    with pytest.raises(robots.RobotError, match="power_for_motion"):
+        _move(rob, power_for_motion="yes")
+
+
+def test_single_motor_move_powers_around_the_motion(monkeypatch):
+    from types import SimpleNamespace as NS
+    from eco.devices_general.motors import PshellMotor
+    rob, _ = _remote_unpowered_robot()
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    seen = []
+    m = NS(robot=rob, stop=lambda: None,
+           move=lambda value, check, wait: seen.append((value, rob.powered)))
+    PshellMotor.set_target_value(m, 5).wait()
+    assert seen == [(5, True)] and rob.powered is False
+
+
+def test_adjustable_object_field_write_with_self_waiting_setter():
+    """rob.config.powered(False) raised AttributeError: the robot's config
+    setter waits itself and returns None instead of a Changer."""
+    from eco.elements.adjustable import AdjustableGetSet
+    from eco.elements.adj_obj import AdjustableObject
+    store = {"powered": True, "speed": 10}
+    writes = []
+
+    def setter(d):
+        writes.append(dict(d))
+        store.update(d)
+        return None
+    base = AdjustableGetSet(lambda: dict(store), setter, set_returns_changer=True,
+                            name="_config")
+    obj = AdjustableObject(base, name="config")
+    obj.powered(False)
+    assert store["powered"] is False
+    obj.speed(20)
+    assert store["speed"] == 20 and len(writes) == 2

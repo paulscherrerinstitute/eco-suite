@@ -836,7 +836,18 @@ class PshellMotor(Assembly):
         self.limit_high(limit_high)
 
     def set_target_value(self, value, hold=False, check=True):
-        changer = lambda value: self.move(value, check=check, wait=True)
+        # A robot may power itself for the motion (Staeubli remote mode,
+        # rob.power_for_motion). Asked here, in the calling thread, not in
+        # the Changer's.
+        decide = getattr(self.robot, "_decide_motion_power", None)
+        power = decide() if decide is not None else False
+
+        def changer(value):
+            if not power:
+                return self.move(value, check=check, wait=True)
+            with self.robot._motion_power(True):
+                return self.move(value, check=check, wait=True)
+
         return Changer(
             target=value,
             parent=self,

@@ -7,6 +7,7 @@ from eco.elements.detector import DetectorGet
 from eco.elements.adj_obj import AdjustableObject, DetectorObject
 from eco.devices_general.utilities import Changer
 import threading
+from contextlib import contextmanager
 from threading import Thread
 import time
 import numpy as np
@@ -434,8 +435,59 @@ class StaeubliTx200(Assembly):
                   + ", ".join(kept) + " deg (pass it explicitly, e.g. rz_det=0, to change it).")
         return kept
 
+    #: Default of ``power_for_motion`` for rob.move() and the single motors
+    #: (rob.spherical.gamma.mv(...)): "ask", True or False. Only used in
+    #: remote mode, and only when the robot is not powered already.
+    power_for_motion = "ask"
+
+    def _decide_motion_power(self, power_for_motion=None):
+        """Before a motion, in the calling thread: must it power the robot on
+        (and off afterwards)? Asks when ``power_for_motion`` is "ask".
+
+        Nothing to do outside remote mode (the pendant powers the arm there)
+        and when the robot is powered already -- then no question is asked
+        and the power stays as it is. Answering no cancels the motion.
+        """
+        choice = self.power_for_motion if power_for_motion is None else power_for_motion
+        if choice not in ("ask", True, False):
+            raise RobotError(f"power_for_motion must be 'ask', True or False, not {choice!r}")
+        if choice is False:
+            return False
+        try:
+            if self.info.mode() != "remote":
+                return False
+        except Exception:
+            return False
+        if self.get_eval_result("robot.is_powered()"):
+            return False
+        if choice == "ask":
+            answer = input("Robot is not powered. Power on for this motion "
+                           "and off afterwards? [y/n] ")
+            if str(answer).strip().lower() not in ("y", "yes"):
+                raise RobotError("Motion cancelled: the robot is not powered.")
+        return True
+
+    @contextmanager
+    def _motion_power(self, needed):
+        """Power on before the block and off after it -- also when the motion
+        fails or is aborted -- if `needed` (from _decide_motion_power)."""
+        if not needed:
+            yield
+            return
+        print("Powering the robot for the motion.")
+        self.get_eval_result("robot.set_powered(True)")
+        try:
+            yield
+        finally:
+            try:
+                self.get_eval_result("robot.set_powered(False)")
+                print("Robot power switched off after the motion.")
+            except Exception as exc:
+                print(f"WARNING: could not switch the robot power off: {exc}")
+
     def move(
-        self, check=True, wait=True, update_value_time=0.05, timeout=240, **kwargs
+        self, check=True, wait=True, update_value_time=0.05, timeout=240,
+        power_for_motion=None, **kwargs
     ):
         """
         This method invokes a spherical, cartesian or joint motion command depending
@@ -444,6 +496,12 @@ class StaeubliTx200(Assembly):
         If any of "x", "y", "z", "rx", "ry", "rz" are in the keyword arguments: cartesian motion
         If any of "r", "gamma", "delta" are in the keyword arguments: spherical motion
         If any of "j1" to "j6" are in the keyword arguments: joint motion
+
+        power_for_motion: in remote mode, with the robot not powered: "ask"
+        (default, see rob.power_for_motion) asks before powering on, True
+        powers on without asking, False leaves the power alone. Power
+        switched on here is switched off again after the motion. A robot
+        that is powered already is left as it is, without a question.
         """
         if self.info.server_status == "Busy":
             raise RobotError(
@@ -487,13 +545,15 @@ class StaeubliTx200(Assembly):
             t = kwargs.pop("t_det")
             kwargs["r"] = t
 
-        self._set_eval_cmd(
-            f"robot.general_motion({_kwargs_literal(kwargs)})",
-            stopper=self.abort_record,
-            timeout=1200,
-            background=False,
-            stopper_msg="Motion aborted by user, resetting all motions.",
-        )
+        power = self._decide_motion_power(power_for_motion)
+        with self._motion_power(power):
+            self._set_eval_cmd(
+                f"robot.general_motion({_kwargs_literal(kwargs)})",
+                stopper=self.abort_record,
+                timeout=1200,
+                background=False,
+                stopper_msg="Motion aborted by user, resetting all motions.",
+            )
 
     ######## Utility functions ##########
     def restart_server(self):

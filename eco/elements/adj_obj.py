@@ -5,6 +5,14 @@ from .adjustable import AdjustableGetSet
 from functools import partial
 
 
+def _wait_for(changer):
+    """Wait for the base dict's write. A setter built with
+    ``set_returns_changer=True`` that waits itself (or has nothing to change)
+    returns None instead of a Changer: the write is already done then."""
+    if changer is not None:
+        changer.wait()
+
+
 class AdjustableObject(Assembly):
     def __init__(self, adjustable_dict, is_setting_children=False, name=None):
         super().__init__(name=name)
@@ -26,7 +34,7 @@ class AdjustableObject(Assembly):
         if fieldname not in d.keys():
             raise Exception(f"{fieldname} is not in dictionary")
         d[fieldname] = value
-        self._base_dict.set_target_value(d).wait()
+        _wait_for(self._base_dict.set_target_value(d))
 
     def get_field(self, fieldname):
         d = self._base_dict.get_current_value()
@@ -37,7 +45,7 @@ class AdjustableObject(Assembly):
     def update_base_dict(self, updatedict):
         tmp = self._base_dict.get_current_value()
         tmp.update(updatedict)
-        self._base_dict.set_target_value(tmp).wait()  # see set_field's comment
+        _wait_for(self._base_dict.set_target_value(tmp))  # see set_field's comment
         self.__init__(self._base_dict, name=self.name)
 
     def init_object(self, is_setting_children=False):
