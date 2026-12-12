@@ -218,6 +218,7 @@ scientific Python libraries.
    deltatau_servo
    powerbrick_parameters
    smaract
+   robot_remote_safety
    channel_access
 
 .. toctree::

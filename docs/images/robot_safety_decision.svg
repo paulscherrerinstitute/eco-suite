@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  What the robot server checks before it queues a joint, cartesian or
+  spherical motion (eco.robots.bernina: BerninaRobot._assert_remote_allowed and
+  remote_allowed). Hand-editable; keep in step with that code.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 560" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="sdarrow" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L7,3 L0,6 Z" fill="#1a1a1a"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="820" height="560" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="28" y="34" font-size="15" font-weight="700" fill="#1a1a1a">Before a motion is queued: the remote whitelist check</text>
+
+  <g font-size="12" fill="#1a1a1a">
+    <!-- questions, top to bottom -->
+    <rect x="40" y="60" width="360" height="40" rx="6" fill="#eef4fa" stroke="#0071bc"/>
+    <text x="220" y="85" text-anchor="middle">Keyswitch in <tspan font-weight="700">remote</tspan>?</text>
+
+    <rect x="40" y="135" width="360" height="40" rx="6" fill="#eef4fa" stroke="#0071bc"/>
+    <text x="220" y="160" text-anchor="middle"><tspan font-weight="700">override_remote_safety</tspan> on?</text>
+
+    <rect x="40" y="210" width="360" height="52" rx="6" fill="#eef4fa" stroke="#0071bc"/>
+    <text x="220" y="231" text-anchor="middle">A motion still queued?</text>
+    <text x="220" y="250" text-anchor="middle" font-size="11">same coordinate system: its end is the start below</text>
+
+    <rect x="40" y="297" width="360" height="66" rx="6" fill="#eef4fa" stroke="#0071bc"/>
+    <text x="220" y="318" text-anchor="middle">For each recording of this coordinate system:</text>
+    <text x="220" y="337" text-anchor="middle" font-size="11">frame and tool trsf within 1 mm / 1 deg,</text>
+    <text x="220" y="353" text-anchor="middle" font-size="11">and frame and tool names equal (if recorded)</text>
+
+    <rect x="40" y="398" width="360" height="66" rx="6" fill="#eef4fa" stroke="#0071bc"/>
+    <text x="220" y="419" text-anchor="middle">Start <tspan font-weight="700">and</tspan> target each within the deltas</text>
+    <text x="220" y="438" text-anchor="middle" font-size="11">of some recorded sample (all axes at once,</text>
+    <text x="220" y="454" text-anchor="middle" font-size="11">angles modulo 360 deg)</text>
+
+    <!-- outcomes -->
+    <rect x="520" y="60" width="260" height="40" rx="6" fill="#e8f4ec" stroke="#2e8b57"/>
+    <text x="650" y="85" text-anchor="middle">move (controller limits only)</text>
+
+    <rect x="520" y="135" width="260" height="40" rx="6" fill="#e8f4ec" stroke="#2e8b57"/>
+    <text x="650" y="160" text-anchor="middle">move (operator's decision)</text>
+
+    <rect x="520" y="210" width="260" height="52" rx="6" fill="#fbeaea" stroke="#c0392b"/>
+    <text x="650" y="231" text-anchor="middle">other system queued:</text>
+    <text x="650" y="250" text-anchor="middle">refuse, wait for it to end</text>
+
+    <rect x="520" y="398" width="260" height="66" rx="6" fill="#e8f4ec" stroke="#2e8b57"/>
+    <text x="650" y="436" text-anchor="middle">move</text>
+
+    <rect x="40" y="494" width="740" height="44" rx="6" fill="#fbeaea" stroke="#c0392b"/>
+    <text x="410" y="514" text-anchor="middle">no recording matches: <tspan font-weight="700">refuse</tspan> -- nothing moves, the caller gets</text>
+    <text x="410" y="530" text-anchor="middle" font-size="11">RemoteMotionRefused with the reason (rob.move / motor writes raise it)</text>
+  </g>
+
+  <g stroke="#1a1a1a" stroke-width="1.4" fill="none" marker-end="url(#sdarrow)">
+    <path d="M400,80 L516,80"/>
+    <path d="M220,100 L220,131"/>
+    <path d="M400,155 L516,155"/>
+    <path d="M220,175 L220,206"/>
+    <path d="M400,236 L516,236"/>
+    <path d="M220,262 L220,293"/>
+    <path d="M220,363 L220,394"/>
+    <path d="M400,431 L516,431"/>
+    <path d="M220,464 L220,490"/>
+  </g>
+  <g font-size="11" fill="#1a1a1a">
+    <text x="410" y="74">no</text>
+    <text x="228" y="121">yes</text>
+    <text x="410" y="149">yes</text>
+    <text x="228" y="196">no</text>
+    <text x="410" y="230">yes, other system</text>
+    <text x="228" y="283">no / same system</text>
+    <text x="228" y="384">frame and tool match</text>
+    <text x="410" y="425">yes</text>
+    <text x="228" y="482">none left</text>
+  </g>
+</svg>
