@@ -96,7 +96,7 @@ Four, all live at once; each is a set of pseudo-motors over the same arm.
 |---|---|---|
 | `joint` | `j1`…`j6` | Raw joint angles [deg]. |
 | `cartesian` | `x y z rx ry rz` | Pose in the active **frame** [mm, deg]. |
-| `spherical` | `r gamma delta` | Detector distance and scattering angles. eco calls `r` → `t_det`. |
+| `spherical` | `r gamma delta rx_det ry_det rz_det` | Detector distance and scattering angles, plus a detector rotation about the tool axes. eco calls `r` → `t_det`. |
 | `linear_axis` | `z_lin`, `z_lin_fix` | The rail the arm hangs from [mm]. A real servo, not a pseudo-motor. `z_lin_fix` is a Z-Fix move: the tool keeps its lab pose. |
 
 **Spherical is the physics one.** The detector must keep pointing at the
@@ -106,16 +106,35 @@ sample, so orientation is a *function* of direction:
 x = r·cos(delta)·sin(gamma)
 y = r·sin(delta)
 z = r·cos(delta)·cos(gamma)
-rx, ry, rz  = f(gamma, delta)     # keeps the detector aimed at the origin
+rx, ry, rz  = f(gamma, delta)     # tool +z along the outward radius, tool x horizontal
+            ∘ R(rx_det, ry_det, rz_det)   # optional detector rotation
 ```
+
+`rx_det`, `ry_det`, `rz_det` rotate the detector about the tool's own x, y
+and z axes, about the tool point (it does not move), on top of the pointing
+orientation; all zero is the plain convention. They are spherical axes like
+the others: `robot.move_spherical(rz_det=30)` turns the detector in place,
+and a later `gamma` move keeps the rotation (axes not given keep their
+value). The readback is the rotation of the current orientation relative to
+the pointing one, so *every* pose is a spherical pose with some detector
+rotation -- which is why a spherical move no longer falls back to a straight
+cartesian move when the arm was left pointing elsewhere. Near delta = ±90 deg
+gamma and `rz_det` become the same rotation.
 
 A spherical move is therefore **two legs**: a straight `movel` that changes
 `r` at constant direction, then a `movec` arc through a computed mid-point
 that changes the angles at constant `r`. Arcing keeps the detector at a fixed
-distance; a straight line would cut a chord through the sample. If the arm is
-not currently sitting on a spherical pose (a previous cartesian move left it
-pointing elsewhere), the whole thing degrades to one cartesian move, because
-arcing from an off-sphere start is meaningless.
+distance; a straight line would cut a chord through the sample. The detector
+rotation is blended along the arc, half way at its mid-point; a change of the
+detector rotation alone is a `movel` in place. Before the detector rotations,
+a start pose that did not point at the sample made the move degrade to one
+straight cartesian move; now that pose simply reads back as a detector
+rotation, which the move keeps unless told otherwise.
+
+How the controller blends the orientation along a `movec` between the three
+given poses is the controller's own business; preview it with
+`rob.simulate(gamma=..., rz_det=...)` (no motion) before relying on a
+detector rotation along a long arc.
 
 ## Z-Fix: moving the rail with the tool kept in place
 

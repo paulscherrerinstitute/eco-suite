@@ -38,8 +38,9 @@ from .bernina import (
     PVBASE,
     SPHERICAL_AXES,
     BerninaRobot,
+    RemoteMotionRefused,
 )
-from .kinematics import cart2sph, sph2cart
+from .kinematics import DET_AXES, cart2sph, sph2cart
 from .motors import (
     CartesianMotor,
     JointMotor,
@@ -123,7 +124,8 @@ __all__ = [
     "JsonValue", "MemoryValue",
     "sph2cart", "cart2sph",
     "connect_bernina_robot", "DEFAULT_ADJUSTABLES_PATH",
-    "JOINT_AXES", "CARTESIAN_AXES", "SPHERICAL_AXES",
+    "JOINT_AXES", "CARTESIAN_AXES", "SPHERICAL_AXES", "DET_AXES",
+    "RemoteMotionRefused",
     "FRAME_HIERARCHY", "PVBASE", "tree",
     "DEFAULT_REMOTE_ALLOWED_DELTAS",
 ]

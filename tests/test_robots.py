@@ -11,11 +11,15 @@ import math
 import threading
 import time
 
+import numpy as np
 import pytest
 
 from eco.robots import (
+    DET_AXES,
+    SPHERICAL_AXES,
     BerninaRobot,
     MemoryValue,
+    RemoteMotionRefused,
     RobotError,
     SimulatedController,
     Val3Error,
@@ -201,7 +205,8 @@ class TestDriver:
     def test_status_poll_decodes_every_axis(self, robot):
         assert set(robot.joint_pos) == {"j1", "j2", "j3", "j4", "j5", "j6"}
         assert set(robot.cartesian_pos) == {"x", "y", "z", "rx", "ry", "rz"}
-        assert set(robot.spherical_pos) == {"r", "gamma", "delta"}
+        assert set(robot.spherical_pos) == {"r", "gamma", "delta", "rx_det",
+                                            "ry_det", "rz_det"}
         assert set(robot.linear_axis_pos) == {"z_lin", "z_lin_fix"}
 
     def test_working_mode_decoding(self, robot):
@@ -272,7 +277,7 @@ class TestDriver:
     def test_setup_enables_all_motor_groups(self, robot):
         assert sorted(robot.motors) == sorted(
             ["x", "y", "z", "rx", "ry", "rz", "r", "gamma", "delta",
-             "j1", "j2", "j3", "j4", "j5", "j6", "z_lin", "z_lin_fix"])
+             "rx_det", "ry_det", "rz_det", "j1", "j2", "j3", "j4", "j5", "j6", "z_lin", "z_lin_fix"])
 
     def test_disabling_a_group_clears_its_destination(self, robot):
         robot.set_motors_enabled(False, ["cartesian"])
@@ -630,8 +635,8 @@ class TestRemoteSafety:
         robot.working_mode = "manual"
         robot.record_motion(gamma=70, delta=15, r=2700)
         path = robot.remote_allowed_recorded()["spherical"]["pos"][-1]
-        start = dict(zip(["r", "gamma", "delta"], path[0]))
-        end = dict(zip(["r", "gamma", "delta"], path[-1]))
+        start = dict(zip(SPHERICAL_AXES, path[0]))
+        end = dict(zip(SPHERICAL_AXES, path[-1]))
         assert robot.remote_allowed(start, end, robot.frame_trsf,
                                     robot.tool_trsf, "spherical") is True
 
@@ -639,7 +644,7 @@ class TestRemoteSafety:
         robot.working_mode = "manual"
         robot.record_motion(gamma=70, delta=15, r=2700)
         path = robot.remote_allowed_recorded()["spherical"]["pos"][-1]
-        start = dict(zip(["r", "gamma", "delta"], path[0]))
+        start = dict(zip(SPHERICAL_AXES, path[0]))
         far = dict(start, gamma=start["gamma"] + 40)
         assert robot.remote_allowed(start, far, robot.frame_trsf,
                                     robot.tool_trsf, "spherical") is False
@@ -648,8 +653,8 @@ class TestRemoteSafety:
         robot.working_mode = "manual"
         robot.record_motion(gamma=70, delta=15, r=2700)
         path = robot.remote_allowed_recorded()["spherical"]["pos"][-1]
-        start = dict(zip(["r", "gamma", "delta"], path[0]))
-        end = dict(zip(["r", "gamma", "delta"], path[-1]))
+        start = dict(zip(SPHERICAL_AXES, path[0]))
+        end = dict(zip(SPHERICAL_AXES, path[-1]))
         assert robot.remote_allowed(start, end, [999.0] * 6,
                                     robot.tool_trsf, "spherical") is False
 
@@ -659,8 +664,8 @@ class TestRemoteSafety:
         robot.working_mode = "manual"
         robot.record_motion(gamma=70, delta=15, r=2700)
         path = robot.remote_allowed_recorded()["spherical"]["pos"][-1]
-        start = dict(zip(["r", "gamma", "delta"], path[0]))
-        end = dict(zip(["r", "gamma", "delta"], path[-1]))
+        start = dict(zip(SPHERICAL_AXES, path[0]))
+        end = dict(zip(SPHERICAL_AXES, path[-1]))
         rotated = list(robot.frame_trsf[:3]) + [90.0, 0.0, 0.0]
         assert robot.remote_allowed(start, end, rotated,
                                     robot.tool_trsf, "spherical") is False
@@ -699,6 +704,196 @@ class TestRemoteSafety:
         robot.reset_recorded_motions()
         assert all(v["pos"] == []
                    for v in robot.remote_allowed_recorded().values())
+
+
+class TestDetectorRotation:
+    """rx_det/ry_det/rz_det: rotations about the tool's own axes, on top of
+    the pointing orientation, about the tool point."""
+
+    @staticmethod
+    def _matrix(pose):
+        from eco.robots.kinematics import rotation_matrix
+        return np.array(rotation_matrix(pose["rx"], pose["ry"], pose["rz"]))
+
+    @pytest.mark.parametrize("gamma", [-170, -95, -20, 0, 45, 100, 175])
+    @pytest.mark.parametrize("delta", [-80, -10, 0, 30, 85])
+    def test_round_trip(self, gamma, delta):
+        pose = sph2cart(r=2000, gamma=gamma, delta=delta, rx_det=-12,
+                        ry_det=7, rz_det=-150)
+        back = cart2sph(**pose, with_det=True)
+        again = sph2cart(**back)
+        assert np.allclose(self._matrix(pose), self._matrix(again), atol=1e-9)
+        assert [back[k] for k in ("r", "gamma", "delta")] == pytest.approx(
+            [2000, gamma, delta])
+
+    @pytest.mark.parametrize("gamma", [-170, -95, 0, 45, 175])
+    def test_zero_rotation_is_the_original_convention(self, gamma):
+        plain = sph2cart(r=1500, gamma=gamma, delta=20)
+        assert sph2cart(r=1500, gamma=gamma, delta=20, rx_det=0, ry_det=0,
+                        rz_det=0) == plain
+        back = cart2sph(**plain, with_det=True)
+        assert [back[k] for k in DET_AXES] == [0.0, 0.0, 0.0]
+
+    def test_rotations_are_about_the_tool_axes_at_a_fixed_pivot(self):
+        base = sph2cart(r=2000, gamma=30, delta=20)
+        rolled = sph2cart(r=2000, gamma=30, delta=20, rz_det=40)
+        tilted = sph2cart(r=2000, gamma=30, delta=20, rx_det=10)
+        m0, mz, mx = (self._matrix(p) for p in (base, rolled, tilted))
+        assert np.allclose(m0[:, 2], mz[:, 2])          # rz_det: tool z kept
+        assert np.degrees(np.arccos(m0[:, 0] @ mz[:, 0])) == pytest.approx(40)
+        assert np.allclose(m0[:, 0], mx[:, 0])          # rx_det: tool x kept
+        assert np.degrees(np.arccos(m0[:, 2] @ mx[:, 2])) == pytest.approx(10)
+        for pose in (rolled, tilted):
+            assert [pose[k] for k in "xyz"] == pytest.approx(
+                [base[k] for k in "xyz"])
+
+    def test_detector_rotation_moves_in_place_and_survives_a_gamma_move(
+            self, robot_on_sphere):
+        robot = robot_on_sphere
+        before = dict(robot.get_spherical_pos())
+        robot.move_spherical(rx_det=5, rz_det=-20, sync=True)
+        now = robot.get_spherical_pos()
+        assert [now[k] for k in DET_AXES] == pytest.approx([5, 0, -20], abs=1e-3)
+        assert [now[k] for k in ("r", "gamma", "delta")] == pytest.approx(
+            [before[k] for k in ("r", "gamma", "delta")])
+        robot.move_spherical(gamma=before["gamma"] + 10, sync=True)
+        now = robot.get_spherical_pos()
+        assert now["gamma"] == pytest.approx(before["gamma"] + 10)
+        assert [now[k] for k in DET_AXES] == pytest.approx([5, 0, -20], abs=1e-3)
+
+    def test_detector_motors_exist(self, robot):
+        assert {"rx_det", "ry_det", "rz_det"} <= set(robot.motors)
+
+
+class TestSimulator:
+    def test_an_arc_ends_at_its_target_not_its_mid_point(self, robot_on_sphere):
+        # The simulator took movec's first argument (the via point) as the
+        # target, so simulated arcs stopped half way.
+        robot = robot_on_sphere
+        robot.move_spherical(gamma=110, sync=True)
+        assert robot.get_spherical_pos()["gamma"] == pytest.approx(110)
+        robot.move_spherical(gamma=90, sync=True)
+        assert robot.get_spherical_pos()["gamma"] == pytest.approx(90)
+
+
+class TestRemoteSafetyReporting:
+    """A refused or incomplete motion must be visible to the caller."""
+
+    def test_general_motion_raises_when_refused(self, robot):
+        # Before, general_motion returned True and nothing had moved.
+        robot.working_mode = "remote"
+        with pytest.raises(RemoteMotionRefused, match="recorded trajectories"):
+            robot.general_motion(gamma=61)
+
+    def test_a_motor_write_raises_when_refused(self, robot):
+        robot.working_mode = "remote"
+        with pytest.raises(RemoteMotionRefused):
+            robot.motors["gamma"].move(robot.spherical_pos["gamma"] + 3)
+
+    def test_recording_is_refused_outside_manual_mode(self, robot):
+        # Before, record_motion in remote mode was refused by the whitelist
+        # and then stored the never-driven path anyway.
+        robot.working_mode = "remote"
+        with pytest.raises(RobotError, match="manual"):
+            robot.record_motion(gamma=70)
+        assert robot.remote_allowed_recorded()["spherical"]["pos"] == []
+
+    def test_an_incomplete_recording_is_not_stored(self, robot):
+        robot.working_mode = "manual"
+        transport = robot.link.transport
+        start = list(transport.cartesian)
+        original = robot.wait_end_of_move
+
+        def stopped_half_way(*args, **kwargs):
+            # The operator let go of the pendant: the arm is back near start.
+            transport.cartesian = list(start)
+            return original(*args, **kwargs)
+
+        robot.wait_end_of_move = stopped_half_way
+        with pytest.raises(RobotError, match="NOT stored"):
+            robot.record_motion(gamma=robot.spherical_pos["gamma"] + 10)
+        assert robot.remote_allowed_recorded()["spherical"]["pos"] == []
+
+    def test_recording_stores_frame_and_tool_names(self, robot):
+        robot.working_mode = "manual"
+        robot.record_motion(gamma=70)
+        entry = robot.remote_allowed_recorded()["spherical"]
+        assert entry["frame_name"] == [robot.frame()]
+        assert entry["tool_name"] == [robot.tool()]
+
+
+class TestRemoteSafetyDocsExample:
+    """The example in docs/robot_remote_safety.md, run as written."""
+
+    def test_docs_example(self):
+        import re
+        from pathlib import Path
+        page = (Path(__file__).parents[1] / "docs"
+                / "robot_remote_safety.md").read_text()
+        code = re.search(r"```python\n(from eco.robots import.*?)```", page,
+                         re.S).group(1)
+        namespace = {}
+        exec(compile(code, "robot_remote_safety.md", "exec"), namespace)
+        robot, gamma = namespace["robot"], namespace["gamma"]
+        assert robot.working_mode == "remote"
+        # Moved to gamma + 5, refused gamma + 20.
+        assert robot.get_spherical_pos()["gamma"] == pytest.approx(gamma + 5)
+
+
+class TestRemoteSafetyMatching:
+    @staticmethod
+    def _store(robot, path, motion="spherical", tool_name=None):
+        entry = {"frame": [list(robot.frame_trsf)], "tool": [list(robot.tool_trsf)],
+                 "pos": [path], "frame_name": [robot.frame()],
+                 "tool_name": [tool_name or robot.tool()]}
+        recorded = robot.remote_allowed_recorded()
+        recorded[motion] = entry
+        robot.remote_allowed_recorded(recorded)
+
+    def _allowed(self, robot, start, target, **kwargs):
+        return robot.remote_allowed(start, target, robot.frame_trsf,
+                                    robot.tool_trsf, "spherical",
+                                    frame_name=robot.frame(),
+                                    tool_name=kwargs.get("tool", robot.tool()))
+
+    def test_gamma_is_compared_across_plus_minus_180(self, robot):
+        path = [[2000, g, 10, 0, 0, 0] for g in np.arange(170, 190.5, 0.5)]
+        self._store(robot, path)       # recorded as 170 ... 190
+        start = dict(zip(SPHERICAL_AXES, [2000, 172, 10, 0, 0, 0]))
+        target = dict(start, gamma=-175)  # == 185
+        assert self._allowed(robot, start, target) is True
+
+    def test_another_tool_with_the_same_trsf_does_not_count(self, robot):
+        path = [[2000, g, 10, 0, 0, 0] for g in np.arange(0, 20.5, 0.5)]
+        self._store(robot, path, tool_name="t_some_other_tool")
+        start = dict(zip(SPHERICAL_AXES, [2000, 2, 10, 0, 0, 0]))
+        assert self._allowed(robot, start, dict(start, gamma=18)) is False
+
+    def test_an_old_three_column_recording_covers_only_zero_rotation(self, robot):
+        path = [[2000, g, 10] for g in np.arange(0, 20.5, 0.5)]
+        self._store(robot, path)
+        start = dict(zip(SPHERICAL_AXES, [2000, 2, 10, 0, 0, 0]))
+        assert self._allowed(robot, start, dict(start, gamma=18)) is True
+        rotated = dict(start, rz_det=30)
+        assert self._allowed(robot, rotated, dict(rotated, gamma=18)) is False
+
+    def test_a_deltas_file_without_detector_axes_still_works(self, robot):
+        robot.remote_allowed_deltas({"spherical": {"r": 50.0, "gamma": 1.0,
+                                                   "delta": 1.0}})
+        path = [[2000, g, 10, 0, 0, 0] for g in np.arange(0, 20.5, 0.5)]
+        self._store(robot, path)
+        start = dict(zip(SPHERICAL_AXES, [2000, 2, 10, 0, 0, 0]))
+        assert self._allowed(robot, start, dict(start, gamma=18)) is True
+
+    def test_a_queued_motion_is_checked_from_where_it_will_start(self, robot):
+        robot.working_mode = "remote"
+        robot.empty = False
+        robot._queued_end = ("joint", dict(robot.joint_pos))
+        assert robot.move_spherical(gamma=robot.spherical_pos["gamma"] + 1) is False
+        assert "still queued" in robot.last_refusal
+        robot.empty = True     # the controller reports the queue drained
+        robot.move_spherical(gamma=robot.spherical_pos["gamma"] + 1)
+        assert "still queued" not in robot.last_refusal
 
 
 # ------------------------------------------------------------- persistence

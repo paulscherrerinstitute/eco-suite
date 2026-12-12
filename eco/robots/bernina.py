@@ -22,7 +22,7 @@ import time
 
 import numpy as np
 
-from .kinematics import cart2sph, deg2rad, rad2deg, sph2cart
+from .kinematics import DET_AXES, cart2sph, deg2rad, rad2deg, sph2cart, wrap_angle
 from .motors import (
     CartesianMotor,
     JointMotor,
@@ -50,7 +50,16 @@ DESC_DEFAULT = DESC_FAST
 DEFAULT_ROBOT_POLLING = 0.2      # s; pshell said 200 ms
 DEFAULT_SPEED = 100
 
-SPHERICAL_AXES = ["r", "gamma", "delta"]
+#: Spherical detector coordinates: the tool point at (r, gamma, delta), and the
+#: detector rotation about the tool's own axes on top of the pointing
+#: orientation (see eco.robots.kinematics).
+SPHERICAL_POSITION_AXES = ["r", "gamma", "delta"]
+SPHERICAL_AXES = SPHERICAL_POSITION_AXES + list(DET_AXES)
+#: Axes compared modulo 360 deg when matching a recorded trajectory.
+ANGULAR_AXES = {"gamma", "delta", "rx", "ry", "rz", *DET_AXES}
+#: How close the arm must end to the target of record_motion() before the
+#: recording is stored: mm for lengths, deg for angles.
+RECORDING_REACHED_TOLERANCE = {"length": 1.0, "angle": 0.5}
 #: ``z_lin_fix`` is the same rail as ``z_lin``, moved by Z-Fix: the arm
 #: compensates so that the tool keeps its pose in the lab.
 LINEAR_AXES = ["z_lin", "z_lin_fix"]
@@ -105,7 +114,8 @@ FRAME_HIERARCHY = [
 ]
 
 DEFAULT_REMOTE_ALLOWED_DELTAS = {
-    "spherical": {"r": 50.0, "gamma": 1.0, "delta": 1.0},
+    "spherical": {"r": 50.0, "gamma": 1.0, "delta": 1.0,
+                  "rx_det": 1.0, "ry_det": 1.0, "rz_det": 1.0},
     "cartesian": {"x": 1.0, "y": 1.0, "z": 1.0, "rx": 1.0, "ry": 1.0, "rz": 1.0},
     "joint": {f"j{i}": 1.0 for i in range(1, 7)},
 }
@@ -125,7 +135,13 @@ DEFAULT_TRSF_TOLERANCE = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
 #: copies, so a 3-column spherical path ended up being range-checked against
 #: 6-element joint coordinates. See remote_allowed() for the guard.
 def empty_recording():
-    return {"frame": [], "tool": [], "pos": []}
+    return {"frame": [], "tool": [], "pos": [], "frame_name": [],
+            "tool_name": []}
+
+
+class RemoteMotionRefused(RobotError):
+    """A motion was not started: not covered by a recording, not reachable,
+    or otherwise refused before anything moved."""
 
 #: Points per interval when densifying a recorded trajectory.
 RECORDING_INTERPOLATION = 10
@@ -171,6 +187,11 @@ class BerninaRobot(StaeubliRobot):
             "remote_allowed_deltas", DEFAULT_REMOTE_ALLOWED_DELTAS
         )
         self.trsf_tolerance = list(DEFAULT_TRSF_TOLERANCE)
+        #: Why the last motion request returned False (None: it did not).
+        self.last_refusal = None
+        #: (group, pose) a queued motion will end at, while one is queued:
+        #: the start of the next motion for the remote check.
+        self._queued_end = None
 
         for group in ("cartesian", "spherical", "joint", "linear_axis"):
             self.motor_groups[group] = {}
@@ -258,11 +279,11 @@ class BerninaRobot(StaeubliRobot):
 
     def get_spherical_pos(self, frame=None, return_dict=True):
         current = self.get_cartesian_pos(frame=frame, return_dict=True)
-        return self.cart2sph(return_dict=return_dict, **current)
+        return self.cart2sph(return_dict=return_dict, with_det=True, **current)
 
     def update_spherical_pos(self):
         if self.cartesian_pos:
-            self.spherical_pos = self.cart2sph(return_dict=True,
+            self.spherical_pos = self.cart2sph(return_dict=True, with_det=True,
                                                **self.cartesian_pos)
 
     def sph2cart(self, r=None, gamma=None, delta=None, return_dict=True, **kwargs):
@@ -349,6 +370,21 @@ class BerninaRobot(StaeubliRobot):
         raw = self.link.execute("get_movec_interpolation", fraction, coordinates)
         return [float(v.strip()) for v in raw[:6]]
 
+    def reset_motion_queue(self, joint=None):
+        super().reset_motion_queue(joint)
+        self._queued_end = None
+
+    def _refuse(self, reason):
+        """Record and announce why a motion is not started; returns False."""
+        self.last_refusal = reason
+        self.emit("motion", reason)
+        logger.warning("motion refused: %s", reason)
+        return False
+
+    def _queued(self, group, pose):
+        """Remember where the motion just queued ends (see _queued_end)."""
+        self._queued_end = (group, dict(pose))
+
     # ------------------------------------------------------ remote safety
 
     def set_override_remote_safety(self, value):
@@ -368,10 +404,13 @@ class BerninaRobot(StaeubliRobot):
             self.remote_allowed_recorded(_empty_recordings())
             return "removed all recorded motions"
         recorded = self.remote_allowed_recorded()
-        for key in ("pos", "tool", "frame"):
+        for key in ("pos", "tool", "frame", "frame_name", "tool_name"):
             # The original wrote `.pop[index]` (subscript, not call) here,
             # which raised TypeError for every single-motion removal.
-            recorded[motion][key].pop(index)
+            values = recorded[motion].get(key)
+            # Recordings made before names were stored have no name lists.
+            if values and len(values) > index:
+                values.pop(index)
         self.remote_allowed_recorded(recorded)
         return f"removed recorded {motion} motion with index {index}"
 
@@ -380,7 +419,8 @@ class BerninaRobot(StaeubliRobot):
                 "joint": JOINT_AXES}[motion]
 
     def remote_allowed(self, from_coordinates, to_coordinates, frame_trsf,
-                       tool_trsf, motion) -> bool:
+                       tool_trsf, motion, frame_name=None,
+                       tool_name=None) -> bool:
         """Is this motion covered by a hand-recorded trajectory?
 
         A motion is permitted when some recorded trajectory -- taken with a
@@ -401,14 +441,30 @@ class BerninaRobot(StaeubliRobot):
           ``frame_trsf=None`` for joint motions and then subtracted it from an
           array, so any joint motion with a recording present raised TypeError,
           and with no recording present was simply always refused.
+
+        Further rules of this version:
+
+        * Angles (gamma, delta, rx/ry/rz, the detector rotations) are compared
+          modulo 360 deg, so a recording across gamma = +-180 still matches.
+        * Recordings store the frame and tool *names* as well; where present,
+          they must match too (two tools can share the local trsf).
+        * A spherical recording from before the detector rotations has three
+          columns. It only covers motions whose start and target both have
+          (near) zero detector rotation, which is the only thing it shows.
         """
         if self.override_remote_safety:
             return True
         axes = self._axes_for(motion)
-        start = np.array([from_coordinates[k] for k in axes], dtype=float)
-        target = np.array([to_coordinates[k] for k in axes], dtype=float)
-        deltas = np.array([self.remote_allowed_deltas()[motion][k] for k in axes],
+        start = np.array([from_coordinates.get(k, 0.0) for k in axes],
+                         dtype=float)
+        target = np.array([to_coordinates.get(k, 0.0) for k in axes],
                           dtype=float)
+        # Deltas files written before the detector rotations lack them.
+        stored = self.remote_allowed_deltas().get(motion, {})
+        defaults = DEFAULT_REMOTE_ALLOWED_DELTAS[motion]
+        deltas = np.array([stored.get(k, defaults[k]) for k in axes],
+                          dtype=float)
+        angular = np.array([k in ANGULAR_AXES for k in axes])
 
         recorded = self.remote_allowed_recorded().get(motion) or empty_recording()
         positions = recorded.get("pos") or []
@@ -416,24 +472,50 @@ class BerninaRobot(StaeubliRobot):
             return False
         frames = recorded.get("frame") or [None] * len(positions)
         tools = recorded.get("tool") or [None] * len(positions)
+        frame_names = recorded.get("frame_name") or []
+        tool_names = recorded.get("tool_name") or []
         trsf_tol = np.array(self.trsf_tolerance, dtype=float)
 
-        for trajectory, rec_frame, rec_tool in zip(positions, frames, tools):
+        for i, (trajectory, rec_frame, rec_tool) in enumerate(
+                zip(positions, frames, tools)):
             if motion != "joint":
                 if not self._trsf_matches(rec_frame, frame_trsf, trsf_tol):
                     continue
                 if not self._trsf_matches(rec_tool, tool_trsf, trsf_tol):
                     continue
+                if (frame_name is not None and i < len(frame_names)
+                        and frame_names[i] not in (None, frame_name)):
+                    continue
+                if (tool_name is not None and i < len(tool_names)
+                        and tool_names[i] not in (None, tool_name)):
+                    continue
             path = np.asarray(trajectory, dtype=float)
-            if path.ndim != 2 or path.shape[1] != len(axes):
+            n = len(axes)
+            if (motion == "spherical" and path.ndim == 2
+                    and path.shape[1] == len(SPHERICAL_POSITION_AXES)):
+                # A recording without detector rotation: it covers only
+                # motions without one.
+                n = len(SPHERICAL_POSITION_AXES)
+                rest = slice(n, None)
+                if not (np.all(np.abs(start[rest]) < deltas[rest])
+                        and np.all(np.abs(target[rest]) < deltas[rest])):
+                    continue
+            if path.ndim != 2 or path.shape[1] != n:
                 logger.warning("skipping recorded %s trajectory of shape %s "
-                               "(expected (N, %d))", motion, path.shape, len(axes))
+                               "(expected (N, %d))", motion, path.shape, n)
                 continue
-            near_start = np.all(np.abs(path - start) < deltas, axis=1).any()
-            near_target = np.all(np.abs(path - target) < deltas, axis=1).any()
+            near_start = self._near(path, start[:n], deltas[:n], angular[:n])
+            near_target = self._near(path, target[:n], deltas[:n], angular[:n])
             if near_start and near_target:
                 return True
         return False
+
+    @staticmethod
+    def _near(path, pose, deltas, angular) -> bool:
+        """Is some sample of `path` within `deltas` of `pose` on every axis?"""
+        diff = path - pose
+        diff[:, angular] = (diff[:, angular] + 180.0) % 360.0 - 180.0
+        return bool(np.all(np.abs(diff) < deltas, axis=1).any())
 
     @staticmethod
     def _trsf_matches(recorded, current, tolerance) -> bool:
@@ -445,19 +527,38 @@ class BerninaRobot(StaeubliRobot):
 
     def _assert_remote_allowed(self, current, target, motion, frame=None,
                                tool=None):
-        """Returns True when the move may proceed."""
+        """Returns True when the move may proceed.
+
+        The start checked is where the arm will actually start: the end of a
+        still-queued motion if there is one, else the current pose. A queued
+        motion of another coordinate system cannot be expressed in this one,
+        so the new motion is refused until it has ended.
+        """
         if self.working_mode != "remote":
             return True
+        if self.override_remote_safety:
+            return True
+        if self.empty:
+            self._queued_end = None
+        start = current
+        if self._queued_end is not None:
+            group, end = self._queued_end
+            if group != motion:
+                return self._refuse(
+                    f"A {group} motion is still queued; in remote mode a "
+                    f"{motion} motion can only be checked once it has ended. "
+                    "Wait for it, or stop it with rob.stop().")
+            start = end
         frame_trsf = self.link.get_trsf(frame + ".trsf") if frame else None
         tool_trsf = self.link.get_trsf(tool + ".trsf") if tool else None
-        if self.remote_allowed(current, target, frame_trsf=frame_trsf,
-                               tool_trsf=tool_trsf, motion=motion):
+        if self.remote_allowed(start, target, frame_trsf=frame_trsf,
+                               tool_trsf=tool_trsf, motion=motion,
+                               frame_name=frame, tool_name=tool):
             return True
-        self.emit("motion",
-                  "Requested remote motion is not in recorded trajectories. "
-                  "Use rob.record_motion(*args) to record the motion in manual "
-                  "working mode first.")
-        return False
+        return self._refuse(
+            "Requested remote motion is not in recorded trajectories. "
+            "Use rob.record_motion(*args) to record the motion in manual "
+            "working mode first.")
 
     # ------------------------------------------------------------- motions
 
@@ -490,7 +591,11 @@ class BerninaRobot(StaeubliRobot):
         # Force the next pseudo-motor write to be treated as a coordinate
         # system change, so it re-seeds instead of coalescing onto this move.
         self.last_remote_motion = "recording"
-        move(sync=True, **kwargs)
+        self.last_refusal = None
+        if move(sync=True, **kwargs) is False:
+            # Before, this returned True: a refused remote motion looked like
+            # a completed one to every client, and nothing had moved.
+            raise RemoteMotionRefused(self.last_refusal or "motion refused")
         return True
 
     def move_cartesian(self, x=None, y=None, z=None, rx=None, ry=None, rz=None,
@@ -527,13 +632,15 @@ class BerninaRobot(StaeubliRobot):
             self.link.set_pnt([target[k] for k in CARTESIAN_AXES],
                               name="tcp_p_spherical[1]")
             if not self.point_reachable("tcp_p_spherical[1]", verbose=True):
-                return False
+                return self._refuse(f"cartesian target {target} is not "
+                                    "reachable; nothing was moved")
             if simulate:
                 return [self.get_movel_interpolation(i / 10.0,
                                                      coordinates=coordinates)
                         for i in range(11)]
             self.set_motion_queue_empty(False)
             result = self.movel("tcp_p_spherical[1]", tool=tool, desc=None)
+            self._queued("cartesian", target)
         # Wait outside the transaction: inside it the poller is locked out.
         if sync:
             self.wait_end_of_move()
@@ -541,16 +648,25 @@ class BerninaRobot(StaeubliRobot):
 
     def move_spherical(self, r=None, gamma=None, delta=None, tool=None,
                        frame=None, desc=None, sync=False, simulate=False,
-                       coordinates="joint"):
+                       coordinates="joint", rx_det=None, ry_det=None,
+                       rz_det=None):
         """Motion in spherical detector coordinates.
 
-        Decomposed into a radial ``movel`` (change r at constant direction)
-        followed by a ``movec`` along the sphere through a mid-point (change
-        gamma/delta at constant r). If the arm is not currently sitting on a
-        spherical pose -- because a cartesian move left the detector pointing
-        somewhere else -- the whole thing degrades to a single cartesian move
-        to the equivalent pose, since arcing from an off-sphere start is
-        meaningless.
+        Decomposed into a radial ``movel`` (change r at constant direction and
+        orientation) followed by a ``movec`` along the sphere through a
+        mid-point (change gamma/delta, and the detector rotations, at constant
+        r). Axes not given keep their current value -- including
+        ``rx_det``/``ry_det``/``rz_det``, so a detector rotation survives a
+        gamma/delta scan. A change of the detector rotations alone is a
+        ``movel`` in place: the tool point does not move.
+
+        Before the detector rotations, a start pose whose orientation did not
+        point at the sample made the whole move degrade to one straight
+        cartesian move. Every orientation is now a spherical pose with some
+        detector rotation, so that fallback is gone.
+
+        Returns False, with the reason in :attr:`last_refusal`, when nothing
+        was moved.
         """
         if not simulate:
             self.assert_no_zfix()
@@ -560,10 +676,12 @@ class BerninaRobot(StaeubliRobot):
         self.set_frame(frame, name="tcp_f_spherical", change_default=False)
 
         current_cart = self.get_cartesian_pos(frame=frame, return_dict=True)
-        current_sph = self.get_spherical_pos(frame=frame, return_dict=True)
-        target_sph = {"r": r, "gamma": gamma, "delta": delta}
-        target_sph = {k: (current_sph[k] if v is None else v)
-                      for k, v in target_sph.items()}
+        current_sph = self.cart2sph(return_dict=True, with_det=True,
+                                    **current_cart)
+        requested = {"r": r, "gamma": gamma, "delta": delta, "rx_det": rx_det,
+                     "ry_det": ry_det, "rz_det": rz_det}
+        target_sph = {k: (current_sph[k] if v is None else float(v))
+                      for k, v in requested.items()}
         self.spherical_destination = target_sph
 
         if not simulate and not self._assert_remote_allowed(
@@ -571,42 +689,48 @@ class BerninaRobot(StaeubliRobot):
         ):
             return False
 
-        # Is the current pose actually on the sphere (position AND orientation)?
-        expected = self.sph2cart(**self.cart2sph(**current_cart))
-        on_sphere = all(
-            abs(current_cart[k] - expected[k]) < 1.0 for k in ("x", "y", "z")
-        ) and all(
-            # Orientation is compared modulo a half turn: rz = +179.9 and
-            # -179.9 are the same detector pose.
-            abs(abs(abs(current_cart[k] - expected[k]) - 180) - 180) < 1.0
-            for k in ("rx", "ry", "rz")
-        )
-        if not on_sphere:
-            logger.info("start pose is off the sphere; moving linearly instead")
-            target_cart = dict(current_cart)
-            target_cart.update(self.sph2cart(return_dict=True, **target_sph))
-            return self.move_cartesian(tool=tool, frame=frame, desc=desc,
-                                       sync=sync, simulate=simulate,
-                                       coordinates=coordinates, **target_cart)
+        def cart(sph):
+            return self.sph2cart(return_dict=True, **sph)
+
+        # Radial leg: new r, current direction and orientation.
+        radial_cart = dict(current_cart)
+        radial_cart.update({k: v for k, v in
+                            cart(dict(current_sph, r=target_sph["r"])).items()
+                            if k in ("x", "y", "z")})
+        target_cart = cart(target_sph)
+        # Mid-point of the arc: half way in gamma/delta and in the detector
+        # rotations (the latter the short way round).
+        intermediate_sph = dict(target_sph)
+        for k in ("gamma", "delta", *DET_AXES):
+            intermediate_sph[k] = current_sph[k] + wrap_angle(
+                target_sph[k] - current_sph[k]) / 2
+        intermediate_cart = cart(intermediate_sph)
+        det_changes = any(abs(wrap_angle(target_sph[k] - current_sph[k])) > 1e-3
+                          for k in DET_AXES)
 
         sim = []
         result = None
         with self.link.transaction():
-            # --- leg 1: radial, at constant direction ---------------------
-            target_sph_radial = dict(current_sph, r=target_sph["r"])
-            target_cart_radial = dict(current_cart)
-            target_cart_radial.update({
-                k: v for k, v in
-                self.sph2cart(return_dict=True, **target_sph_radial).items()
-                if k in ("x", "y", "z")
-            })
             self.link.set_pnt([current_cart[k] for k in CARTESIAN_AXES],
                               name="tcp_p_spherical[0]")
-            self.link.set_pnt([target_cart_radial[k] for k in CARTESIAN_AXES],
+            self.link.set_pnt([radial_cart[k] for k in CARTESIAN_AXES],
                               name="tcp_p_spherical[1]")
-            if (self.point_reachable("tcp_p_spherical[1]")
-                    and self.distance_p("tcp_p_spherical[0]",
-                                        "tcp_p_spherical[1]") > 0.1):
+            self.link.set_pnt([intermediate_cart[k] for k in CARTESIAN_AXES],
+                              name="tcp_p_spherical[2]")
+            self.link.set_pnt([target_cart[k] for k in CARTESIAN_AXES],
+                              name="tcp_p_spherical[3]")
+            # Refuse before queueing anything: before, an unreachable target
+            # silently skipped the arc after the radial leg had already run.
+            for index, what in ((1, "radial"), (3, "target")):
+                if not self.point_reachable(f"tcp_p_spherical[{index}]"):
+                    return self._refuse(
+                        f"spherical {what} pose {target_sph} is not reachable; "
+                        "nothing was moved")
+            self.cartesian_destination = target_cart
+
+            # --- leg 1: radial, at constant direction ---------------------
+            if self.distance_p("tcp_p_spherical[0]",
+                               "tcp_p_spherical[1]") > 0.1:
                 if simulate:
                     sim += [self.get_movel_interpolation(i / 10.0,
                                                          coordinates=coordinates)
@@ -618,49 +742,33 @@ class BerninaRobot(StaeubliRobot):
                     logger.info("moving radius")
 
             # --- leg 2: angular, at constant radius -----------------------
-            target_cart = dict(current_cart)
-            target_cart.update(self.sph2cart(return_dict=True, **target_sph))
-            self.cartesian_destination = target_cart
-            self.link.set_pnt([target_cart[k] for k in CARTESIAN_AXES],
-                              name="tcp_p_spherical[3]")
-            intermediate_sph = dict(
-                target_sph,
-                gamma=(target_sph["gamma"] + current_sph["gamma"]) / 2,
-                delta=(target_sph["delta"] + current_sph["delta"]) / 2,
-            )
-            intermediate_cart = dict(current_cart)
-            intermediate_cart.update(self.sph2cart(return_dict=True,
-                                                   **intermediate_sph))
-            self.link.set_pnt([intermediate_cart[k] for k in CARTESIAN_AXES],
-                              name="tcp_p_spherical[2]")
             distance = self.distance_p("tcp_p_spherical[1]", "tcp_p_spherical[3]")
-            if self.point_reachable("tcp_p_spherical[3]") and distance > 0.1:
-                if self.point_reachable("tcp_p_spherical[2]") and distance > 1:
-                    if simulate:
-                        # Skip the duplicated start sample when leg 1 already
-                        # contributed one.
-                        start = 0 if not sim else 1
-                        sim += [self.get_movec_interpolation(i / 10.0,
-                                                             coordinates=coordinates)
-                                for i in range(start, 11)]
-                    else:
-                        self.set_motion_queue_empty(False)
-                        result = self.movec("tcp_p_spherical[2]",
-                                            "tcp_p_spherical[3]", tool=None,
-                                            desc=None)
-                        logger.info("moving angle on a circle")
+            start = 0 if not sim else 1   # skip a duplicated start sample
+            if distance > 1 and self.point_reachable("tcp_p_spherical[2]"):
+                if simulate:
+                    sim += [self.get_movec_interpolation(i / 10.0,
+                                                         coordinates=coordinates)
+                            for i in range(start, 11)]
                 else:
-                    # Arc too short to define a circle; go straight there.
-                    if simulate:
-                        start = 0 if not sim else 1
-                        sim += [self.get_movel_interpolation(
-                            i / 10.0, coordinates=coordinates,
-                            idx_pnt1=1, idx_pnt2=3) for i in range(start, 11)]
-                    else:
-                        self.set_motion_queue_empty(False)
-                        result = self.movel("tcp_p_spherical[3]", tool=None,
-                                            desc=None)
-                        logger.info("moving angle linearly")
+                    self.set_motion_queue_empty(False)
+                    result = self.movec("tcp_p_spherical[2]",
+                                        "tcp_p_spherical[3]", tool=None,
+                                        desc=None)
+                    logger.info("moving angle on a circle")
+            elif distance > 0.1 or det_changes:
+                # Arc too short to define a circle, or only the detector
+                # rotation changes: straight there (in place for the latter).
+                if simulate:
+                    sim += [self.get_movel_interpolation(
+                        i / 10.0, coordinates=coordinates,
+                        idx_pnt1=1, idx_pnt2=3) for i in range(start, 11)]
+                else:
+                    self.set_motion_queue_empty(False)
+                    result = self.movel("tcp_p_spherical[3]", tool=None,
+                                        desc=None)
+                    logger.info("moving angle linearly")
+            if result is not None:
+                self._queued("spherical", target_sph)
         if simulate:
             return sim
         # Both legs are queued; wait outside the transaction, where the poller
@@ -696,6 +804,7 @@ class BerninaRobot(StaeubliRobot):
             self.link.set_jnt([target[k] for k in JOINT_AXES], name="tcp_j")
             self.set_motion_queue_empty(False)
             result = self.movej("tcp_j", tool=tool, desc=desc)
+            self._queued("joint", target)
         if sync:
             self.wait_end_of_move()
         return result
@@ -722,15 +831,21 @@ class BerninaRobot(StaeubliRobot):
         then blocks while the operator holds the pendant's dead-man switch and
         drives the arm along. The densified path is appended to
         ``remote_allowed``, and remote motions bracketed by it become legal.
+
+        The path is stored only when the arm has actually arrived at the
+        target. Before, it was stored whatever happened: a motion stopped
+        half way at the pendant, or one refused outright (record_motion in
+        remote mode), whitelisted a corridor nobody had driven.
         """
+        if self.working_mode != "manual":
+            msg = (f"Current working mode is {self.working_mode}. Change it "
+                   f"to manual using the keyswitch to record motions.")
+            self.emit("motion", msg)
+            raise RobotError(msg)
         self.reset_motion(
             msg="RECORDING TRAJECTORY TO LIST OF ALLOWED REMOTE MOTIONS - "
                 "USE HANDHELD TO FINISH MOTION"
         )
-        if self.working_mode != "manual":
-            self.emit("motion",
-                      f"Current working mode is {self.working_mode}. Change it "
-                      f"to manual using the keyswitch to record motions.")
         group, move = self._dispatch_motion(kwargs)
         if move is None:
             return None
@@ -740,26 +855,68 @@ class BerninaRobot(StaeubliRobot):
             # sample in cartesian and convert each sample back to spherical.
             samples = move(simulate=True, coordinates="cartesian", **kwargs)
             path = np.array([
-                [v for v in self.cart2sph(return_dict=False,
+                [v for v in self.cart2sph(return_dict=False, with_det=True,
                                           **dict(zip(CARTESIAN_AXES, sample)))]
                 for sample in samples
             ], dtype=float)
         else:
             path = np.array(move(simulate=True, coordinates=group, **kwargs),
                             dtype=float)
+        if path.ndim != 2 or len(path) == 0:
+            raise RobotError(f"could not plan the {group} motion {kwargs}: "
+                             f"{self.last_refusal or 'no path'}")
         dense = self._densify(path, RECORDING_INTERPOLATION)
 
         self.last_remote_motion = "recording"
-        move(sync=True, **kwargs)
+        self.last_refusal = None
+        if move(sync=True, **kwargs) is False:
+            raise RemoteMotionRefused(self.last_refusal or "motion refused")
+
+        axes = self._axes_for(group)
+        reached = {"spherical": lambda: self.get_spherical_pos(),
+                   "cartesian": lambda: self.get_cartesian_pos(return_dict=True),
+                   "joint": lambda: self.get_joint_pos(return_dict=True)}[group]()
+        missed = self._missed_axes(axes, path[-1], reached)
+        if missed:
+            msg = ("Recording NOT stored: the motion ended before its target ("
+                   + ", ".join(missed) + "). Repeat it and drive it to the end.")
+            self.emit("motion", msg)
+            raise RobotError(msg)
 
         recorded = self.remote_allowed_recorded()
         entry = recorded.setdefault(group, empty_recording())
         entry.setdefault("frame", []).append(list(self.frame_trsf))
         entry.setdefault("tool", []).append(list(self.tool_trsf))
+        # Name lists are padded so that index i always describes pos[i], even
+        # in a store that started out without names.
+        for key, value in (("frame_name", self.frame()),
+                           ("tool_name", self.tool())):
+            names = entry.setdefault(key, [])
+            names.extend([None] * (len(entry["pos"]) - len(names)))
+            names.append(value)
         entry.setdefault("pos", []).append(dense.tolist())
         self.remote_allowed_recorded(recorded)
         self.on_recording_finished()
         return True
+
+    @staticmethod
+    def _missed_axes(axes, target, reached):
+        """Axes on which `reached` is off `target`, formatted for a message."""
+        missed = []
+        for axis, want in zip(axes, target):
+            got = reached[axis]
+            if axis in ANGULAR_AXES:
+                off = abs(wrap_angle(got - want))
+                tol = RECORDING_REACHED_TOLERANCE["angle"]
+            elif axis.startswith("j"):
+                off = abs(got - want)
+                tol = RECORDING_REACHED_TOLERANCE["angle"]
+            else:
+                off = abs(got - want)
+                tol = RECORDING_REACHED_TOLERANCE["length"]
+            if off > tol:
+                missed.append(f"{axis} {got:.2f} instead of {want:.2f}")
+        return missed
 
     @staticmethod
     def _densify(path, points_per_interval, round_to=2):

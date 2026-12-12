@@ -173,8 +173,15 @@ class PseudoMotor:
             target = {self.name: value}
             self.target_pos = target
         logger.info("%s: moving to %s", self.group, target)
+        self.robot.last_refusal = None
         result = self._issue_move(target, sync=sync)
         self.robot.last_remote_motion = self.group
+        if result is False:
+            # Nothing moved (remote whitelist, unreachable target, ...). Say
+            # so: before, the write returned normally and the axis stayed.
+            from .bernina import RemoteMotionRefused
+            raise RemoteMotionRefused(
+                getattr(self.robot, "last_refusal", None) or "motion refused")
         return result
 
     def moveAsync(self, value):
@@ -217,7 +224,8 @@ class CartesianMotor(PseudoMotor):
 class SphericalMotor(PseudoMotor):
     group = "spherical"
     #: `r` is the sample-to-detector distance; eco surfaces it as `t_det`.
-    units = {"r": "mm", "gamma": "deg", "delta": "deg"}
+    units = {"r": "mm", "gamma": "deg", "delta": "deg",
+             "rx_det": "deg", "ry_det": "deg", "rz_det": "deg"}
 
     def _issue_move(self, target, sync=False):
         return self.robot.move_spherical(sync=sync, **target)

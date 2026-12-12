@@ -42,7 +42,9 @@ from .events import EventBus
 
 logger = logging.getLogger(__name__)
 
-VERSION = "1.0.0"
+#: 1.1.0: detector rotations rx_det/ry_det/rz_det, refused remote motions are
+#: reported as failures, incomplete recordings are not stored.
+VERSION = "1.1.0"
 
 #: Robot events forwarded verbatim to SSE clients. "robot_state" is included;
 #: "state" is reserved for the *server* state, which is what eco's client

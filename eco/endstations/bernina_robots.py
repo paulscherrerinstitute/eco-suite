@@ -201,6 +201,15 @@ class StaeubliTx200(Assembly):
             ["gamma", "gamma", "deg"],
             ["delta", "delta", "deg"],
             ["t_det", "r", "mm"],
+            # Detector rotation about the tool's own x/y/z axes, about the
+            # tool point, on top of the pointing orientation (0 = pointing
+            # away from the sample as before). A server older than these
+            # axes reports no value and refuses the move with a clear error
+            # (PshellMotor._server_has_axis). Soft limits start at 0/0, i.e.
+            # nothing moves until limits are set.
+            ["rx_det", "rx_det", "deg"],
+            ["ry_det", "ry_det", "deg"],
+            ["rz_det", "rz_det", "deg"],
         ]
         motors_joint = [
             ["j1", "j1", "deg"],
@@ -421,14 +430,25 @@ class StaeubliTx200(Assembly):
     def restart_server(self):
         self.pc.eval(":restart")
 
-    def cart2sph(self, x=None, y=None, z=None, return_dict=True):
+    def cart2sph(self, x=None, y=None, z=None, return_dict=True, rx=None,
+                 ry=None, rz=None):
+        """Spherical coordinates of a pose; with rx/ry/rz given also the
+        detector rotation rx_det/ry_det/rz_det (needs a server that has them).
+        """
         vals = {k: v for k, v in zip(["x", "y", "z"], [x, y, z]) if not v is None}
+        if None not in (rx, ry, rz):
+            vals.update(rx=rx, ry=ry, rz=rz, with_det=True)
         return self.get_eval_result(cmd=f"robot.cart2sph(**{vals})")
 
-    def sph2cart(self, gamma=None, delta=None, t_det=None, return_dict=True):
+    def sph2cart(self, gamma=None, delta=None, t_det=None, return_dict=True,
+                 rx_det=None, ry_det=None, rz_det=None):
+        """Cartesian pose of spherical coordinates. rx_det/ry_det/rz_det
+        (detector rotation about the tool axes) need a server that has them;
+        left out, the result is the plain pointing orientation."""
         vals = {
             k: v
-            for k, v in zip(["gamma", "delta", "r"], [gamma, delta, t_det])
+            for k, v in zip(["gamma", "delta", "r", "rx_det", "ry_det", "rz_det"],
+                            [gamma, delta, t_det, rx_det, ry_det, rz_det])
             if not v is None
         }
         return self.get_eval_result(cmd=f"robot.sph2cart(**{vals})")
@@ -604,7 +624,8 @@ class StaeubliTx200(Assembly):
             return self._simulate_cartesian_motion(
                 resume_realtime=resume_realtime, **kwargs
             )
-        elif np.any([s in kwargs.keys() for s in ["t_det", "gamma", "delta"]]):
+        elif np.any([s in kwargs.keys() for s in ["t_det", "gamma", "delta",
+                                                  "rx_det", "ry_det", "rz_det"]]):
             return self._simulate_spherical_motion(
                 resume_realtime=resume_realtime, **kwargs
             )
@@ -647,6 +668,9 @@ class StaeubliTx200(Assembly):
         delta=None,
         coordinates="joint",
         plot=True,
+        rx_det=None,
+        ry_det=None,
+        rz_det=None,
     ):
         """
         Simulated motion in the spherical coordinate system using a linear moteion movel command to
@@ -660,9 +684,14 @@ class StaeubliTx200(Assembly):
         If simulate = True, an array of interpolated positions in either joint or cartesian
         coordinates is returned. Setting coordinates only has an effect, when the motion is simulated.
         """
+        # Detector rotations only when given: a server older than them would
+        # reject the keywords.
+        det = "".join(f", {k}={v}" for k, v in
+                      (("rx_det", rx_det), ("ry_det", ry_det), ("rz_det", rz_det))
+                      if v is not None)
         sim = np.array(
             self.get_eval_result(
-                f"robot.move_spherical(r={t_det}, gamma={gamma}, delta={delta}, simulate=True, coordinates='{coordinates}')"
+                f"robot.move_spherical(r={t_det}, gamma={gamma}, delta={delta}{det}, simulate=True, coordinates='{coordinates}')"
             )
         )
         lin = np.array([self.cartesian.z_lin()] * len(sim))

@@ -340,6 +340,17 @@ class SimulatedController(BaseTransport):
 
     # --- pendant ------------------------------------------------------
 
+    #: Keyswitch positions, as workingMode() reports them.
+    KEYSWITCH = {"manual": 1, "test": 2, "local": 3, "remote": 4}
+
+    def turn_keyswitch(self, mode):
+        """The operator turns the keyswitch: "manual", "test", "local" or
+        "remote". The robot sees it at its next environment poll
+        (``robot.update_env()`` to see it at once)."""
+        self.mode = self.KEYSWITCH[mode]
+        self._status_code = 0     # programmed, not jogging
+
+
     @property
     def status_code(self):
         return self._status_code
@@ -502,7 +513,11 @@ class SimulatedController(BaseTransport):
             self.variables["tcp_a"] = [0.0] * 6
             return 0
         if expr.startswith(("movej", "movel", "movec")):
-            target_point = expr[expr.index("(") + 1:].split(",")[0].strip()
+            # movec(via, target, ...): the arm ends at the second point. Taking
+            # the first one for every command left every simulated arc at its
+            # mid-point.
+            index = 1 if expr.startswith("movec") else 0
+            target_point = expr[expr.index("(") + 1:].split(",")[index].strip()
             pose = self.points.get(target_point)
             if pose:
                 self.cartesian = list(pose)

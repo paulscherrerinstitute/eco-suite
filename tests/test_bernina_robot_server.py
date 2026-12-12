@@ -386,7 +386,7 @@ class TestStructuredApi:
     def test_status(self, client):
         status = client.get("/api/status").get_json()
         assert status["robot"]["simulated"] is True
-        assert len(status["motors"]) == 17
+        assert len(status["motors"]) == 20   # incl. rx_det, ry_det, rz_det
 
     def test_health(self, client):
         assert client.get("/api/health").get_json()["healthy"] is True
@@ -399,6 +399,23 @@ class TestStructuredApi:
     def test_move_without_eval(self, client):
         result = client.post("/api/move", json={"gamma": 40.0, "wait": True})
         assert result.get_json()["status"] == "completed"
+
+    def test_a_refused_remote_move_is_reported_as_failed(self, app, client):
+        # Before, general_motion returned True for a refused remote motion:
+        # the client saw "completed" and the arm had not moved.
+        robot = app.robot
+        previous = robot.link.transport.mode
+        robot.link.transport.mode = 4          # keyswitch: remote
+        try:
+            robot.update_env()
+            assert robot.working_mode == "remote"
+            result = client.post("/api/move", json={"gamma": 40.0, "wait": True})
+            body = result.get_json()
+            assert result.status_code == 400 and body["status"] == "failed"
+            assert "recorded trajectories" in body["exception"]
+        finally:
+            robot.link.transport.mode = previous
+            robot.update_env()
 
     def test_move_rejects_an_empty_body(self, client):
         assert client.post("/api/move", json={}).status_code == 400
