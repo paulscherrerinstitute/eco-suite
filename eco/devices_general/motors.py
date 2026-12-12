@@ -787,6 +787,9 @@ class PshellMotor(Assembly):
             lim_low, lim_high = self.get_limits()
             if not ((lim_low <= value) and (value <= lim_high)):
                 raise AdjustableError("Soft limits violated!")
+        warn = getattr(self.robot, "_warn_kept_det_rotations", None)
+        if warn is not None and self.name_pshell in ("r", "gamma", "delta"):
+            warn({self.name_pshell})
         cid = self.pc.start_eval(f"{self.name_pshell}.moveAsync({float(value)})&")
         if wait:
             # time out only on inactivity: abort if the readback has not

@@ -410,6 +410,30 @@ class StaeubliTx200(Assembly):
                   f"robot {result['robot_state']}.")
         return result
 
+    # Detector rotations not named in a spherical move keep their current
+    # value. Warn when a kept one is noticeably nonzero, so a rotation left
+    # over from earlier work does not go unnoticed.
+    DET_ROTATION_WARN_DEG = 0.01
+
+    def _warn_kept_det_rotations(self, given):
+        """Print a warning for every rx_det/ry_det/rz_det not in `given`
+        whose current value exceeds DET_ROTATION_WARN_DEG in magnitude.
+        Never raises: a failing readback must not block the move."""
+        kept = []
+        for k in ("rx_det", "ry_det", "rz_det"):
+            if k in given:
+                continue
+            try:
+                v = self.spherical.__dict__[k].get_current_value()
+            except Exception:
+                continue
+            if v is not None and abs(v) > self.DET_ROTATION_WARN_DEG:
+                kept.append(f"{k}={v:.3f}")
+        if kept:
+            print("Warning: detector rotation kept at its current value: "
+                  + ", ".join(kept) + " deg (pass it explicitly, e.g. rz_det=0, to change it).")
+        return kept
+
     def move(
         self, check=True, wait=True, update_value_time=0.05, timeout=240, **kwargs
     ):
@@ -457,6 +481,8 @@ class StaeubliTx200(Assembly):
                 lim_low, lim_high = self.__dict__[coordinates].__dict__[k].get_limits()
                 if not ((lim_low <= value) and (value <= lim_high)):
                     raise RobotError(f"{k}: Soft limits violated!")
+        if coordinates == "spherical":
+            self._warn_kept_det_rotations(kwargs)
         if "t_det" in kwargs.keys():
             t = kwargs.pop("t_det")
             kwargs["r"] = t
