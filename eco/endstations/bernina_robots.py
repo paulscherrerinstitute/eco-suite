@@ -1026,19 +1026,62 @@ class StaeubliTx200(Assembly):
     def _do_update(self):
         self.get_eval_result("robot.doUpdate()")
 
+    # ------------------------------------------------- server messages
+    # The server sends its messages to every connected session. Shown are
+    # those that concern everyone (EVENTS_ALWAYS_SHOWN) and, in the session
+    # whose own command is running (or ended less than OWN_COMMAND_GRACE_S
+    # ago -- the message can arrive just after the reply), all others.
+    # robot_state changes (Ready/Busy/Paused) are never printed.
+    EVENTS_ALWAYS_SHOWN = (
+        "OVERRIDDEN",                    # remote safety switched off
+        "Working mode changed",          # keyswitch
+        "Pendant switched to",           # pendant jog: queue discarded
+        "Manual mode change",
+        "Cancelling all stored movement",
+    )
+    EVENTS_SILENT = ("robot_state",)
+    OWN_COMMAND_GRACE_S = 2.0
+    _own_lock = threading.Lock()
+    _own_active = 0
+    _own_last_end = 0.0
+    #: Set True to print every server message, as before.
+    show_all_events = False
+
+    @contextmanager
+    def _own_command(self):
+        """Mark a command of this session as running (for _show_event)."""
+        with self._own_lock:
+            self._own_active += 1
+        try:
+            yield
+        finally:
+            with self._own_lock:
+                self._own_active -= 1
+                self._own_last_end = time.time()
+
+    def _show_event(self, name, value):
+        if name in self.EVENTS_SILENT:
+            return False
+        if self.show_all_events or name == "stop":
+            return True
+        text = str(value)
+        if any(key in text for key in self.EVENTS_ALWAYS_SHOWN):
+            return True
+        return (self._own_active > 0
+                or time.time() - self._own_last_end < self.OWN_COMMAND_GRACE_S)
+
     def _on_event(self, name, value):
         if name == "polling":
             self._cache = value
         elif name == "state":
             self._info_fields_server["server_status"] = value
-        elif name == "reset_motion":
-            print(value)
-        elif name == "stop":
-            print(value)
-        elif name == "motion":
-            print(value)
+        elif name in ("reset_motion", "stop", "motion"):
+            if self._show_event(name, value):
+                print(value)
         elif name == "tree":
             self._tree = value
+        elif name in self.EVENTS_SILENT and not self.show_all_events:
+            pass
         else:
             self._check_disconnect_event(name, value)
 
@@ -1046,6 +1089,10 @@ class StaeubliTx200(Assembly):
         return True if s == "true" else False if s == "false" else None
 
     def get_eval_result(self, cmd, update_value_time=0.05, timeout=1, background=True):
+        with self._own_command():
+            return self._get_eval_result(cmd, update_value_time, timeout, background)
+
+    def _get_eval_result(self, cmd, update_value_time, timeout, background):
         if "info" in self.__dict__.keys():
             if self.info.server_status == "Busy":
                 raise RobotError(

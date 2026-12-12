@@ -239,3 +239,55 @@ def test_adjustable_object_field_write_with_self_waiting_setter():
     assert store["powered"] is False
     obj.speed(20)
     assert store["speed"] == 20 and len(writes) == 2
+
+
+def _event_client():
+    from types import MethodType, SimpleNamespace as NS
+    from eco.endstations.bernina_robots import StaeubliTx200 as T
+    c = NS(EVENTS_ALWAYS_SHOWN=T.EVENTS_ALWAYS_SHOWN, EVENTS_SILENT=T.EVENTS_SILENT,
+           OWN_COMMAND_GRACE_S=T.OWN_COMMAND_GRACE_S, _own_lock=T._own_lock,
+           _own_active=0, _own_last_end=0.0, show_all_events=False,
+           _cache={}, _info_fields_server={})
+    for m in ("_own_command", "_show_event", "_on_event", "_check_disconnect_event"):
+        setattr(c, m, MethodType(getattr(T, m), c))
+    return c
+
+
+def test_robot_state_and_other_sessions_messages_are_quiet(capsys):
+    c = _event_client()
+    c._on_event("robot_state", {"state": "Busy", "previous": "Paused"})
+    c._on_event("motion", "Finished, recording")
+    c._on_event("reset_motion", "RECORDING TRAJECTORY TO LIST OF ALLOWED REMOTE MOTIONS")
+    assert capsys.readouterr().out == ""
+
+
+def test_warnings_and_stops_are_shown_in_every_session(capsys):
+    c = _event_client()
+    c._on_event("motion", "Working mode changed from local to remote, changing user.")
+    c._on_event("motion", "Remote motion safety check has been OVERRIDDEN. Every ...")
+    c._on_event("reset_motion", "Pendant switched to joint jog mode: the controller ...")
+    c._on_event("stop", "stop requested over /api/stop")
+    out = capsys.readouterr().out
+    assert out.count("\n") == 4
+
+
+def test_own_command_messages_are_shown_also_shortly_after(capsys):
+    import time
+    c = _event_client()
+    with c._own_command():
+        c._on_event("motion", "Point is not in range")
+    c._on_event("motion", "Finished, recording")          # just after the reply
+    c._own_last_end = time.time() - 10
+    c._on_event("motion", "Combining 2 motions")          # long after: quiet
+    out = capsys.readouterr().out
+    assert "Point is not in range" in out and "Finished" in out
+    assert "Combining" not in out
+
+
+def test_show_all_events_restores_old_behaviour(capsys):
+    c = _event_client()
+    c.show_all_events = True
+    c._on_event("motion", "Finished, recording")
+    c._on_event("robot_state", {"state": "Busy"})
+    out = capsys.readouterr().out
+    assert "Finished" in out and "robot_state" in out

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 # from ..eco_epics.motor import Motor as _Motor
 from functools import partial
 import warnings
@@ -842,11 +843,16 @@ class PshellMotor(Assembly):
         decide = getattr(self.robot, "_decide_motion_power", None)
         power = decide() if decide is not None else False
 
+        own = getattr(self.robot, "_own_command", None)
+
         def changer(value):
-            if not power:
-                return self.move(value, check=check, wait=True)
-            with self.robot._motion_power(True):
-                return self.move(value, check=check, wait=True)
+            # The robot client shows server messages only for its own
+            # running commands; a motor move is one.
+            with own() if own is not None else nullcontext():
+                if not power:
+                    return self.move(value, check=check, wait=True)
+                with self.robot._motion_power(True):
+                    return self.move(value, check=check, wait=True)
 
         return Changer(
             target=value,
