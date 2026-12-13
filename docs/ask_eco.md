@@ -330,8 +330,9 @@ excerpt.
 
 The accelerator is still logged in the classic elog at
 <https://elog-gfa.psi.ch>, and `%ei` searches its SwissFEL commissioning
-and SwissFEL Diagnostics logbooks along with everything else. They are
-most useful for what happened to the machine lately:
+and SwissFEL Diagnostics logbooks along with everything else, plus the
+Bernina logbook, where the beamtimes were logged before SciLog. The
+machine's logbooks are most useful for what happened to the machine lately:
 
 ```python
 %ei what happened to the machine over the last day or so?
@@ -346,15 +347,43 @@ more of the question's other words first) in time order, and the model is
 told the current time. The answer goes through them in order, citing each
 entry, and the sources link to the entries themselves.
 
-The first question reads both logbooks completely, ~42 000 entries in
-about 30 s; after that, each update (at most every ten minutes, before a
+The first question reads each logbook completely (SwissFEL
+commissioning and Bernina are ~42 000 entries each, about 30 s each); after that, each update (at most every ten minutes, before a
 question) fetches only the days since the last one, in about a second.
 An entry edited more than a day after it was written keeps its indexed
 version until `%ei --elog --rebuild`. Which logbooks are read is set by
 `"elog_logbooks"` in `~/.eco/ei.json` (logbook names as on the elog's
 tabs, `[]` for none).
 
-Both logbooks can be read without logging in. A logbook that asks for a
+### Which experiment an entry belongs to
+
+For a time, one logbook held the beamtimes of several experiments one after
+another, and nothing in an entry says which experiment it belongs to. A
+table of entry numbers fixes that: every entry inside an experiment's range
+gets `[<experiment> (<pgroup>)]` in its context, the same form SciLog posts
+carry. A question naming the pgroup or the experiment then finds that
+beamtime's elog entries, and the citation says which beamtime an entry is
+from:
+
+```text
+# pgroup <TAB> experiment <TAB> first-last entry number
+p12345	20x_example	269-2132
+p12346	20y_example	2133-
+p12347	20z_example
+```
+
+`2133-` runs until the next experiment's first entry; a line without
+numbers is skipped. The table is a private file named per logbook in
+`~/.eco/ei.json`; a missing file changes nothing:
+
+```json
+"elog_experiments": {"Bernina": "~/.eco/elog_experiments_bernina.tsv"}
+```
+
+After an edit to the table, the next update re-tags the entries already
+indexed, without reading the logbook again.
+
+The default logbooks can be read without logging in. A logbook that asks for a
 login is read as the beamline account, the way eco's elog client already
 logs in on the beamline accounts.
 

@@ -156,7 +156,11 @@ DEFAULT_CONFIG = {
     "scilog_default": {"location": "bernina"},
     # elog-gfa.psi.ch logbooks indexed (and kept up to date) before
     # questions; [] or null: none
-    "elog_logbooks": ["SwissFEL commissioning", "SwissFEL Diagnostics"],
+    "elog_logbooks": ["SwissFEL commissioning", "SwissFEL Diagnostics", "Bernina"],
+    # {logbook: table file} of which entry numbers belong to which
+    # experiment (eco.logs_elog.read_periods); those entries get
+    # "[experiment (pgroup)]" in their context. Missing files are skipped.
+    "elog_experiments": {"Bernina": "~/.eco/elog_experiments_bernina.tsv"},
     "timeout": 180,
     # how many search hits of each kind go to the model
     # (recent: logbook entries of the time span a question names)
@@ -316,7 +320,10 @@ def load_packs(dirs=None):
 
 #: values ~/.eco/ei.json got as defaults when it was written; they follow
 #: the current default instead of pinning the old one
-FORMER_DEFAULTS = {"wait_animations": (0.25,)}
+FORMER_DEFAULTS = {
+    "wait_animations": (0.25,),
+    "elog_logbooks": (["SwissFEL commissioning", "SwissFEL Diagnostics"],),
+}
 
 
 def _save_config_value(key, value, path=None):
@@ -1087,8 +1094,10 @@ class Assistant:
             fresh = [lb for lb in logbooks if lb not in known]
             if (fresh or rebuild) and report:
                 report(f"eco.ei: reading the elog {', '.join(fresh or logbooks)} -- all entries, ~30 s for SwissFEL commissioning ...")
+            periods = {lb: logs_elog.read_periods(p) for lb, p in (self.config.get("elog_experiments") or {}).items()}
             r = logs_elog.update(
-                logbooks, db_path=self.db_path, report=report if (fresh or rebuild) else None, rebuild=rebuild
+                logbooks, db_path=self.db_path, report=report if (fresh or rebuild) else None, rebuild=rebuild,
+                periods=periods,
             )
         except Exception as exc:
             if report and not self._elog_failed:

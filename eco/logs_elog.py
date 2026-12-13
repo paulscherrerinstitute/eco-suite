@@ -17,6 +17,15 @@ for a login is read as the beamline account (gac-bernina) with the elog
 password eco's elog client uses (gopass `elog/elog-password`, or
 ~/.elog_psi), whoever runs the session.
 
+Experiments: for a time, one elog logbook held the beamtimes of several
+experiments one after another (Bernina until 2022, before SciLog). A table
+of which entry numbers belong to which experiment (`read_periods`, a
+private file named in config "elog_experiments") adds
+"[<experiment> (<pgroup>)]" to those entries' context -- the form SciLog
+posts carry -- so a question naming the pgroup or the experiment finds
+them and the citation says which beamtime an entry is from. Changing the
+table re-tags the indexed entries at the next update, without re-reading.
+
 TLS: elog-gfa sends its certificate without the intermediate one (DigiCert
 EV RSA CA G2), so a verifying client fails with "unable to get local issuer
 certificate" (browsers fetch the missing one themselves). ca_bundle() does
@@ -265,11 +274,71 @@ def _is_ca(cert):
 # -- indexing -----------------------------------------------------------------------
 
 
-def update(logbooks=DEFAULT_LOGBOOKS, reader=None, db_path=logs_ask.DEFAULT_DB, report=print, rebuild=False):
+# -- experiments: entry number ranges -----------------------------------------------
+
+_PERIOD_LINE_RX = re.compile(r"^\s*(p\d{5})\s*\t?\s*(.*?)\s*(?:\t\s*)?(?:\b(\d+)\s*-\s*(\d*))?\s*$")
+_TAG_RX = re.compile(r" \[[^\[\]]* \(p\d{5}\)\]$")
+
+
+def read_periods(path):
+    """[(first, last, pgroup, experiment)] from a table of lines
+    "pgroup <TAB> experiment <TAB> first-last", sorted by first entry. An
+    open range "first-" ends just before the next experiment's first entry
+    (last None if none follows); lines without a range or an experiment
+    name, blank lines and "#" comments are skipped. A missing file: []."""
+    try:
+        lines = Path(path).expanduser().read_text().splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = _PERIOD_LINE_RX.match(line)
+        if not m or not m.group(3) or not m.group(2).strip():
+            continue
+        last = int(m.group(4)) if m.group(4) else None
+        rows.append([int(m.group(3)), last, m.group(1), m.group(2).strip()])
+    rows.sort()
+    for i, row in enumerate(rows):
+        if row[1] is None and i + 1 < len(rows):
+            row[1] = rows[i + 1][0] - 1
+    return [tuple(r) for r in rows]
+
+
+def period_tag(mid, periods):
+    """" [experiment (pgroup)]" for entry number `mid`, or ""."""
+    for first, last, pgroup, name in periods:
+        if first <= mid and (last is None or mid <= last):
+            return f" [{name} ({pgroup})]"
+        if first > mid:
+            break
+    return ""
+
+
+def _retag(con, logbook, periods):
+    """Give every indexed entry of `logbook` the tag of its period (or none)."""
+    rows = con.execute(
+        "SELECT rowid, context, path FROM items WHERE kind = 'elog' AND source = ?", (f"elog {logbook}",)
+    ).fetchall()
+    changed = []
+    for rowid, context, path in rows:
+        _lb, mid = elog_ids(path)
+        new = _TAG_RX.sub("", context) + (period_tag(mid, periods) if mid is not None else "")
+        if new != context:
+            changed.append((new, rowid))
+    con.executemany("UPDATE items SET context = ? WHERE rowid = ?", changed)
+    return len(changed)
+
+
+def update(logbooks=DEFAULT_LOGBOOKS, reader=None, db_path=logs_ask.DEFAULT_DB, report=print, rebuild=False,
+           periods=None):
     """Index the entries of `logbooks` written since the last update (all of
     them the first time, or with rebuild), and drop those of logbooks no
-    longer in the list. Returns {"logbooks", "new_entries", "items",
-    "dropped", "identity"}."""
+    longer in the list. periods: {logbook: read_periods(...)}, the
+    experiments their entry numbers belong to. Returns {"logbooks",
+    "new_entries", "items", "dropped", "identity"}."""
+    periods = periods or {}
     reader = reader or Reader()
     logbooks = list(logbooks)
     con = logs_ask._connect(db_path)
@@ -295,6 +364,7 @@ def update(logbooks=DEFAULT_LOGBOOKS, reader=None, db_path=logs_ask.DEFAULT_DB, 
                     _forget_entries(con, logbook, {e["mid"] for e in entries})
                 for e in entries:
                     context = f"{e['author']} [{logbook}]" + (f" [{', '.join(e['attrs'])}]" if e["attrs"] else "")
+                    context += period_tag(e["mid"], periods.get(logbook, ()))
                     text = (e["title"] + "\n" + e["text"]).strip()
                     con.execute(
                         "INSERT INTO items VALUES (?,?,?,?,?,?,?,?)",
@@ -304,6 +374,15 @@ def update(logbooks=DEFAULT_LOGBOOKS, reader=None, db_path=logs_ask.DEFAULT_DB, 
             new += len(entries)
             if report:
                 report(f"  {logbook}: {len(entries)} {'entries' if days is None else f'entries of the last {days} days'}")
+        for logbook in logbooks:
+            # the table changed (or came): re-tag what is indexed, no re-reading
+            key, value = f"elog_periods:{logbook}", repr(list(periods.get(logbook, ())))
+            if dict(con.execute("SELECT key, value FROM meta WHERE key = ?", (key,)).fetchall()).get(key) != value:
+                with con:
+                    n = _retag(con, logbook, periods.get(logbook, ()))
+                    con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
+                if report and n:
+                    report(f"  {logbook}: {n} {'entry' if n == 1 else 'entries'} tagged with their experiment")
         total = con.execute("SELECT count(*) FROM items").fetchone()[0]
     finally:
         con.close()

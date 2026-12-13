@@ -192,3 +192,49 @@ def test_the_intermediate_is_kept_only_when_a_trusted_root_signed_it(tmp_path, m
     path = le.ca_bundle("elog-gfa.psi.ch")
     assert open(path, "rb").read().count(b"BEGIN CERTIFICATE") == 2
     assert le.Reader()._verify == path  # used from then on
+
+
+def test_experiment_table_tags_entries_and_retags_when_it_changes(tmp_path):
+    table = tmp_path / "experiments.tsv"
+    table.write_text(
+        "# comment\n"
+        "p10001\t20a_first\t101-\n"
+        "p10002\t20b_unnumbered\t\n"
+        "p10003\t\t\n"
+        "p10004\tCommissioning two words\t102-102\n"
+    )
+    periods = le.read_periods(table)
+    assert periods == [(101, 101, "p10001", "20a_first"), (102, 102, "p10004", "Commissioning two words")]
+    assert le.period_tag(101, periods) == " [20a_first (p10001)]" and le.period_tag(103, periods) == ""
+    assert le.read_periods(tmp_path / "missing.tsv") == []
+
+    db, server = tmp_path / "i.sqlite", _Server()
+    le.update(["SwissFEL commissioning"], reader=_reader(server), db_path=db, report=None,
+              periods={"SwissFEL commissioning": periods})
+    hit = la.search("p10001", k=1, db_path=db, kinds=("elog",))[0]  # found by the pgroup alone
+    assert hit.context == "Kittél [SwissFEL commissioning] [Problem, Controls] [20a_first (p10001)]"
+    assert la.search("Commissioning two words", k=1, db_path=db, kinds=("elog",))[0].location().endswith("/102")
+
+    # the table changes: the indexed entries are re-tagged, nothing is read again
+    table.write_text("p10009\t20z_other\t101-101\n")
+    n_requests = len(server.requests)
+    reports = []
+    le.update(["SwissFEL commissioning"], reader=_reader(server), db_path=db, report=reports.append,
+              periods={"SwissFEL commissioning": le.read_periods(table)})
+    con = la._connect(db)
+    contexts = dict(con.execute("SELECT path, context FROM items WHERE kind = 'elog'").fetchall())
+    con.close()
+    assert contexts == {
+        "elog:SwissFEL commissioning:101": "Kittél [SwissFEL commissioning] [Problem, Controls] [20z_other (p10009)]",
+        "elog:SwissFEL commissioning:102": "Kittél [SwissFEL commissioning] [Problem]",  # read again, untagged now
+    }
+    assert any("1 entry tagged" in r for r in reports)  # 101; 102 came again with the new table
+    assert len(server.requests) == n_requests + 1  # only the usual incremental read
+
+
+def test_former_default_logbooks_follow_the_new_default(tmp_path):
+    path = tmp_path / "ei.json"
+    path.write_text(json.dumps({"elog_logbooks": ["SwissFEL commissioning", "SwissFEL Diagnostics"]}))
+    assert "Bernina" in ei.load_config(path)["elog_logbooks"]
+    path.write_text(json.dumps({"elog_logbooks": ["SwissFEL commissioning"]}))  # chosen: kept
+    assert ei.load_config(path)["elog_logbooks"] == ["SwissFEL commissioning"]

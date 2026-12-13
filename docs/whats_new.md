@@ -94,6 +94,14 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
 
 ## December 2026
 
+- **`%ei` reads the Bernina elog, and knows which beamtime an entry is
+  from.** The Bernina logbook on elog-gfa (the beamtimes before SciLog) is
+  now read with the machine's logbooks. A private table of entry numbers
+  per experiment adds `[experiment (pgroup)]` to each entry, so a question
+  naming the pgroup finds that beamtime's elog entries too. A
+  `~/.eco/ei.json` that still lists only the two machine logbooks as written
+  by an older eco follows the new default; one you edited stays as it is.
+  {doc}`ask_eco` (The machine's elog).
 - **`%ei` reads dated howtos.** Procedures from shared documents, from a
   separate index in which every section carries the date it was written
   and last changed (paragraphs their own dates). Newer sections rank
