@@ -219,6 +219,7 @@ scientific Python libraries.
    powerbrick_parameters
    smaract
    robot_remote_safety
+   robot_tools
    channel_access
 
 .. toctree::

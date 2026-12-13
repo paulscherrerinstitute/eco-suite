@@ -543,6 +543,24 @@ class StaeubliTx200(Assembly):
             pass
         return fig
 
+    def tool_calibration(self, live, frames=20, window=12):
+        """Refine the detector tool coordinates from the attenuated direct
+        beam on the detector (eco.robots.tool_calibration): start at gamma =
+        delta = 0 with the detector rotations at 0, then
+
+            tc = rob.tool_calibration(jf.live)
+            tc.measure_zero()                      # S0: jfview's center
+            tc.gamma_delta_steps(step=1.0)         # pixel axes, distance D
+            tc.rz_scan([-30, -15, 0, 15, 30], gamma=1.5)   # tool axis pixel C
+            tc.tilt_scan("rx_det", [-8, -4, 0, 4, 8])      # or "ry_det": tool z
+            tc.result(reference=(col, row))        # proposed tool coordinates
+
+        Each step moves with rob.move and returns to its start. Nothing is
+        applied; set the result with rob.config.tool_coordinates(...)."""
+        from eco.robots.tool_calibration import ToolCalibration
+
+        return ToolCalibration(self, live, frames=frames, window=window)
+
     # --------------------------------------------- remote-motion corridors
     def _corridor_state(self):
         """Recordings, tolerances and the current pose, in one server call."""
