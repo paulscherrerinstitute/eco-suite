@@ -375,6 +375,174 @@ class StaeubliTx200(Assembly):
         d.update(self._info_fields_server)
         return d
 
+    # ------------------------------------------ predicted arm configuration
+    #: Before a spherical or cartesian move (rob.move and the single axes),
+    #: ask the controller for the planned joint path and check it
+    #: (eco.robots.arm_model.analyze_joint_path): "ask" (default) asks only
+    #: when something is flagged, "warn" only prints, False skips the check
+    #: (it costs one simulation on the controller, a fraction of a second).
+    motion_preview = "ask"
+
+    _PREVIEW_STATEMENTS = {
+        "spherical": "robot.move_spherical({args}, simulate=True, coordinates='joint')",
+        "cartesian": "robot.move_cartesian({args}, simulate=True, coordinates='joint')",
+        "joint": "robot.move_joint({args}, simulate=True)",
+    }
+    _PREVIEW_AXES = {
+        "spherical": ("r", "t_det", "gamma", "delta", "rx_det", "ry_det", "rz_det"),
+        "cartesian": ("x", "y", "z", "rx", "ry", "rz"),
+        "joint": ("j1", "j2", "j3", "j4", "j5", "j6"),
+    }
+
+    def planned_joint_path(self, **target):
+        """The joint path (N x 6, deg) the controller plans for a move with
+        these keywords (as for rob.move), without moving. None if the
+        controller refuses it (unreachable)."""
+        target = self._server_axes(target)
+        kind = next((k for k, axes in self._PREVIEW_AXES.items()
+                     if any(a in target for a in axes)), None)
+        if kind is None:
+            raise RobotError(f"No known coordinate among {sorted(target)}")
+        args = ", ".join(f"{k}={float(_plain_value(k, v))!r}" for k, v in target.items())
+        path = self.get_eval_result(self._PREVIEW_STATEMENTS[kind].format(args=args),
+                                    timeout=30)
+        if path is False or path is None:
+            return None
+        return np.asarray(path, dtype=float)
+
+    def preview_motion(self, print_result=True, **target):
+        """Predict what the arm's joints do in a move (keywords as for
+        rob.move), from the controller's own planned path: the wrist passing
+        through or near its singularity (j5 = 0, where j4/j6 can turn by up
+        to 180 deg), joints swinging far, the arm stretching out (j3 = 0),
+        joint limits. Nothing moves. Returns the analysis (see
+        eco.robots.arm_model.analyze_joint_path)."""
+        from eco.robots import arm_model
+
+        path = self.planned_joint_path(**target)
+        if path is None:
+            result = {"warnings": ["the controller cannot plan this move "
+                                   "(target not reachable)"], "joints": {},
+                      "min_abs_j5": None, "wrist_flip": False}
+        else:
+            result = arm_model.analyze_joint_path(path)
+        if print_result:
+            print(arm_model.describe_path(result))
+        return result
+
+    def _preview_before_move(self, target, preview=None):
+        """Called before a move. Asks or warns when the planned path is
+        flagged; a "no" cancels the move."""
+        mode = self.motion_preview if preview is None else preview
+        if mode not in ("ask", "warn", True, False):
+            raise RobotError(f"preview must be 'ask', 'warn' or False, not {mode!r}")
+        if mode is False:
+            return
+        target = self._server_axes(target)
+        if not any(a in target for a in self._PREVIEW_AXES["spherical"]
+                   + self._PREVIEW_AXES["cartesian"]):
+            return             # joint moves interpolate in joint space
+        try:
+            result = self.preview_motion(print_result=False, **target)
+        except RobotError as exc:
+            print(f"Motion preview not available ({exc}); moving without it.")
+            return
+        if not result["warnings"]:
+            return
+        from eco.robots import arm_model
+        print(arm_model.describe_path(result))
+        if mode in ("ask", True):
+            answer = input("Move anyway? [y/n] ")
+            if str(answer).strip().lower() not in ("y", "yes"):
+                raise RobotError("Motion cancelled after the preview.")
+
+    def _preview_axis_move(self, axis, value):
+        """Hook for the single-axis motors (rob.spherical.gamma.mv ...)."""
+        if axis in self._PREVIEW_AXES["spherical"] + self._PREVIEW_AXES["cartesian"]:
+            self._preview_before_move({axis: value})
+
+    def arm_model(self, refresh=False, spread=(10.0, 8.0)):
+        """An offline TX200 model (eco.robots.arm_model.ArmModel) calibrated
+        against the controller for the current frame and tool: the current
+        pose plus paths the controller plans (not moves) to a few spherical
+        targets +-`spread` (gamma, delta) around it. Cached per frame/tool.
+        Returns (model, info) with info["residual"]: how closely the model
+        reproduces the controller there (mm, deg)."""
+        from eco.robots import arm_model as am
+
+        state = self.get_eval_result(
+            "{'joint': robot.get_joint_pos(return_dict=True),"
+            " 'cartesian': robot.get_cartesian_pos(return_dict=True),"
+            " 'spherical': robot.get_spherical_pos(),"
+            " 'frame': robot.frame(), 'tool': robot.tool(),"
+            " 'tool_trsf': robot.tool_trsf}", timeout=20)
+        key = (state["frame"], state["tool"])
+        cache = self.__dict__.setdefault("_arm_models", {})
+        if key in cache and not refresh:
+            return cache[key]
+        jkeys, ckeys = am.JOINTS, ["x", "y", "z", "rx", "ry", "rz"]
+        pairs = [([state["joint"][k] for k in jkeys],
+                  [state["cartesian"][k] for k in ckeys])]
+        sph = state["spherical"]
+        dg, dd = spread
+        for g, d in ((dg, 0), (-dg, 0), (0, dd), (0, -dd), (dg, dd), (-dg, -dd)):
+            args = f"gamma={sph['gamma'] + g!r}, delta={sph['delta'] + d!r}"
+            joints = self.get_eval_result(
+                f"robot.move_spherical({args}, simulate=True, coordinates='joint')",
+                timeout=30)
+            carts = self.get_eval_result(
+                f"robot.move_spherical({args}, simulate=True, coordinates='cartesian')",
+                timeout=30)
+            if not joints or not carts or len(joints) != len(carts):
+                continue
+            pairs += list(zip(joints, carts))
+        model, residual = am.calibrate(pairs, state["tool_trsf"])
+        info = {"residual": residual, "frame": key[0], "tool": key[1],
+                "tool_trsf": state["tool_trsf"]}
+        cache[key] = (model, info)
+        return model, info
+
+    def plot_wrist_map(self, gamma_span=20.0, delta_span=15.0, step=1.0,
+                       t_det=None, rx_det=None, ry_det=None, rz_det=None,
+                       corridors=True, refresh_model=False):
+        """Map of the wrist singularity around the current position: |j5|
+        over gamma +-`gamma_span` and delta +-`delta_span` (deg) at the
+        current t_det and detector rotation (or the ones given), from an
+        offline model calibrated against the controller (rob.arm_model). A
+        move whose path crosses the black line (j5 = 0) flips the wrist;
+        the hatched band is |j5| < 5 deg. The recorded corridors are drawn
+        on top. Takes a few seconds."""
+        import matplotlib.pyplot as plt
+        from eco.robots import arm_model as am
+
+        model, info = self.arm_model(refresh=refresh_model)
+        state = self._corridor_state()
+        sph = state["spherical"]
+        r = sph["r"] if t_det is None else float(t_det)
+        det = {k: (sph.get(k) or 0.0) if v is None else float(v)
+               for k, v in (("rx_det", rx_det), ("ry_det", ry_det),
+                            ("rz_det", rz_det))}
+        gammas = np.arange(sph["gamma"] - gamma_span, sph["gamma"] + gamma_span + step / 2, step)
+        deltas = np.arange(sph["delta"] - delta_span, sph["delta"] + delta_span + step / 2, step)
+        seed = [state["joint"][k] for k in am.JOINTS]
+        j5, _ = am.wrist_map(model, info["tool_trsf"], seed, gammas, deltas, r,
+                             start=(sph["gamma"], sph["delta"]), **det)
+        res = info["residual"]
+        fig, ax = plt.subplots(figsize=(10, 6.5))
+        am.plot_wrist_map(
+            gammas, deltas, j5, current=(sph["gamma"], sph["delta"]),
+            recorded=state["recorded"] if corridors else None, ax=ax,
+            title=(f"Wrist singularity at t_det {r:.0f} mm, "
+                   + ", ".join(f"{k} {v:.1f}" for k, v in det.items())
+                   + f"\n{info['frame']} / {info['tool']}; model vs controller: "
+                   f"{res['position_mm']:.1f} mm, {res['angle_deg']:.2f}° "
+                   f"({res['pairs']} poses)"))
+        try:
+            plt.show(block=False)
+        except Exception:
+            pass
+        return fig
+
     # --------------------------------------------- remote-motion corridors
     def _corridor_state(self):
         """Recordings, tolerances and the current pose, in one server call."""
@@ -615,7 +783,7 @@ class StaeubliTx200(Assembly):
 
     def move(
         self, check=True, wait=True, update_value_time=0.05, timeout=240,
-        power_for_motion=None, **kwargs
+        power_for_motion=None, preview=None, **kwargs
     ):
         """
         This method invokes a spherical, cartesian or joint motion command depending
@@ -624,6 +792,10 @@ class StaeubliTx200(Assembly):
         If any of "x", "y", "z", "rx", "ry", "rz" are in the keyword arguments: cartesian motion
         If any of "r", "gamma", "delta" are in the keyword arguments: spherical motion
         If any of "j1" to "j6" are in the keyword arguments: joint motion
+
+        preview: check the planned joint path first (wrist singularity, big
+        joint swings, stretched arm, joint limits) -- see rob.motion_preview
+        for the values; None uses rob.motion_preview.
 
         power_for_motion: in remote mode, with the robot not powered: "ask"
         (default, see rob.power_for_motion) asks before powering on, True
@@ -673,6 +845,7 @@ class StaeubliTx200(Assembly):
             t = kwargs.pop("t_det")
             kwargs["r"] = t
 
+        self._preview_before_move(kwargs, preview)
         power = self._decide_motion_power(power_for_motion)
         with self._motion_power(power):
             self._set_eval_cmd(

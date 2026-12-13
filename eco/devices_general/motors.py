@@ -840,6 +840,9 @@ class PshellMotor(Assembly):
         # A robot may power itself for the motion (Staeubli remote mode,
         # rob.power_for_motion). Asked here, in the calling thread, not in
         # the Changer's.
+        preview = getattr(self.robot, "_preview_axis_move", None)
+        if preview is not None:
+            preview(self.name_pshell, value)
         decide = getattr(self.robot, "_decide_motion_power", None)
         power = decide() if decide is not None else False
 

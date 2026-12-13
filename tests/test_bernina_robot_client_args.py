@@ -70,6 +70,7 @@ def _fake_robot(limits, values=None):
             rob.powered = cmd == "robot.set_powered(True)"
         return None
     rob.get_eval_result = get_eval_result
+    rob._preview_before_move = lambda target, preview=None: None
     rob._decide_motion_power = MethodType(StaeubliTx200._decide_motion_power, rob)
     rob._motion_power = MethodType(StaeubliTx200._motion_power, rob)
     return rob, sent
@@ -332,3 +333,61 @@ def test_override_off_sends_no_password_and_old_server_falls_back(monkeypatch):
     c.set_override_remote_safety(False)
     assert sent["posts"][0][1] == {"value": False}
     assert sent["evals"] == ["robot.set_override_remote_safety(False)"]
+
+
+def _preview_client(path):
+    from types import MethodType, SimpleNamespace as NS
+    from eco.endstations.bernina_robots import StaeubliTx200 as T
+    c = NS(motion_preview="ask", _PREVIEW_STATEMENTS=T._PREVIEW_STATEMENTS,
+           _PREVIEW_AXES=T._PREVIEW_AXES, evals=[])
+
+    def get_eval_result(cmd, *a, **kw):
+        c.evals.append(cmd)
+        return path
+    c.get_eval_result = get_eval_result
+    c._server_axes = T._server_axes
+    for m in ("planned_joint_path", "preview_motion", "_preview_before_move",
+              "_preview_axis_move"):
+        setattr(c, m, MethodType(getattr(T, m), c))
+    return c
+
+
+FLIP = [[-78.9, 105.0, -40.0, 10.0, 6.0, 3.0], [-78.9, 105.0, -40.0, 90.0, 1.0, -80.0],
+        [-78.9, 105.0, -40.0, 170.0, -6.0, -160.0]]
+CLEAN = [[-78.9, 105.0, -40.0, 0.0, 30.0, 3.0], [-77.0, 104.0, -41.0, 2.0, 31.0, 5.0]]
+
+
+def test_preview_asks_on_a_wrist_flip_and_no_cancels(monkeypatch, capsys):
+    c = _preview_client(FLIP)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    with pytest.raises(robots.RobotError, match="cancelled after the preview"):
+        c._preview_before_move({"t_det": 250.0, "gamma": -170.0})
+    assert c.evals == ["robot.move_spherical(gamma=-170.0, r=250.0, simulate=True, "
+                       "coordinates='joint')"]
+    assert "singularity" in capsys.readouterr().out
+
+
+def test_preview_clean_path_moves_without_question(monkeypatch):
+    c = _preview_client(CLEAN)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked"))
+    c._preview_before_move({"gamma": -170.0})
+    c._preview_axis_move("gamma", -171.0)
+    c._preview_axis_move("j1", 5.0)          # joint axes: no preview
+    c._preview_axis_move("z_lin", 5.0)
+    assert len(c.evals) == 2
+
+
+def test_preview_warn_and_off(monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked"))
+    c = _preview_client(FLIP)
+    c._preview_before_move({"gamma": -170.0}, preview="warn")
+    assert "singularity" in capsys.readouterr().out
+    c.motion_preview = False
+    c._preview_before_move({"gamma": -170.0})
+    assert len(c.evals) == 1
+
+
+def test_preview_of_an_unreachable_target():
+    c = _preview_client(False)
+    result = c.preview_motion(print_result=False, gamma=10.0)
+    assert "not reachable" in result["warnings"][0]
