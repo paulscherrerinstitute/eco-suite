@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import time
 import types
+import pytest
 
 import eco.ei as ei
 import eco.logs_ask as la
@@ -401,3 +402,25 @@ def test_the_magic_commands(tmp_path, monkeypatch, capsys):
     assert "SciLog refused the token" in capsys.readouterr().out
     ei._scilog_magic(asst, "--scilog-logbooks", "--bogus 1")
     assert "unknown option --bogus" in capsys.readouterr().out
+
+
+
+def test_a_question_is_never_taken_as_a_pgroup(tmp_path, capsys, monkeypatch):
+    import types
+
+    import eco.ei as ei_
+    import eco.logs_scilog as ls_
+
+    assert ls_.valid_pgroup("p23618") and not ls_.valid_pgroup("find the most common scans")
+    with pytest.raises(ValueError, match="not a pgroup"):
+        ls_.parse_filters("--pgroup find")
+    db = tmp_path / "i.sqlite"
+    ls_.save_selection({"pgroup": "find the most common scans"}, db)  # as an older eco stored it
+    assert ls_.load_selection(db) is None  # ignored: the default applies again
+    ls_.save_selection({"location": "bernina"}, db)
+    assert ls_.load_selection(db) == {"location": "bernina"}
+
+    monkeypatch.setattr(ei_, "assistant", lambda namespace=None: types.SimpleNamespace(db_path=db, user_ns=None))
+    ei_.ei_magic("--scilog find the most common scans")
+    assert "takes a pgroup like p23618" in capsys.readouterr().out
+    assert ls_.load_selection(db) == {"location": "bernina"}  # unchanged

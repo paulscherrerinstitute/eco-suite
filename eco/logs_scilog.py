@@ -500,6 +500,13 @@ def select_logbooks(logbooks, location=None, pgroup=None, name=None, **_ignored)
     ]
 
 
+_PGROUP_RX = re.compile(r"p\d{5}")
+
+
+def valid_pgroup(text):
+    return bool(_PGROUP_RX.fullmatch(str(text or "").strip()))
+
+
 def parse_filters(text):
     """'--location bernina --pgroup p23618 --name kern' (or a bare word,
     taken as part of the name; --all for no filter) -> dict for
@@ -513,6 +520,8 @@ def parse_filters(text):
         if w in ("--all", "--rebuild"):
             out[w[2:]] = True
         elif w in ("--location", "--pgroup", "--name") and i + 1 < len(words):
+            if w == "--pgroup" and not valid_pgroup(words[i + 1]):
+                raise ValueError(f"{words[i + 1]!r} is not a pgroup (p and five digits, e.g. p23618)")
             out[w[2:]] = words[i + 1]
             i += 1
         elif not w.startswith("--"):
@@ -711,7 +720,18 @@ def save_selection(filters, db_path=logs_ask.DEFAULT_DB):
 
 
 def load_selection(db_path=logs_ask.DEFAULT_DB):
+    """The last choice of --scilog-index; None if there is none or it holds
+    something that is not a pgroup (a question once typed after --scilog was
+    stored as one and matched no logbook, so nothing was updated)."""
     con = logs_ask._connect(db_path)
     row = con.execute("SELECT value FROM meta WHERE key = 'scilog_selection'").fetchone()
     con.close()
-    return json.loads(row[0]) if row else None
+    if not row:
+        return None
+    try:
+        sel = json.loads(row[0])
+    except ValueError:
+        return None
+    if not isinstance(sel, dict) or ("pgroup" in sel and not valid_pgroup(sel["pgroup"])):
+        return None
+    return sel

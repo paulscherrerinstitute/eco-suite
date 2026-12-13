@@ -2121,7 +2121,13 @@ def ei_magic(line, cell=None):
         return None
     if opt == "--scilog":
         # one pgroup's logbooks, as whoever reads SciLog here
-        _scilog_magic(asst, "--scilog-index", _scilog_default(asst, rest))
+        from eco import logs_scilog as ls
+
+        if rest and not ls.valid_pgroup(rest):
+            print(f"eco.ei: `%ei --scilog [pgroup]` takes a pgroup like p23618, not {rest!r}; "
+                  "a question goes without the option")
+            return None
+        _scilog_magic(asst, "--scilog-index", _scilog_default(asst, rest.strip()))
         return None
     if opt == "--elog":
         r = asst._refresh_elog(print, rebuild="--rebuild" in rest)
