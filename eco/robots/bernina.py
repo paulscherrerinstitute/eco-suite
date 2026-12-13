@@ -172,7 +172,7 @@ class BerninaRobot(StaeubliRobot):
         self._tool_persistent = self._value("tool_persistent", "t_JF01T03_ver")
         self._frame_persistent = self._value("frame_persistent", "f_4mRad")
 
-        self.override_remote_safety = bool(override_remote_safety)
+        self._override_remote_safety = bool(override_remote_safety)
         self.last_remote_motion = "None"
         self.spherical_pos = {}
         self.cartesian_destination = None
@@ -387,10 +387,37 @@ class BerninaRobot(StaeubliRobot):
 
     # ------------------------------------------------------ remote safety
 
+    @property
+    def override_remote_safety(self) -> bool:
+        """True while the recorded-trajectory whitelist is disabled.
+
+        Read-only: switching it on needs the override password and goes
+        through the server's POST /api/override_remote_safety (in eco:
+        rob.set_override_remote_safety(True)). The /eval interface cannot
+        reach the private setter (eco.bernina_robot_server.commands).
+        """
+        return self._override_remote_safety
+
     def set_override_remote_safety(self, value):
-        """Disable the recorded-trajectory whitelist. Operator decision."""
-        self.override_remote_safety = bool(value)
-        if self.override_remote_safety:
+        """Switch the whitelist override off. Switching it on is refused
+        here: it needs the password (see override_remote_safety)."""
+        if value:
+            raise PermissionError(
+                "Switching the remote safety override on needs the password: "
+                "in eco, use rob.set_override_remote_safety(True).")
+        return self._set_override_remote_safety(False)
+
+    def _set_override_remote_safety(self, value):
+        """Disable (True) or re-enable (False) the recorded-trajectory
+        whitelist. Not reachable from /eval; the server calls it after
+        checking the password."""
+        was = self._override_remote_safety
+        self._override_remote_safety = bool(value)
+        if was and not self._override_remote_safety:
+            logger.warning("remote motion safety whitelist re-enabled for %s",
+                           self.name)
+            self.emit("motion", "Remote motion safety check is active again.")
+        if self._override_remote_safety:
             logger.warning("remote motion safety whitelist DISABLED for %s",
                            self.name)
             self.emit("motion",

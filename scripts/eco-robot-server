@@ -53,6 +53,11 @@ usage: $(basename "$0") <command> [options]
   install-user-service [--force]
                          write ~/.config/systemd/user/$UNIT_NAME.service
                          (ExecStart: this script's 'start')
+  set-override-password [status]
+                         set (or show whether there is) the password that
+                         switches the remote safety override on; stores
+                         only a hash, in the config's override_password_file
+                         (default ~/.eco/robot_override_password.json, 0600)
   config                 print the resolved configuration
 
 Environment (current values):
@@ -294,6 +299,15 @@ Stop any hand-started server first (one instance only), then:
 EOF
 }
 
+cmd_set_override_password() {
+    check_prereqs
+    local file
+    file="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("override_password_file") or "")' "$CONFIG")"
+    local sub="${1:-set}"
+    PYTHONPATH="$CHECKOUT${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" -m eco.bernina_robot_server.override_password \
+        "$sub" ${file:+--file "$file"}
+}
+
 case "${1:-}" in
     start)   shift; cmd_start "$@" ;;
     stop)    cmd_stop ;;
@@ -308,6 +322,7 @@ case "${1:-}" in
     status)  cmd_status ;;
     logs)    shift; [ "${1:-}" = "-f" ] && tail -f "$LOG" || tail -n 100 "$LOG" ;;
     install-user-service) shift; cmd_install_user_service "$@" ;;
+    set-override-password) shift; cmd_set_override_password "$@" ;;
     config)  usage ;;
     ""|-h|--help|help) usage ;;
     *)       usage; exit 2 ;;

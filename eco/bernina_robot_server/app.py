@@ -44,7 +44,10 @@ logger = logging.getLogger(__name__)
 
 #: 1.1.0: detector rotations rx_det/ry_det/rz_det, refused remote motions are
 #: reported as failures, incomplete recordings are not stored.
-VERSION = "1.1.0"
+#: 1.2.0: the remote safety override is switched on only with its password
+#: (POST /api/override_remote_safety); /eval refuses private attributes and
+#: attribute/item assignment.
+VERSION = "1.2.0"
 
 #: Robot events forwarded verbatim to SSE clients. "robot_state" is included;
 #: "state" is reserved for the *server* state, which is what eco's client
@@ -112,6 +115,9 @@ class RobotServerApp:
 
     def __init__(self, config: RobotServerConfig):
         self.config = config
+        from .override_password import OverrideGuard
+
+        self.override_guard = OverrideGuard(config.override_password_file)
         self.version = VERSION
         self.started = time.time()
         self.events = EventBus(replayed=REPLAYED_EVENTS)

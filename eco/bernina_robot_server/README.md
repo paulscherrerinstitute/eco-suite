@@ -249,8 +249,14 @@ reply would otherwise be handed to the *next* call.
   interlock: in `remote` mode only motions bracketed by a hand-recorded
   trajectory execute. Refusals are broadcast as a `motion` event telling the
   operator to run `rob.record_motion(...)` first.
-* **`--override-remote-safety` / `robot.set_override_remote_safety(True)`**
-  disables it. Logged loudly, and visible in the status payload.
+* **The override** disables it: `--override-remote-safety` at start, or at
+  run time `POST /api/override_remote_safety` with the override password
+  (eco: `rob.set_override_remote_safety(True)`; set the password with
+  `eco-robot-server set-override-password`). Only a scrypt hash is stored,
+  outside repo and shared config. `/eval` cannot switch it on: the flag is
+  read-only and statements touching private attributes or assigning to
+  attributes/items are refused (`commands.check_statement`). Logged loudly,
+  and visible in the status payload.
 * **Manual-mode jogging** — the moment the operator switches the pendant to a
   jog mode, every queued motion is discarded and a `reset_motion` event is
   emitted.

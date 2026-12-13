@@ -142,10 +142,33 @@ cartesian coordinates and converted back.
 
 ## Overriding the check
 
-`rob.config.override_remote_safety(True)`, or starting the server with
-`--override-remote-safety`, turns the check off: every remote motion is then
-allowed. This is the operator's decision, for example while corridors for a
-new geometry are being recorded. The server logs and broadcasts the change.
+`rob.set_override_remote_safety(True)` turns the check off: every remote
+motion is then allowed. This is the operator's decision, for example while
+corridors for a new geometry are being recorded. The server logs and
+broadcasts the change. `rob.set_override_remote_safety(False)` (or
+`rob.config.override_remote_safety(False)`) turns the check on again.
+
+Switching the override **on** needs a password (robot server 1.2.0 and
+later). `rob.set_override_remote_safety(True)` asks for it without echoing it,
+and sends it only in the body of `POST /api/override_remote_safety`. The
+server compares it with a salted scrypt hash, by default in
+`~/.eco/robot_override_password.json` of the server's account (mode 0600,
+setting `override_password_file`), so neither the repository nor the shared
+configuration contains the password. After five wrong attempts in ten
+minutes, switching on is refused for ten minutes. Without a hash file the
+override cannot be switched on remotely at all. To set or change the
+password, on the server host as the server's account:
+
+```bash
+eco-robot-server set-override-password          # asks twice
+eco-robot-server set-override-password status   # is one set?
+```
+
+The robot's override flag is read-only, and `/eval` refuses private
+attributes and attribute or item assignments, so an eval statement cannot
+switch it on behind the password check. Starting the server with
+`--override-remote-safety` still starts it with the check off: that needs
+the server's account on the server host anyway.
 
 ## The detector rotations `rx_det`, `ry_det`, `rz_det`
 

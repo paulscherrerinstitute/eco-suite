@@ -363,6 +363,42 @@ class StaeubliTx200(Assembly):
         d.update(self._info_fields_server)
         return d
 
+    def set_override_remote_safety(self, value, password=None):
+        """Switch the remote safety override on (True) or off (False).
+
+        On, every remote motion is allowed regardless of the recorded
+        corridors. Switching it on needs the override password, asked for
+        here (not echoed, not stored, not in the session history); off needs
+        none. Against a server older than the password (1.1.0) this falls
+        back to the plain call, as before.
+        """
+        value = bool(value)
+        if value and password is None:
+            import getpass
+            password = getpass.getpass("Robot override password: ")
+        response = requests.post(
+            self.pc.url + "api/override_remote_safety",
+            json={"value": value, **({"password": password} if value else {})},
+            timeout=30,
+        )
+        if response.status_code == 404:
+            # Older server without the endpoint: no password there.
+            self._set_eval_cmd(f"robot.set_override_remote_safety({value})",
+                               stopper=self.stop)
+            return value
+        try:
+            result = response.json()
+        except ValueError:
+            response.raise_for_status()
+            raise
+        if response.status_code != 200:
+            raise RobotError(result.get("exception", response.text))
+        state = result["override_remote_safety"]
+        print("Remote safety override is "
+              + ("ON: every remote motion is allowed." if state else
+                 "off: remote motions need a recorded corridor."))
+        return state
+
     def _set_config(self, fields):
         changed_item = [[k, v] for k, v in fields.items() if v != self._cache[k]]
         if len(changed_item) > 1:
@@ -370,6 +406,15 @@ class StaeubliTx200(Assembly):
         elif len(changed_item) == 0:
             return
         k, v = changed_item[0]
+        if k == "override_remote_safety":
+            if v:
+                # Needs the password, asked for in the calling thread --
+                # this runs in a Changer thread.
+                raise RobotError(
+                    "Switching the override on needs the password: "
+                    "rob.set_override_remote_safety(True)")
+            self.set_override_remote_safety(False)
+            return
         method = self._config_fields[k]
         if type(v) != str:
             v = str(v)
@@ -1034,6 +1079,7 @@ class StaeubliTx200(Assembly):
     # robot_state changes (Ready/Busy/Paused) are never printed.
     EVENTS_ALWAYS_SHOWN = (
         "OVERRIDDEN",                    # remote safety switched off
+        "safety check is active again",  # ... and on again
         "Working mode changed",          # keyswitch
         "Pendant switched to",           # pendant jog: queue discarded
         "Manual mode change",

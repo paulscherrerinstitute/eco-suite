@@ -208,9 +208,12 @@ That is deliberately weaker than "the whole path is recorded": the controller
 interpolates between the two poses itself, and a recording that brackets both
 ends is the practical evidence the operator has driven that corridor.
 
-`robot.set_override_remote_safety(True)` disables it entirely. That is an
+`robot._set_override_remote_safety(True)` disables it entirely. That is an
 operator decision, it is logged loudly, and it is broadcast in the status
-payload.
+payload. The public `set_override_remote_safety` only switches it *off*:
+over the server, switching it on needs the override password
+(`POST /api/override_remote_safety`, see
+`eco/bernina_robot_server/override_password.py`).
 
 > In production today there is exactly **one** recorded trajectory (a
 > cartesian one). Remote motion is therefore almost entirely locked down, and

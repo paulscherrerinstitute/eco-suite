@@ -49,8 +49,9 @@ SAFE_BUILTINS = {
     for name in (
         "abs", "all", "any", "bool", "callable", "dict", "divmod",
         "enumerate", "filter",
-        "float", "format", "frozenset", "getattr", "hasattr", "hash", "int",
-        "isinstance", "issubclass", "iter", "len", "list", "map", "max", "min",
+        "float", "format", "frozenset", "hash", "int",
+        "hasattr", "isinstance", "issubclass", "iter", "len", "list", "map",
+        "max", "min",
         "next", "print", "range", "repr", "reversed", "round", "set", "slice",
         "sorted", "str", "sum", "tuple", "type", "zip",
         "True", "False", "None", "Exception", "ValueError", "TypeError",
@@ -58,6 +59,47 @@ SAFE_BUILTINS = {
     if (name in __builtins__ if isinstance(__builtins__, dict)
         else hasattr(__builtins__, name))
 }
+
+class StatementRefused(Exception):
+    """An /eval statement that could change the server's state behind its
+    methods (and so behind their checks, such as the override password)."""
+
+
+def check_statement(statement):
+    """Refuse what no client needs and what would bypass the robot's own
+    methods: access to ``_private``/``__dunder__`` attributes, assigning to
+    or deleting an attribute or item, and string-based attribute access
+    (``getattr`` is not offered). eco's clients send only calls and
+    expressions (``robot.general_motion(...)``, ``gamma.moveAsync(20.0)``).
+
+    Not a sandbox -- /eval stays remote code execution against the robot's
+    public methods -- but it keeps state such as the override flag behind
+    the methods that check it.
+    """
+    import ast
+
+    try:
+        tree = ast.parse(statement, mode="exec")
+    except SyntaxError:
+        return  # compile() reports it as before
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            raise StatementRefused(
+                f"access to '{node.attr}' is not allowed over /eval")
+        targets = ()
+        if isinstance(node, (ast.Assign, ast.Delete)):
+            targets = node.targets
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets = (node.target,)
+        for target in targets:
+            for sub in ast.walk(target):
+                if isinstance(sub, (ast.Attribute, ast.Subscript)):
+                    raise StatementRefused(
+                        "assigning to attributes or items is not allowed over "
+                        "/eval; use the robot's methods")
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            raise StatementRefused(f"'{node.id}' is not allowed over /eval")
+
 
 STATUS_RUNNING = "running"
 STATUS_COMPLETED = "completed"
@@ -190,6 +232,7 @@ class CommandExecutor:
 
     def evaluate(self, statement):
         """Evaluate as an expression, falling back to exec for statements."""
+        check_statement(statement)
         globals_ = {"__builtins__": SAFE_BUILTINS}
         try:
             compiled = compile(statement, "<eval>", "eval")

@@ -291,3 +291,44 @@ def test_show_all_events_restores_old_behaviour(capsys):
     c._on_event("robot_state", {"state": "Busy"})
     out = capsys.readouterr().out
     assert "Finished" in out and "robot_state" in out
+
+
+def _override_client(status, body):
+    from types import MethodType, SimpleNamespace as NS
+    from eco.endstations.bernina_robots import StaeubliTx200
+    sent = {"posts": [], "evals": []}
+    c = NS(pc=NS(url="http://robot:8080/"), stop=None,
+           _set_eval_cmd=lambda cmd, **kw: sent["evals"].append(cmd))
+    c.set_override_remote_safety = MethodType(StaeubliTx200.set_override_remote_safety, c)
+
+    def post(url, json=None, timeout=None):
+        sent["posts"].append((url, json))
+        return NS(status_code=status, json=lambda: body, text=str(body),
+                  raise_for_status=lambda: None)
+    return c, sent, post
+
+
+def test_override_on_asks_for_password_and_posts_it(monkeypatch):
+    c, sent, post = _override_client(200, {"override_remote_safety": True})
+    monkeypatch.setattr(robots.requests, "post", post)
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "secret passphrase")
+    assert c.set_override_remote_safety(True) is True
+    assert sent["posts"] == [("http://robot:8080/api/override_remote_safety",
+                              {"value": True, "password": "secret passphrase"})]
+    assert sent["evals"] == []
+
+
+def test_override_wrong_password_raises(monkeypatch):
+    c, sent, post = _override_client(403, {"exception": "Wrong password."})
+    monkeypatch.setattr(robots.requests, "post", post)
+    with pytest.raises(robots.RobotError, match="Wrong password"):
+        c.set_override_remote_safety(True, password="x" * 12)
+
+
+def test_override_off_sends_no_password_and_old_server_falls_back(monkeypatch):
+    c, sent, post = _override_client(404, {})
+    monkeypatch.setattr(robots.requests, "post", post)
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": pytest.fail("asked"))
+    c.set_override_remote_safety(False)
+    assert sent["posts"][0][1] == {"value": False}
+    assert sent["evals"] == ["robot.set_override_remote_safety(False)"]

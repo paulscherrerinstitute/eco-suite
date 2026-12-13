@@ -628,8 +628,18 @@ class TestRemoteSafety:
 
     def test_override_permits_everything(self, robot):
         robot.working_mode = "remote"
-        robot.set_override_remote_safety(True)
+        robot._set_override_remote_safety(True)
         assert robot.move_spherical(r=2600, gamma=61, delta=11) is not False
+
+    def test_override_cannot_be_switched_on_by_the_public_method(self, robot):
+        with pytest.raises(PermissionError, match="password"):
+            robot.set_override_remote_safety(True)
+        assert robot.override_remote_safety is False
+        with pytest.raises(AttributeError):
+            robot.override_remote_safety = True
+        robot._set_override_remote_safety(True)
+        robot.set_override_remote_safety(False)
+        assert robot.override_remote_safety is False
 
     def test_recording_then_replaying_is_allowed(self, robot):
         robot.working_mode = "manual"

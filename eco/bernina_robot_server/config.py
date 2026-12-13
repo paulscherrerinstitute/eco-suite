@@ -63,6 +63,12 @@ class RobotServerConfig:
     #: Start with the recorded-trajectory whitelist disabled. Operator choice,
     #: normally False -- see BerninaRobot.remote_allowed.
     override_remote_safety: bool = False
+    #: Hash file of the password that switches the override on over HTTP
+    #: (POST /api/override_remote_safety). None:
+    #: ~/.eco/robot_override_password.json of the server's account. Without
+    #: the file the override cannot be switched on remotely at all. See
+    #: eco.bernina_robot_server.override_password.
+    override_password_file: str | None = None
     #: Enable motor groups at startup, as RobotBernina.setup() did.
     setup_on_start: bool = True
     #: Seconds a finished command's result is retained for /result/<id>.

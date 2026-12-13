@@ -41,6 +41,8 @@ The contract, in the order a client uses it
 
 Endpoints beyond the pshell surface live under ``/api/`` and are the ones to
 prefer for anything new -- they return structured JSON and need no eval.
+``POST /api/override_remote_safety`` is the only way to switch the remote
+safety override on (with its password, see override_password).
 """
 
 from __future__ import annotations
@@ -274,6 +276,29 @@ def create_app(server_app):
     def api_stop():
         result = server_app.stop_all("stop requested over /api/stop")
         return jsonify(result), (200 if result["stopped"] else 500)
+
+    @app.post("/api/override_remote_safety")
+    def api_override_remote_safety():
+        """``{"value": true, "password": "..."}`` switches the remote safety
+        override on; ``{"value": false}`` off (no password needed). The
+        password is checked against a hash (see override_password) and never
+        logged, stored or echoed."""
+        payload = request.get_json(force=True, silent=True) or {}
+        value = bool(payload.get("value"))
+        who = request.remote_addr or "?"
+        current = server_app.robot
+        if value:
+            try:
+                server_app.override_guard.check(payload.get("password"), who=who)
+            except PermissionError as exc:
+                return jsonify({"exception": str(exc)}), 403
+            logger.warning("remote safety override switched ON from %s", who)
+            current._set_override_remote_safety(True)
+        else:
+            if current.override_remote_safety:
+                logger.warning("remote safety override switched OFF from %s", who)
+            current._set_override_remote_safety(False)
+        return jsonify({"override_remote_safety": current.override_remote_safety})
 
     @app.get("/api/subscribers")
     def api_subscribers():
