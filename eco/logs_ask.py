@@ -132,7 +132,7 @@ _STATUS_ORDER = {"ok": 0, "warning": 1, "error": 2}
 
 @dataclass
 class Hit:
-    kind: str  # "command" | "doc" | "api" | "example" | "scilog" | "elog" | "note" | "note_command"
+    kind: str  # "command" | "doc" | "api" | "example" | "scilog" | "elog" | "note" | "note_command" | "howto"
     text: str  # the command, or the text chunk
     context: str  # command: what came back; doc: "file > heading"; scilog/note: author/file
     status: str  # "ok" | "warning" | "error" (commands); "ok" otherwise
@@ -141,6 +141,8 @@ class Hit:
     source: str  # session label, doc path, "scilog <pgroup>", note file
     score: float
     path: str = ""  # the file it came from, scilog:<logbook id>:<post id> or elog:<logbook>:<entry id>
+    #: howto: when the section was first written (t: when it last changed)
+    t0: float = 0.0
 
     @property
     def ok(self):
@@ -160,6 +162,8 @@ class Hit:
             return f"[scilog {when} {self.context}]"
         if self.kind == "elog":
             return f"[elog {when} {self.context}]"
+        if self.kind == "howto":
+            return f"[howto {self.context}, {_dates(self)}]"
         return f"[note {when} {Path(self.source).name}]"
 
     def location(self):
@@ -700,12 +704,12 @@ def _coverage(words, text, context):
     return sum(w in tokens if _exact(w) else any(t.startswith(w) for t in tokens) for w in words)
 
 
-ALL_KINDS = ("command", "doc", "api", "example", "scilog", "elog", "note", "note_command")
+ALL_KINDS = ("command", "doc", "api", "example", "scilog", "elog", "note", "note_command", "howto")
 
 
 def search(
     query, k=10, db_path=DEFAULT_DB, kinds=ALL_KINDS, only_ok=False, since=None, until=None,
-    context_prefix=None, exclude_prefix=None,
+    context_prefix=None, exclude_prefix=None, howto_indexes=(),
 ):
     """Best-matching index items for `query` (plain words, no syntax
     needed): those containing the most of its words first, then by full-
@@ -718,6 +722,15 @@ def search(
     if not q:
         return []
     kinds = tuple(kinds)
+    if "howto" in kinds and howto_indexes:
+        howtos = search_howtos(query, k=k, paths=howto_indexes, since=since, until=until)
+        rest = tuple(x for x in kinds if x != "howto")
+        if not rest:
+            return howtos
+        others = search(query, k=k, db_path=db_path, kinds=rest, only_ok=only_ok, since=since, until=until,
+                        context_prefix=context_prefix, exclude_prefix=exclude_prefix)
+        # one list: the others keep their order, howtos interleave by score
+        return _interleave(others, howtos, k)
     where, params = f"items MATCH ? AND kind IN ({','.join('?' * len(kinds))})", [q, *kinds]
     if context_prefix is not None:
         # substr, not LIKE: '_' in a module name is no wildcard here
@@ -759,6 +772,153 @@ def search(
         hits.append(Hit(kind, text, context, status, flags, t, source, -float(score), path or ""))
         if len(hits) >= k:
             break
+    return hits
+
+
+def _interleave(a, b, k):
+    out = []
+    while (a or b) and len(out) < k:
+        for lst in (a, b):
+            if lst and len(out) < k:
+                out.append(lst.pop(0))
+    return out
+
+
+# -- dated howto indexes ------------------------------------------------------------
+#
+# A howto index is a separate SQLite file made by some other tool (e.g. a
+# harvester of a shared document folder that compares every revision): one
+# row per section, with when it was first written and when it last changed.
+# eco only reads it. Tables used:
+#
+#   sections(id, title, heading_path, link, text, written, last_changed, authors)
+#   sections_fts(title, heading_path, text)    FTS5, rowid = sections.id
+#   blocks(section_id, ord, text, written, last_changed)   optional: dates per
+#       paragraph, shown inside a section whose paragraphs differ in age
+#
+# Dates are ISO 8601 strings. Older sections rank lower; the model is told
+# the dates and to prefer the newer of two that disagree.
+
+#: a section this many years old counts half as much as a new one
+HOWTO_HALF_AGE_YEARS = 3.0
+#: older than this (years): marked "may be outdated" for the model
+HOWTO_OLD_YEARS = 3.0
+
+
+def _iso_t(text):
+    if not text:
+        return 0.0
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _day(t):
+    return time.strftime("%Y-%m-%d", time.localtime(t)) if t else "undated"
+
+
+def _dates(hit):
+    if hit.t0 and _day(hit.t0) != _day(hit.t):
+        return f"written {_day(hit.t0)}, last changed {_day(hit.t)}"
+    return f"written {_day(hit.t)}"
+
+
+def howto_age_years(hit, now=None):
+    return max(0.0, ((now or time.time()) - hit.t) / (365.25 * 86400)) if hit.t else 99.0
+
+
+def _howto_recency(t, now):
+    age = max(0.0, (now - t) / (365.25 * 86400)) if t else 99.0
+    return 1.0 / (1.0 + age / HOWTO_HALF_AGE_YEARS)
+
+
+def _open_ro(path):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con.execute("SELECT 1 FROM sections_fts LIMIT 1")
+    return con
+
+
+def _block_dated_text(con, section_id, text):
+    """The section's text with each paragraph's date in front, when its
+    paragraphs were written or changed at different times; else `text`."""
+    try:
+        rows = con.execute(
+            "SELECT text, written, last_changed FROM blocks WHERE section_id = ? ORDER BY ord", (section_id,)
+        ).fetchall()
+    except sqlite3.Error:
+        return text
+    if not rows or len({(r[2] or r[1] or "")[:10] for r in rows}) < 2:
+        return text
+    out = []
+    for body, written, changed in rows:
+        w, c = (written or "")[:10], (changed or "")[:10]
+        out.append(f"[{w}{', changed ' + c if c and c != w else ''}] {body}")
+    return "\n\n".join(out)
+
+
+def howto_index_summary(path):
+    """One line about a howto index: sections, documents, newest change."""
+    path = Path(path)
+    if not path.is_file():
+        return f"{path}: not there (skipped)"
+    try:
+        con = _open_ro(path)
+        n, newest = con.execute("SELECT count(*), max(last_changed) FROM sections").fetchone()
+        docs = con.execute("SELECT count(DISTINCT title) FROM sections").fetchone()[0]
+        con.close()
+    except sqlite3.Error as exc:
+        return f"{path}: not readable as a howto index ({exc})"
+    return f"{path}: {n} sections from {docs} documents, newest change {(newest or '')[:10] or 'unknown'}"
+
+
+def search_howtos(query, k=10, paths=(), since=None, until=None, now=None):
+    """Best sections of the dated howto indexes at `paths` for `query`: most
+    query words first, newer sections ahead of older ones that match as well.
+    Missing or unreadable files are skipped."""
+    q = _fts_query(query)
+    if not q:
+        return []
+    now = now or time.time()
+    words = _query_words(query)
+    found = []
+    for path in paths:
+        path = Path(path).expanduser()
+        if not path.is_file():
+            continue
+        try:
+            con = _open_ro(path)
+            rows = con.execute(
+                "SELECT s.id, s.title, s.heading_path, s.link, s.text, s.written, s.last_changed, s.authors,"
+                " bm25(sections_fts) FROM sections_fts JOIN sections s ON s.id = sections_fts.rowid"
+                " WHERE sections_fts MATCH ? ORDER BY bm25(sections_fts) LIMIT ?",
+                (q, max(k * 10, 100)),
+            ).fetchall()
+        except sqlite3.Error:
+            continue
+        for sid, title, heading, link, text, written, changed, authors, score in rows:
+            t, t0 = _iso_t(changed), _iso_t(written)
+            if (since is not None and t < since) or (until is not None and t0 > until):
+                continue
+            context = f"{title} > {heading}" if heading else title
+            cov = _coverage(words, text, context)
+            found.append((-(cov + _howto_recency(t, now)), score, con, sid, Hit(
+                "howto", text, context, "ok", authors or "", t, str(path), -float(score), link or "", t0)))
+    found.sort(key=lambda f: (f[0], f[1]))
+    hits, seen = [], set()
+    for _r, _s, con, sid, hit in found:
+        key = " ".join(hit.text.split())
+        if key in seen:  # the same text copied into two documents: the better-ranked one
+            continue
+        seen.add(key)
+        hit.text = _block_dated_text(con, sid, hit.text)
+        hits.append(hit)
+        if len(hits) >= k:
+            break
+    for con in {f[2] for f in found}:
+        con.close()
     return hits
 
 
@@ -809,6 +969,8 @@ def item_location(hit):
     """An elog entry's address, a SciLog logbook's address, "file:line",
     "file", or "". SciLog has no address for a single post, so a post
     links to its logbook (the citation gives date and author)."""
+    if hit.kind == "howto":
+        return hit.path  # the document's address, at the section's heading when known
     if hit.kind == "elog":
         logbook, mid = elog_ids(hit.path)
         return f"{ELOG_WEB}/{logbook.replace(' ', '+')}/{mid}" if logbook else ""

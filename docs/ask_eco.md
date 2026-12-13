@@ -139,6 +139,7 @@ directories). `ECO_NO_HYPERLINKS=1` prints plain text.
 | SciLog | Bernina's logbooks by default, or those chosen with `%ei --scilog-index ...`, as far as the account can read them. |
 | Machine elog | SwissFEL commissioning and SwissFEL Diagnostics on elog-gfa.psi.ch: operation, shift handovers, problems. |
 | Notes | After `%ei --notes PATH` or `%ei --scan ...` has indexed them. |
+| Howtos | Operating procedures from a shared document folder, each section with the date it was written and last changed, from a separate dated index (below). Off with `%ei --howtos off`. |
 
 The search index lives in `~/.eco/history_index.sqlite`. Once it exists, a
 background thread of the session updates it every five minutes, so a
@@ -158,6 +159,64 @@ directory in `/tmp` if that is on a share too. The database cannot be used
 reliably on such a share: it fails with "unable to open database file". An
 index already on the share is copied over the first time. `$ECO_INDEX_DIR`
 sets the directory explicitly.
+
+## Dated howtos
+
+Procedures for the hardware (how to restart a server, fill a dewar, take a
+pedestal) often live in shared documents rather than in eco's docs, and
+many of them were written years ago. `%ei` can read such documents from a
+**dated howto index**: a separate SQLite file with one row per section,
+made by another tool that went through the documents' revision history.
+Each section carries the date it was first written and the date it last
+changed; a paragraph inside it can carry its own dates.
+
+What changes in the answers:
+
+- **Newer comes first.** A section that matches as well as another but is
+  older ranks lower (a section three years old counts half as much as a
+  new one). Text copied unchanged into two documents shows up once.
+- **The dates are shown.** The citation reads
+  `[howto Document > Section, written 2019-02-25, last changed 2024-11-04]`,
+  and `%ei --open N` opens the document at that section. Paragraphs of a
+  section that were written at different times are prefixed with their
+  own dates, so an edit from last month stands out in a section from 2019.
+- **The model weighs them.** It is told to follow the newer of two howtos
+  that disagree and mention the older one, to say the date of every howto
+  it uses, and to call a howto older than three years "may be outdated".
+  For code, eco's docs and API still win over a howto.
+
+Switch it with `%ei --howtos on` / `%ei --howtos off`; that is saved in
+`~/.eco/ei.json`. `%ei --howtos` alone lists the indexes and what is in
+them. The files are set in `~/.eco/ei.json`:
+
+```json
+"howtos": {"enabled": true, "indexes": ["~/.eco/howto/howto_index.sqlite"]}
+```
+
+Files that are not there are skipped, so the default costs nothing where
+no index exists. `"hits": {"howto": 4}` sets how many sections go to the
+model.
+
+### The index format
+
+Any tool can write the index; `%ei` only reads it. Dates are ISO 8601
+strings. Required:
+
+| Table | Columns |
+|---|---|
+| `sections` | `id` (integer key), `title` (the document), `heading_path` (`"Part > Section"`), `link` (the document's address, at the heading if possible), `text`, `written`, `last_changed`, `authors` |
+| `sections_fts` | FTS5 table with `title`, `heading_path`, `text`; `rowid` = `sections.id` |
+
+Optional, for dates inside a section: `blocks(section_id, ord, text,
+written, last_changed)`, one row per paragraph, list item or table row, in
+order. Other tables and columns are ignored.
+
+One way to fill it from a shared Google Drive folder: export every
+revision of every document, compare each with the one before block by
+block, and give each block the date it first appeared and the dates of the
+revisions that changed it. Dates are only as fine as the saved revisions,
+and a document that was split off from another one starts its own history
+at the split unless its text is found in the older document.
 
 ## Analysis questions: escape
 
@@ -659,6 +718,7 @@ indexes a notes folder.
 | `%ei --webcam` | Add notes from webcam pictures (needs the model). |
 | `%ei --key` | Look for the API key again, after adding one. |
 | `%ei --models` | Models the server offers. |
+| `%ei --howtos [on \| off]` | List the dated howto indexes, or switch them on or off (saved). |
 | `%ei --config` | Print the settings, `~/.eco/ei.json` merged with the defaults. |
 | `%ei -h`, `--help` | The full list, with examples. |
 | `%ei` | Model, where the API key came from, and the options. |

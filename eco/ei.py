@@ -9,6 +9,9 @@ about past beamtimes, through a language model:
     marked ok / warning / failed by what followed it,
   - SciLog posts and personal notes, once indexed (`%ei --scilog`,
     `%ei --notes PATH`),
+  - dated howto indexes made by another tool (config "howtos",
+    `%ei --howtos on|off`): procedures with the date each section was
+    written and last changed; newer ones rank first,
   - the machine's elog (elog-gfa.psi.ch: SwissFEL commissioning and
     Diagnostics by default, config "elog_logbooks"), so a question like
     "what happened to the machine since yesterday?" gets that span's
@@ -71,6 +74,7 @@ excerpts, are sent to that endpoint -- nothing else leaves the machine.
                     with a warning, so it does not copy them.
     %ei --examples PATH   index notebooks (code cells) as usage examples
     %ei --index | --rebuild | --scilog [pgroup] | --notes PATH | --models | --config
+    %ei --howtos [on | off]              the dated howto indexes: list, switch (saved)
     %ei --elog [--rebuild]   update the elog entries now (or all again)
 
 Every answer ends with the sources it cites, numbered, each with where to
@@ -156,7 +160,12 @@ DEFAULT_CONFIG = {
     "timeout": 180,
     # how many search hits of each kind go to the model
     # (recent: logbook entries of the time span a question names)
-    "hits": {"command": 6, "note": 5, "elog": 3, "doc": 8, "api": 8, "example": 3, "recent": 25},
+    "hits": {"command": 6, "note": 5, "elog": 3, "doc": 8, "api": 8, "example": 3, "howto": 4, "recent": 25},
+    # dated howto indexes (SQLite, one row per section with when it was
+    # written and last changed -- see logs_ask "dated howto indexes"),
+    # made by some other tool from a shared document folder; missing files
+    # are skipped. `%ei --howtos on|off` switches them (and saves that here).
+    "howtos": {"enabled": True, "indexes": ["~/.eco/howto/howto_index.sqlite"]},
     # what is indexed besides eco itself. packages: their API, found
     # without importing them. repos: checkouts of those packages, the
     # first existing one is used; its docs/*.md and examples/**/*.ipynb
@@ -235,6 +244,11 @@ logbook posts and notes (what people did once). Where they show different \
 ways to do the same thing, follow the more binding one: it is the \
 maintainers' convention. Use commands, posts and notes for case-specific \
 detail (values, device names, pitfalls), not to choose the main method.
+- [howto ...] items are operating procedures from shared documents, each \
+with the date it was written and last changed (paragraphs may carry their \
+own dates). Where two disagree, follow the newer one and mention the older. \
+Always say the date of a howto you use; call one marked "may be outdated" \
+so. For code, the docs and the API above still win over a howto.
 - An item marked "legacy" shows an old way: do not propose it. If the user \
 asks about it, say it is legacy and show the replacement it names.
 - Logbook posts and old commands may show code from older versions. Use only \
@@ -303,6 +317,23 @@ def load_packs(dirs=None):
 #: values ~/.eco/ei.json got as defaults when it was written; they follow
 #: the current default instead of pinning the old one
 FORMER_DEFAULTS = {"wait_animations": (0.25,)}
+
+
+def _save_config_value(key, value, path=None):
+    """Set `key` in ~/.eco/ei.json (a dict value is merged into the one there)."""
+    path = Path(path or CONFIG_PATH)
+    try:
+        user = json.loads(path.read_text()) if path.exists() else {}
+    except ValueError:
+        print(f"eco.ei: {path} is not valid JSON, not saved")
+        return False
+    if isinstance(value, dict) and isinstance(user.get(key), dict):
+        user[key].update(value)
+    else:
+        user[key] = value
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(user, indent=2) + "\n")
+    return True
 
 
 def load_config(path=None):
@@ -1067,6 +1098,35 @@ class Assistant:
         self._elog_failed = False
         return r
 
+    def howto_indexes(self):
+        """The dated howto index files that are searched: [] when switched off."""
+        h = self.config.get("howtos") or {}
+        if not h.get("enabled", True):
+            return []
+        return [str(Path(p).expanduser()) for p in h.get("indexes", []) if Path(p).expanduser().is_file()]
+
+    def search(self, query, k=10, kinds=logs_ask.ALL_KINDS, **kw):
+        """logs_ask.search over this assistant's index and its howto indexes."""
+        return logs_ask.search(query, k=k, db_path=self.db_path, kinds=kinds,
+                               howto_indexes=self.howto_indexes(), **kw)
+
+    def set_howtos(self, enabled, save=True):
+        """Switch the howto indexes on or off, for this session and (save)
+        in ~/.eco/ei.json."""
+        self.config.setdefault("howtos", {})["enabled"] = bool(enabled)
+        if save:
+            _save_config_value("howtos", {"enabled": bool(enabled)})
+
+    def howtos_report(self):
+        h = self.config.get("howtos") or {}
+        lines = [f"eco.ei: howto indexes are {'on' if h.get('enabled', True) else 'off'}"
+                 " (`%ei --howtos on|off`, saved in ~/.eco/ei.json)"]
+        for p in h.get("indexes", []):
+            lines.append("  " + logs_ask.howto_index_summary(Path(p).expanduser()))
+        if not h.get("indexes"):
+            lines.append('  none configured: "howtos": {"indexes": [...]} in ~/.eco/ei.json')
+        return "\n".join(lines)
+
     def retrieve(self, question, follow_up=True):
         """Best hits per kind, for the question plus (for a follow-up) the
         previous question, plus namespace names its words point to."""
@@ -1099,6 +1159,7 @@ class Assistant:
                 # docs first: the documented way is what the model reads
                 # first; commands and logbook posts add case-specific detail
                 (("doc",), quota.get("doc", 8), None, None),
+                (("howto",), quota.get("howto", 4), None, None),
                 (("command",), quota.get("command", 6), None, None),
                 (("scilog", "note", "note_command"), quota.get("note", 5), None, None),
                 (("elog",), quota.get("elog", 3), None, None),
@@ -1113,10 +1174,10 @@ class Assistant:
                     found = logs_ask.search(cls, k=10, db_path=self.db_path, kinds=("api",), context_prefix="eco.")
                     hits += [h for h in found if h.context.endswith("." + cls) and h not in hits][:1]
         for kinds, k, prefix, exclude in groups:
+            if kinds == ("howto",) and not self.howto_indexes():
+                continue
             if k:
-                found = logs_ask.search(
-                    query, k=k, db_path=self.db_path, kinds=kinds, context_prefix=prefix, exclude_prefix=exclude
-                )
+                found = self.search(query, k=k, kinds=kinds, context_prefix=prefix, exclude_prefix=exclude)
                 if kinds == ("command",):
                     found.sort(key=lambda h: logs_ask._STATUS_ORDER[h.status])
                 hits += [h for h in found if h not in hits]
@@ -1211,6 +1272,10 @@ class Assistant:
             return f"{h.cite()}{mark} {h.text[:1500 if 'components: ' in h.text else 700]}"
         if h.kind == "example":
             return f"{h.cite()}\n```python\n{h.text[:1200]}\n```"
+        if h.kind == "howto":
+            old = logs_ask.howto_age_years(h) > logs_ask.HOWTO_OLD_YEARS
+            by = f"; by {h.flags}" if h.flags else ""
+            return (f"{h.cite()} (howto{by}{'; may be outdated' if old else ''})\n{h.text[:1500]}")
         if h.kind == "doc":
             return f"{h.cite()} (documentation{mark.strip(' ()') and ', ' + mark.strip(' ()')})\n{h.text[:1200]}{self.outdated(h)}"
         return f"{h.cite()}\n{h.text[:1200]}{self.outdated(h)}"
@@ -2019,6 +2084,15 @@ def ei_magic(line, cell=None):
         return None
     if opt == "--config":
         print(f"{CONFIG_PATH}:\n{json.dumps(asst.config, indent=2)}")
+        return None
+    if opt == "--howtos":
+        arg = rest.strip().lower()
+        if arg in ("on", "off"):
+            asst.set_howtos(arg == "on")
+        elif arg:
+            print("eco.ei: `%ei --howtos [on | off]`")
+            return None
+        print(asst.howtos_report())
         return None
     if opt == "--index":
         asst.refresh_index(force=True)

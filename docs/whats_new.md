@@ -94,6 +94,13 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
 
 ## December 2026
 
+- **`%ei` reads dated howtos.** Procedures from shared documents, from a
+  separate index in which every section carries the date it was written
+  and last changed (paragraphs their own dates). Newer sections rank
+  first, every citation shows the dates, and the model follows the newer
+  of two that disagree and calls old ones "may be outdated". Switch with
+  `%ei --howtos on|off`; nothing changes where no index file exists.
+  {doc}`ask_eco` (Dated howtos) describes the file, for anyone producing one.
 - **Docs and docstrings can tell `%ei` which way is the right one.** One
   line marks a doc section or a docstring: `ei: preferred` ranks it first
   and tells the model it is the maintainers' way, `ei: legacy -- use X`

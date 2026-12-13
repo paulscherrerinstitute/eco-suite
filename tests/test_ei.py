@@ -233,6 +233,7 @@ def _config():
     cfg["elog_logbooks"] = None
     cfg["check_code"] = False  # tests/test_ei_check.py
     cfg["storage"] = False  # no network: tests/test_ei_tools.py
+    cfg["howtos"] = {"enabled": False, "indexes": []}  # not this machine's index: tests/test_ei_howtos.py
     return cfg
 
 

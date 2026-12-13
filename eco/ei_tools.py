@@ -38,6 +38,7 @@ _WHERE = {
     "commands": ("command", "note_command"),
     "logbooks": ("scilog", "elog", "note"),
     "examples": ("example",),
+    "howtos": ("howto",),
 }
 
 TOOLS = [
@@ -109,7 +110,7 @@ class Toolbox:
 
     def tool_search(self, query, where="all"):
         kinds = _WHERE.get(where, logs_ask.ALL_KINDS)
-        hits = logs_ask.search(query, k=8, db_path=self.asst.db_path, kinds=kinds)
+        hits = self.asst.search(query, k=8, kinds=kinds)
         if not hits:
             return "nothing found"
         return "\n\n".join(self.asst.context_item(h) for h in hits)
