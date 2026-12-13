@@ -27,6 +27,18 @@ class RobotError(Exception):
     pass
 
 
+#: What rob.plot_corridors()/explain_remote_move() fetch from the server.
+CORRIDOR_STATE_STATEMENT = (
+    "{'recorded': robot.remote_allowed_recorded(),"
+    " 'deltas': robot.remote_allowed_deltas(),"
+    " 'spherical': robot.get_spherical_pos(),"
+    " 'cartesian': robot.get_cartesian_pos(return_dict=True),"
+    " 'joint': robot.get_joint_pos(return_dict=True),"
+    " 'frame': robot.frame(), 'tool': robot.tool(),"
+    " 'frame_trsf': robot.frame_trsf, 'tool_trsf': robot.tool_trsf}"
+)
+
+
 def _plain_value(name, value):
     """A value as the robot server can evaluate it: plain Python, finite.
 
@@ -362,6 +374,77 @@ class StaeubliTx200(Assembly):
         d = {k: v for k, v in self._cache.items() if k in self._info_fields}
         d.update(self._info_fields_server)
         return d
+
+    # --------------------------------------------- remote-motion corridors
+    def _corridor_state(self):
+        """Recordings, tolerances and the current pose, in one server call."""
+        return self.get_eval_result(CORRIDOR_STATE_STATEMENT, timeout=20)
+
+    @staticmethod
+    def _server_axes(kwargs):
+        kwargs = dict(kwargs)
+        if "t_det" in kwargs:
+            kwargs["r"] = kwargs.pop("t_det")
+        return kwargs
+
+    def explain_remote_move(self, print_result=True, **target):
+        """Would this move be allowed in remote mode, and if not, why?
+
+        Same keywords as rob.move(); axes not given keep their current value.
+        Checks against the recorded corridors and tolerances from the server
+        with the current frame and tool, from the current position, without
+        moving anything (eco.robots.corridors.explain). Returns its result;
+        prints a short explanation, e.g. "corridor #0: start ok; target:
+        gamma off by 1.00 deg (tolerance 1 deg)".
+        """
+        from eco.robots import corridors as cor
+
+        target = self._server_axes(target)
+        kind = next((k for k, axes in cor.AXES.items()
+                     if any(a in target for a in axes)), None)
+        if kind is None:
+            raise RobotError(f"No known coordinate among {sorted(target)}")
+        state = self._corridor_state()
+        start = {k: v for k, v in state[kind].items() if v is not None}
+        goal = dict(start, **{k: float(_plain_value(k, v)) for k, v in target.items()})
+        result = cor.explain(
+            state["recorded"], state["deltas"], start, goal, kind,
+            frame_trsf=state["frame_trsf"], tool_trsf=state["tool_trsf"],
+            frame_name=state["frame"], tool_name=state["tool"])
+        if print_result:
+            print(cor.describe(result))
+        return result
+
+    def plot_corridors(self, kind="spherical", fig=None, **target):
+        """Plot the recorded remote-motion corridors of one coordinate system
+        ("spherical", "cartesian" or "joint"), with the current position and,
+        if target keywords are given (as for rob.move), the target.
+
+        spherical: 3-D view of the tool-point paths with the allowed band, a
+        sky map from the sample, a zoomed gamma/delta map and a table of
+        t_det and the detector rotations per corridor. Corridors recorded
+        with another frame or tool are dashed.
+        """
+        import matplotlib.pyplot as plt
+        from eco.robots import corridors as cor
+
+        state = self._corridor_state()
+        current = {k: v for k, v in state[kind].items() if v is not None}
+        goal = (dict(current, **{k: float(_plain_value(k, v)) for k, v in
+                                 self._server_axes(target).items()})
+                if target else None)
+        if fig is None:
+            fig = plt.figure(figsize=(15, 9) if kind == "spherical" else (10, 7))
+        cor.plot_corridors(state["recorded"], state["deltas"], kind,
+                           current=current, target=goal,
+                           frame_name=state["frame"], tool_name=state["tool"],
+                           fig=fig)
+        try:
+            fig.canvas.draw_idle()
+            plt.show(block=False)
+        except Exception:
+            pass
+        return fig
 
     def set_override_remote_safety(self, value, password=None):
         """Switch the remote safety override on (True) or off (False).

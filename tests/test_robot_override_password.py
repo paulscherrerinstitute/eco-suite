@@ -145,3 +145,25 @@ def test_password_never_appears_in_the_command_history(client, app):
                 json={"value": True, "password": PASSWORD})
     history = json.dumps(client.get("/api/commands").get_json())
     assert PASSWORD not in history
+
+
+def test_client_corridor_statement_runs_and_feeds_explain(client, app):
+    """rob.plot_corridors()/explain_remote_move() fetch with this statement."""
+    pytest.importorskip("eco.endstations.bernina_robots")
+    from eco.endstations.bernina_robots import CORRIDOR_STATE_STATEMENT
+    from eco.robots import corridors as cor
+    app.robot.link.transport.turn_keyswitch("manual")
+    app.robot.update_env()
+    assert _eval(client, "robot.record_motion(**{'gamma': 100.0})")["status"] == "completed"
+    state = _eval(client, CORRIDOR_STATE_STATEMENT)
+    assert state["status"] == "completed", state
+    s = state["return"]
+    start = s["spherical"]
+    result = cor.explain(s["recorded"], s["deltas"], start, dict(start, gamma=99.0),
+                         frame_trsf=s["frame_trsf"], tool_trsf=s["tool_trsf"],
+                         frame_name=s["frame"], tool_name=s["tool"])
+    assert result["allowed"], cor.describe(result)
+    far = cor.explain(s["recorded"], s["deltas"], start, dict(start, gamma=120.0),
+                      frame_trsf=s["frame_trsf"], tool_trsf=s["tool_trsf"],
+                      frame_name=s["frame"], tool_name=s["tool"])
+    assert not far["allowed"] and "gamma off by" in cor.describe(far)
