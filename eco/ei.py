@@ -75,6 +75,12 @@ excerpts, are sent to that endpoint -- nothing else leaves the machine.
     %ei --examples PATH   index notebooks (code cells) as usage examples
     %ei --index | --rebuild | --scilog [pgroup] | --notes PATH | --models | --config
     %ei --howtos [on | off]              the dated howto indexes: list, switch (saved)
+    %ei --mine-howtos [elog|scilog|notes|all] [--since 2023-01-01] [--pgroup p12345]
+                      [--contains WORD] [--limit 100]
+                                         find howto material in the logbooks (the model
+                                         reads the best candidates), then review it
+    %ei --mine-review [--text]           tick what is worth keeping (again: undecided ones)
+    %ei --mine-export | --mine-status    accepted ones -> a howto index %ei uses + Markdown
     %ei --elog [--rebuild]   update the elog entries now (or all again)
 
 Every answer ends with the sources it cites, numbered, each with where to
@@ -126,14 +132,15 @@ GOPASS_KEY = "ai/psi-api-key"
 
 DEFAULT_CONFIG = {
     "base_url": "https://ai.psi.ch/api",
-    "model": "Qwen3.8-27B",
+    "model": "Qwen4-35B",
     # sent with every request to that model, as they are
     "model_options": {
+        "Qwen4-35B": {"chat_template_kwargs": {"enable_thinking": False}},
         "Qwen3.8-27B": {"chat_template_kwargs": {"enable_thinking": False}},
         "openai/gpt-oss-120b": {"reasoning_effort": "low"},
     },
     # reads images (photos, scans, webcam) for indexing; must accept images
-    "vision_model": "Qwen3.8-27B",
+    "vision_model": "Qwen4-35B",
     # where scanned and captured pictures are kept (mode 700)
     "scan_dir": "~/.eco/ei_scans",
     "max_tokens": 1500,
@@ -169,7 +176,7 @@ DEFAULT_CONFIG = {
     # written and last changed -- see logs_ask "dated howto indexes"),
     # made by some other tool from a shared document folder; missing files
     # are skipped. `%ei --howtos on|off` switches them (and saves that here).
-    "howtos": {"enabled": True, "indexes": ["~/.eco/howto/howto_index.sqlite"]},
+    "howtos": {"enabled": True, "indexes": ["~/.eco/howto/howto_index.sqlite", "~/.eco/howto/from_logbooks.sqlite"]},
     # what is indexed besides eco itself. packages: their API, found
     # without importing them. repos: checkouts of those packages, the
     # first existing one is used; its docs/*.md and examples/**/*.ipynb
@@ -323,6 +330,9 @@ def load_packs(dirs=None):
 FORMER_DEFAULTS = {
     "wait_animations": (0.25,),
     "elog_logbooks": (["SwissFEL commissioning", "SwissFEL Diagnostics"],),
+    # ai.psi.ch no longer offers it (2026-12-13)
+    "model": ("Qwen3.8-27B",),
+    "vision_model": ("Qwen3.8-27B",),
 }
 
 
@@ -2143,6 +2153,9 @@ def ei_magic(line, cell=None):
     if opt.startswith("--scilog-"):
         _scilog_magic(asst, opt, rest)
         return None
+    if opt.startswith("--mine-"):
+        _mine_magic(asst, opt, rest)
+        return None
     if opt == "--check-logs":
         days = int(rest) if rest.isdigit() else None
         findings = asst.check_logs(days=days, contains=None if days or not rest else rest)
@@ -2218,6 +2231,121 @@ def _scilog_default(asst, pgroup=""):
     if pgroup:
         return f"--pgroup {pgroup}"
     return "" if ls.load_selection(asst.db_path) else "--location bernina"
+
+
+_MINE_KINDS = {"elog": ("elog",), "scilog": ("scilog",), "notes": ("note",), "all": ("elog", "scilog", "note")}
+
+
+def _mine_args(rest):
+    """(kinds, since, pgroup, contains, limit, text) from the option's words."""
+    words = shlex.split(rest) if rest else []
+    kinds, since, pgroup, contains, limit, text = _MINE_KINDS["all"], None, None, None, 100, False
+    i = 0
+    while i < len(words):
+        w = words[i]
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        if w in _MINE_KINDS:
+            kinds = _MINE_KINDS[w]
+        elif w == "--since" and nxt:
+            since = time.mktime(time.strptime(nxt[:10], "%Y-%m-%d")) if len(nxt) >= 10 else \
+                time.mktime(time.strptime(nxt[:4], "%Y"))
+            i += 1
+        elif w == "--pgroup" and nxt:
+            pgroup, i = nxt, i + 1
+        elif w == "--contains" and nxt:
+            contains, i = nxt, i + 1
+        elif w == "--limit" and nxt.isdigit():
+            limit, i = int(nxt), i + 1
+        elif w == "--text":
+            text = True
+        else:
+            raise ValueError(f"unknown: {w}")
+        i += 1
+    return kinds, since, pgroup, contains, limit, text
+
+
+def _mine_review(cands, text=False):
+    """The review UI that fits where the session runs."""
+    from eco import ei_mine
+
+    if not cands:
+        print("eco.ei: nothing to review")
+        return
+    if not text:
+        try:
+            from qtpy import QtWidgets
+            import threading
+
+            if QtWidgets.QApplication.instance() is not None and threading.current_thread() is threading.main_thread():
+                d = ei_mine.review_qt(cands)
+                print(_mine_decided(d))
+                return
+        except Exception:
+            pass
+        try:
+            from IPython import get_ipython
+
+            if type(get_ipython()).__name__ == "ZMQInteractiveShell":
+                from IPython.display import display
+
+                display(ei_mine.review_widget(cands))
+                return
+        except Exception:
+            pass
+    d = ei_mine.review_terminal(cands, input_fn=input) if not text else ei_mine.review_terminal(
+        cands, input_fn=lambda prompt: input(prompt))
+    print(_mine_decided(d))
+
+
+def _mine_decided(d):
+    if not d:
+        return "eco.ei: kept for later (`%ei --mine-review` shows them again)"
+    n = sum(v[0] == "accepted" for v in d.values())
+    return (f"eco.ei: {n} accepted, {len(d) - n} rejected -- `%ei --mine-export` makes the accepted ones "
+            "a howto index %ei uses, and Markdown to copy into the howto documents")
+
+
+def _mine_magic(asst, opt, rest):
+    from eco import ei_mine
+
+    if opt == "--mine-status":
+        st = ei_mine.status()
+        print("eco.ei: " + (", ".join(f"{k} {v}" for k, v in sorted(st.items())) or "nothing mined yet")
+              + f"  ({ei_mine.STORE})")
+        return
+    if opt == "--mine-export":
+        n = ei_mine.export()
+        print(f"eco.ei: {n} accepted howtos -> {ei_mine.EXPORT_DB} (searched by %ei) and {ei_mine.EXPORT_MD}")
+        return
+    try:
+        kinds, since, pgroup, contains, limit, text = _mine_args(rest)
+    except ValueError as exc:
+        print(f"eco.ei: {exc}; see `%ei -h`")
+        return
+    if opt == "--mine-review":
+        _mine_review(ei_mine.pending(), text=text)
+        return
+    if opt != "--mine-howtos":
+        print("eco.ei: --mine-howtos, --mine-review, --mine-export or --mine-status")
+        return
+    backend = asst.backend()
+    if backend is None:
+        print(NO_KEY_HELP.format(base_url=asst.config["base_url"]))
+        return
+    asst.refresh_index(report=print)
+    cands = ei_mine.candidates(db_path=asst.db_path, kinds=kinds, since=since, pgroup=pgroup,
+                               contains=contains, limit=limit)
+    if not cands:
+        print("eco.ei: no new candidates (all read before, or none look like a procedure); "
+              "`%ei --mine-review` shows those not decided yet")
+        return
+    print(f"eco.ei: the model reads the {len(cands)} most procedure-like logbook items "
+          f"({asst.model}); Ctrl-C stops, what is read so far is kept")
+    try:
+        judged, found = ei_mine.classify(backend, cands, model=asst.model)
+    except KeyboardInterrupt:
+        print("eco.ei: stopped")
+    _mine_review(ei_mine.pending(), text=text)
 
 
 def _scilog_magic(asst, opt, rest):

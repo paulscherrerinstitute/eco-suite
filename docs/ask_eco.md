@@ -18,7 +18,7 @@ The standard way is to use the `set_transmission` method ...
 
 This moves hardware ... [api AttenuatorAramis]
 
--- Qwen3.8-27B, 7.7 s; context: 10 command, 6 doc, 8 api; code checked against eco
+-- Qwen4-35B, 7.7 s; context: 10 command, 6 doc, 8 api; code checked against eco
 ```
 
 Nothing in an answer is run for you. `%ei --paste` puts the answer's code at
@@ -26,7 +26,7 @@ the next prompt, where you can read and edit it first.
 
 ## Model and API key
 
-The default is Qwen3.8-27B on PSI's `ai.psi.ch`, an OpenAI-compatible
+The default is Qwen4-35B on PSI's `ai.psi.ch`, an OpenAI-compatible
 service. `openai/gpt-oss-120b` is faster, but in tests it wrote longer
 answers and was more inclined to guess names. The settings are in
 `~/.eco/ei.json`, which is written with the defaults on first use.
@@ -217,6 +217,53 @@ block, and give each block the date it first appeared and the dates of the
 revisions that changed it. Dates are only as fine as the saved revisions,
 and a document that was split off from another one starts its own history
 at the split unless its text is found in the older document.
+
+## Finding howtos in the logbooks: `%ei --mine-howtos`
+
+A lot of what people know about operating the instrument was written once
+into an elog entry or a SciLog post -- how a server was brought back, the
+trick that fixed an alignment, what not to forget -- and never made it into
+a howto. `%ei --mine-howtos` finds such entries, has the model draft a howto
+from each, and lets you tick what is really worth keeping:
+
+```python
+%ei --mine-howtos elog --since 2020 --limit 50     # the 50 most procedure-like elog entries
+%ei --mine-howtos scilog --pgroup p12345           # one beamtime's SciLog posts
+%ei --mine-howtos all --contains robot             # everything indexed that mentions the robot
+```
+
+1. **Candidates, without the model.** Every indexed logbook item (elog,
+   SciLog, notes) gets a score for reading like a procedure: how-to words,
+   restart / recover / fix, numbered steps, commands, "make sure", "don't
+   forget". Run lists and short status lines score low. The best ones, up
+   to `--limit` (default 100), go on; items read before are skipped.
+2. **The model reads them** in batches of five and says for each whether it
+   holds a reusable procedure, how sure it is, a title ("How to ..."), the
+   topic and a draft in short steps, using only what the entry says. That
+   is the configured model, by default the one on ai.psi.ch. Ctrl-C stops;
+   every verdict is stored as it comes, so nothing is read twice.
+3. **You review.** Where the session runs decides how:
+
+   | Where | Review |
+   |---|---|
+   | eco desktop, or any session with Qt | A dialog: a checkable list, the selected draft (editable) and its logbook entry with a link. |
+   | Jupyter (Lab, Notebook, Voila) | One checkbox, the editable draft and the entry per candidate, **Save** and **Keep all for later**. |
+   | Terminal | The drafts printed, then a checkbox list; `--text` asks for numbers instead (`1,3-5`, `none`). |
+
+   Ticked ones are accepted (with your edits), the rest rejected; cancelling
+   keeps them all for later. Drafts the model was at least 70 % sure of
+   start ticked.
+4. **`%ei --mine-export`** turns the accepted ones into a dated howto index
+   (`~/.eco/howto/from_logbooks.sqlite`, see [Dated howtos](#dated-howtos)),
+   each dated with its post's date and citing the post, so `%ei` uses them in
+   answers right away, and into `~/.eco/howto/from_logbooks.md`, grouped by
+   topic, to copy into the shared howto documents.
+
+`%ei --mine-review` shows what is still undecided (and what was kept for
+later); `%ei --mine-status` counts what has been read, accepted, rejected
+and kept. Everything stays in `~/.eco/howto/` (`mining.sqlite` holds the
+verdicts and decisions); nothing is written to a logbook or a shared
+document.
 
 ## Analysis questions: escape
 
@@ -747,6 +794,8 @@ indexes a notes folder.
 | `%ei --webcam` | Add notes from webcam pictures (needs the model). |
 | `%ei --key` | Look for the API key again, after adding one. |
 | `%ei --models` | Models the server offers. |
+| `%ei --mine-howtos [elog\|scilog\|notes\|all] [--since DATE] [--pgroup P] [--contains W] [--limit N]` | Find howto material in the logbooks with the model, then review it. |
+| `%ei --mine-review [--text]`, `--mine-export`, `--mine-status` | Review what is undecided; write the accepted ones as a howto index and Markdown; counts. |
 | `%ei --howtos [on \| off]` | List the dated howto indexes, or switch them on or off (saved). |
 | `%ei --config` | Print the settings, `~/.eco/ei.json` merged with the defaults. |
 | `%ei -h`, `--help` | The full list, with examples. |

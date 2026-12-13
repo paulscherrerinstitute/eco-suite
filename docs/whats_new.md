@@ -94,6 +94,16 @@ pip install -e . --no-deps     # only for a pip-installed checkout; see the new 
 
 ## December 2026
 
+- **`%ei`'s default model is now Qwen4-35B.** ai.psi.ch no longer offers
+  Qwen3.8-27B, so every question failed with "Model not found". A
+  `~/.eco/ei.json` that still holds the old model as written by an older eco
+  follows the new default; one where you chose another model keeps it.
+- **`%ei --mine-howtos` finds howto material in the logbooks.** It scores
+  elog entries, SciLog posts and notes for procedures, has the model draft a
+  howto from the best ones, and opens a checkbox review (Qt dialog,
+  notebook widgets or the terminal). Accepted drafts become a dated howto
+  index `%ei` uses at once, and Markdown for the howto documents.
+  {doc}`ask_eco` (Finding howtos in the logbooks).
 - **`%ei` reads the Bernina elog, and knows which beamtime an entry is
   from.** The Bernina logbook on elog-gfa (the beamtimes before SciLog) is
   now read with the machine's logbooks. A private table of entry numbers
