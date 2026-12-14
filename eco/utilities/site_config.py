@@ -42,6 +42,8 @@ def load():
         data = json.loads(path().read_text())
     except (OSError, ValueError):
         return {}
+    if isinstance(data, dict) and set(data) == {"value"} and isinstance(data["value"], dict):
+        data = data["value"]  # as config_bernina (an AdjustableObject) stores it
     return data if isinstance(data, dict) else {}
 
 

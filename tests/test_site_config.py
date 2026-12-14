@@ -41,3 +41,9 @@ def test_robot_server_takes_the_host_from_the_site(site, monkeypatch):
     monkeypatch.setenv("ECO_ROBOT_HOST", "from-env")
     assert RobotServerConfig().controller_host() == "from-env"
     assert RobotServerConfig(robot_host="explicit").controller_host() == "explicit"
+
+
+def test_the_file_as_config_bernina_stores_it(site):
+    # an AdjustableObject keeps its dict under "value"
+    site.write_text(json.dumps({"value": {"pgroup": "p1", "ei_shared_dir": "/shared"}}))
+    assert site_config.get("pgroup") == "p1" and site_config.get("ei_shared_dir") == "/shared"
