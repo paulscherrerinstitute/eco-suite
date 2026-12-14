@@ -13,6 +13,12 @@ stays free: you can look at data, edit things, or queue more while it works.
 The second task asks a question. It appears at your prompt when that task
 runs, and the queue waits for the answer. The third task uses the answer.
 
+`%q` is the same magic, shorter to type. To queue the same thing several
+times, give a count: `%queue -n 4 scans.ascan(...)` appends four tasks (the
+test run checks the first). `%queue repeat_last 3` repeats whatever was
+queued last. A `for` loop given to `%queue` is one task that runs the whole
+loop, not several entries.
+
 ## Commands run in your namespace, when their turn comes
 
 A queued statement runs in the session's own namespace and is evaluated when

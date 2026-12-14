@@ -1162,6 +1162,8 @@ _SUBCOMMANDS = (
 def _magic_doc():
     lines = [
         "%queue [-q NAME] [--no-test] STATEMENT   append STATEMENT to queue NAME (default: 'default')",
+        "%queue -n N STATEMENT                    append it N times (also --repeat N)",
+        "%q ...                                   the same magic, shorter",
         "%queue [-q NAME] SUBCOMMAND [ARGS]       run a queue method, e.g. %queue repeat_last 3",
         "%queue [-q NAME]                         status",
         "%%queue [-q NAME] [--no-test]            the whole cell as one task",
@@ -1177,23 +1179,35 @@ def _magic_doc():
     return "\n".join(lines)
 
 
+_REPEAT_OPTIONS = ("-n", "--repeat", "--repeats", "--times")
+
+
 def queue_magic(line, cell=None):
-    queue_name, test, rest = "default", True, line.strip()
+    queue_name, test, times, rest = "default", True, 1, line.strip()
     while rest.startswith("-"):
         if rest.startswith("-- ") or rest == "--":
             rest = rest[2:].strip()
-            return _magic_append(queues[queue_name], rest if cell is None else cell, test)
+            return _magic_append(queues[queue_name], rest if cell is None else cell, test, times)
         token, _, remainder = rest.partition(" ")
+        name, eq, value = token.partition("=")
         if token in ("-q", "--queue"):
             queue_name, _, rest = remainder.strip().partition(" ")
             rest = rest.strip()
         elif token == "--no-test":
             test, rest = False, remainder.strip()
+        elif name in _REPEAT_OPTIONS or (token.startswith("-n") and token[2:].isdigit()):
+            if not eq and token.startswith("-n") and token[2:]:
+                value = token[2:]  # -n4
+            elif not eq:
+                value, _, remainder = remainder.strip().partition(" ")
+            if not value.isdigit() or int(value) < 1:
+                raise ValueError(f"{name} takes a number of times, e.g. %queue -n 4 STATEMENT")
+            times, rest = int(value), remainder.strip()
         else:
             raise ValueError(f"unknown option {token!r}\n\n{_magic_doc()}")
     queue = queues[queue_name]
     if cell is not None:
-        return _magic_append(queue, cell, test)
+        return _magic_append(queue, cell, test, times)
     if not rest:
         queue.status()
         return None
@@ -1209,7 +1223,7 @@ def queue_magic(line, cell=None):
         result = eval(f"_queue_method({args})", dict(namespace, _queue_method=getattr(queue, word)))
         # these print their own report; returning it too would show it twice (Out[...])
         return None if word in ("status", "test_run", "wait") else result
-    return _magic_append(queue, rest, test)
+    return _magic_append(queue, rest, test, times)
 
 
 def _is_call_arguments(text):
@@ -1220,14 +1234,17 @@ def _is_call_arguments(text):
         return False
 
 
-def _magic_append(queue, source, test):
+def _magic_append(queue, source, test, times=1):
     try:
         task = queue.append(source, test=test)
     except QueueTestError as exc:
         print(f"not queued -- test run found: " + "; ".join(exc.problems))
         print("(append anyway with %queue --no-test ...)")
         return None
-    print(f"queued as #{task.id} in {queue.name!r}" + (" (paused)" if queue.paused else ""))
+    # the copies were tested with the first
+    more = queue.repeat(task, N=times - 1, test=False) if times > 1 else []
+    ids = f"#{task.id}" + (f" to #{more[-1].id} ({times} tasks)" if more else "")
+    print(f"queued as {ids} in {queue.name!r}" + (" (paused)" if queue.paused else ""))
     return None
 
 
@@ -1248,5 +1265,10 @@ def register_magics(shell):
     if shell is None:
         return
     shell.register_magic_function(queue_magic, magic_kind="line_cell", magic_name="queue")
+    # short form; not if something else already took the name
+    if "q" not in shell.magics_manager.magics["line"] or getattr(
+        shell.magics_manager.magics["line"]["q"], "__name__", ""
+    ) == "queue_magic":
+        shell.register_magic_function(queue_magic, magic_kind="line_cell", magic_name="q")
     if not getattr(shell, "custom_exceptions", ()):
         shell.set_custom_exc((MoveBlocked,), _show_move_blocked)

@@ -251,6 +251,47 @@ def test_magic_appends_and_runs_subcommands(monkeypatch):
         q.close()
 
 
+def test_magic_appends_a_statement_several_times(monkeypatch, capsys):
+    q = TaskQueue("magic3", namespace={"__builtins__": __builtins__})
+    monkeypatch.setitem(task_queue.queues, "magic3", q)
+    try:
+        q.pause()
+        task_queue.queue_magic("-q magic3 -n 3 x = 1")
+        task_queue.queue_magic("-q magic3 --repeats=2 y = 2")
+        task_queue.queue_magic("-q magic3 -n2 z = 3")
+        assert [t.source for t in q.pending] == ["x = 1"] * 3 + ["y = 2"] * 2 + ["z = 3"] * 2
+        assert "(3 tasks)" in capsys.readouterr().out
+        task_queue.queue_magic("-q magic3 -n 4 undefined_thing()")  # tested once, nothing queued
+        assert len(q.pending) == 7 and "not queued" in capsys.readouterr().out
+        with pytest.raises(ValueError, match="number of times"):
+            task_queue.queue_magic("-q magic3 -n many x = 1")
+    finally:
+        q.stop()
+        q.close()
+
+
+def test_q_is_the_queue_magic_unless_taken():
+    class Shell:
+        custom_exceptions = ()
+
+        def __init__(self, taken=None):
+            self.magics_manager = type("M", (), {"magics": {"line": dict(taken or {}), "cell": {}}})()
+
+        def register_magic_function(self, fn, magic_kind, magic_name):
+            self.magics_manager.magics["line"][magic_name] = fn
+
+        def set_custom_exc(self, *a):
+            pass
+
+    shell = Shell()
+    task_queue.register_magics(shell)
+    assert shell.magics_manager.magics["line"]["q"] is task_queue.queue_magic
+    task_queue.register_magics(shell)  # again: still ours
+    other = Shell(taken={"q": lambda line: None})
+    task_queue.register_magics(other)
+    assert other.magics_manager.magics["line"]["q"] is not task_queue.queue_magic
+
+
 def test_magic_reports_a_failed_test_instead_of_raising(monkeypatch, capsys):
     q = TaskQueue("magic2", namespace={"__builtins__": __builtins__})
     monkeypatch.setitem(task_queue.queues, "magic2", q)
