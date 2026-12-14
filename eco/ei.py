@@ -123,6 +123,7 @@ import queue
 import re
 import shlex
 import stat
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -206,17 +207,28 @@ DEFAULT_CONFIG = {
     # added to the instructions
     "topics": {
         "escape": {
+            # one of these is enough, also in an eco session
             "words": [
                 "escape", "esc", "analysis", "analyse", "analyze", "analysing", "analyzing",
-                "notebook", "binning", "histogram", "dask", "hdf5", "h5", "jungfrau",
-                "pump probe", "pump-probe", "correlation", "exafs", "wavefront",
-                "load run", "load the run", "run data", "raw data", "dataset",
+                "notebook", "binning", "dask", "numpy", "xarray", "array", "arrays",
+                "exafs", "wavefront", "load run", "load the run", "run data", "raw data",
+            ],
+            # these are eco words too (a jungfrau is set up in eco): in an eco
+            # session they count only two together; asked from elsewhere, one
+            "weak_words": [
+                "histogram", "hdf5", "h5", "jungfrau", "pump probe", "pump-probe",
+                "correlation", "dataset", "datasets",
             ],
             "label": "escape: ",
             "module": "escape.",
             "primer": "~/.eco/ei_primer_escape.md",
         },
     },
+    # where %ei is asked from, the side it takes when a question does not
+    # say: "auto" (an eco session: eco; else a topic whose package is
+    # used in the session, e.g. escape in an analysis notebook), "eco", a topic's name,
+    # "none" (the best matches vote)
+    "origin": "auto",
     # read a question before answering it and ask back what only the user
     # can say (eco.ei_reading): "auto" for questions with several tasks in
     # one ("scan ... against ... bin"), true for every question, false never;
@@ -347,6 +359,21 @@ def load_packs(dirs=None):
 
 #: values ~/.eco/ei.json got as defaults when it was written; they follow
 #: the current default instead of pinning the old one
+FORMER_TOPICS = {
+    # the escape words until 2026-12-14 ("jungfrau" alone switched an eco question to escape)
+    "escape": {
+        "words": [
+            "escape", "esc", "analysis", "analyse", "analyze", "analysing", "analyzing",
+            "notebook", "binning", "histogram", "dask", "hdf5", "h5", "jungfrau",
+            "pump probe", "pump-probe", "correlation", "exafs", "wavefront",
+            "load run", "load the run", "run data", "raw data", "dataset",
+        ],
+        "label": "escape: ",
+        "module": "escape.",
+        "primer": "~/.eco/ei_primer_escape.md",
+    },
+}
+
 FORMER_DEFAULTS = {
     "wait_animations": (0.25, 0.4),
     # glow was the default renderer until 2026-12-14
@@ -389,6 +416,8 @@ def load_config(path=None):
         for key, value in user.items():
             if value in FORMER_DEFAULTS.get(key, ()):
                 continue  # written as the default then, never chosen: today's default applies
+            if key == "topics" and isinstance(value, dict):
+                value = {k: v for k, v in value.items() if v != FORMER_TOPICS.get(k)}
             if isinstance(value, dict) and isinstance(cfg.get(key), dict):
                 cfg[key].update(value)
             else:
@@ -752,6 +781,7 @@ class Assistant:
         self.config = config if config is not None else load_config()
         self.host = host if host is not None else ei_host.default_host()  # what the system tells %ei about itself
         self.namespace = self.host.devices(namespace)
+        self.in_session = namespace is not None  # asked from an eco session
         self.db_path = db_path
         self.history = []  # [(question, answer text)]
         self.last = None
@@ -908,21 +938,49 @@ class Assistant:
     #: topic for a question without any of its words to count as about it
     TOPIC_VOTE = 0.6
 
+    def origin(self):
+        """Where %ei is asked from, the side a question takes when it does
+        not say: "eco" in an eco session, else the configured topic whose
+        package the session uses (escape in an analysis notebook), else None.
+        Config "origin" other than "auto" decides."""
+        chosen = self.config.get("origin", "auto")
+        if chosen == "none":
+            return None
+        if chosen and chosen != "auto":
+            return chosen
+        if self.in_session:
+            return "eco"
+        # the session's own names: `import escape`, `from escape import Array`,
+        # an escape object (not sys.modules: finding the hosts imports escape)
+        values = list((self.user_ns or {}).values())
+        for name, t in self.config.get("topics", {}).items():
+            module = (t.get("module") or "").rstrip(".")
+            if module and any(_from_package(v, module) for v in values):
+                return name
+        return None
+
     def topic(self, question, follow_up=True):
-        """Name of the configured topic the question (or, for a
-        follow-up, the previous question) is about, or None: one of the
-        topic's words, else -- unless it names a device of the session --
-        a majority of the best doc/api/example matches carrying its label
-        or module."""
+        """Name of the configured topic the question (or, for a follow-up,
+        the previous question) is about, or None (eco). One of the topic's
+        "words" decides; its "weak_words" (also eco words) decide alone
+        only when %ei is not asked from eco, else two of them together.
+        Without such words the side %ei is asked from (origin()) wins; only
+        where that is unknown do the best doc/api/example matches vote."""
         topics = self.config.get("topics", {})
+        origin = self.origin()
         texts = [question] + ([self.history[-1][0]] if follow_up and self.history else [])
         for text in texts:
             low = " " + " ".join(re.findall(r"[a-z0-9-]+", text.lower())) + " "
             for name, t in topics.items():
                 if any(f" {w.lower()} " in low for w in t.get("words", [])):
                     return name
+                weak = sum(f" {w.lower()} " in low for w in t.get("weak_words", []))
+                if weak >= (2 if origin == "eco" else 1):
+                    return name
         if self.namespace.named(question):
             return None  # "the fel energy" is about `fel`, whatever "energy" finds
+        if origin is not None:
+            return origin if origin in topics else None
         try:
             hits = logs_ask.search(" ".join(texts), k=10, db_path=self.db_path, kinds=("doc", "api", "example"))
         except Exception:
@@ -932,6 +990,23 @@ class Assistant:
             if hits and prefixes and sum(h.context.startswith(prefixes) for h in hits) >= self.TOPIC_VOTE * len(hits):
                 return name
         return None
+
+    def origin_note(self, topic):
+        """A line for the model: where the question was asked, and which
+        side to take when it does not say."""
+        origin = self.origin()
+        if origin == "eco":
+            where = "an eco session (the beamline's control system, devices in the Namespace below)"
+        elif origin:
+            where = f"a session with {origin} loaded and no eco session (e.g. an analysis notebook)"
+        else:
+            return ""
+        side = topic or "eco"
+        if side == origin:
+            return (f"Asked from {where}. Answer for {side} unless the question clearly asks "
+                    "about something else.")
+        return (f"Asked from {where}, but the question is about {side}: answer for {side}, "
+                f"and say how it connects to {origin} where it matters.")
 
     def primer(self, topic):
         path = (self.config.get("topics", {}).get(topic) or {}).get("primer")
@@ -1430,6 +1505,9 @@ class Assistant:
         )
         system = system_prompt(self.host)
         topic = self.topic(question)
+        note = self.origin_note(topic)
+        if note:
+            system += f"\n{note}\n"
         primer = self.primer(topic) if topic else ""
         if primer:
             system += f"\n{topic} primer (written by its maintainers, authoritative):\n{primer}\n"
@@ -2092,6 +2170,18 @@ def _mark_label(hit):
     if mark == "legacy":
         return f" (legacy: do not propose{'; ' + note if note else ''})"
     return ""
+
+
+def _from_package(value, package):
+    """Whether `value` is `package`, one of its modules, or comes from it."""
+    try:
+        if isinstance(value, type(os)):
+            name = value.__name__
+        else:
+            name = getattr(value, "__module__", None) or type(value).__module__
+        return isinstance(name, str) and (name == package or name.startswith(package + "."))
+    except Exception:
+        return False
 
 
 def _shell_namespace(shell):

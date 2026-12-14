@@ -268,8 +268,21 @@ document.
 ## Analysis questions: escape
 
 Data analysis is done with escape, not with eco devices. `%ei` recognizes an
-analysis question either by its words ("escape", "analysis", "binning",
-"pump-probe", ...) or because most of the best matches come from escape.
+analysis question by its words: one of "escape", "analysis", "binning",
+"Array", "numpy", "dask", "load run", ... is enough anywhere. Words that
+belong to eco as well ("jungfrau", "histogram", "hdf5", "pump-probe",
+"correlation", "dataset") count alone only outside an eco session; in one,
+it takes two of them ("a histogram of the jungfrau images"), so "how do I
+set up the jungfrau for a scan?" stays an eco question.
+
+A question without such words takes the side it is asked from: eco in an eco
+session, escape in a notebook that uses escape (`import escape`, or escape
+objects among its names) and has no eco session. The model is told where it
+was asked, too. Only where neither is the case do the best matches decide
+(escape if most of them come from escape). `"origin"` in `~/.eco/ei.json`
+fixes the side: `"eco"`, `"escape"`, or `"none"` to always let the matches
+decide; the default is `"auto"`.
+
 The context then comes mainly from escape's API, docs and example notebooks:
 
 ```python

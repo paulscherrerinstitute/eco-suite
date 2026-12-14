@@ -235,7 +235,8 @@ def _config():
     cfg["check_code"] = False  # tests/test_ei_check.py
     cfg["storage"] = False  # no network: tests/test_ei_tools.py
     cfg["howtos"] = {"enabled": False, "indexes": []}  # not this machine's index: tests/test_ei_howtos.py
-    cfg["shared_dir"] = "/nonexistent/ei-shared"  # never the beamline's shared folder: tests/test_ei_shared.py
+    cfg["shared_dir"] = "/nonexistent/ei-shared"
+    cfg["origin"] = "none"  # not wherever this test runs: tests of origin set it  # never the beamline's shared folder: tests/test_ei_shared.py
     return cfg
 
 
@@ -1184,3 +1185,55 @@ def test_a_streamed_line_is_redrawn_styled_over_all_its_rows():
     # 31 columns on a 10-wide terminal: 4 rows, so 3 up before the styled copy
     assert "\x1b[3A\r\x1b[J\x1b[1mbold\x1b[22m text that wraps around\n" in text
     assert text.endswith("plain\n") and p.rows == 5
+
+
+# -- the side %ei takes: where it is asked from ------------------------------------------------
+
+
+def test_in_doubt_an_eco_session_gets_eco_and_a_notebook_with_escape_gets_escape(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    backend = _FakeBackend()
+    a = _assistant(tmp_path, backend, _FakeNamespace())
+    a.config["origin"] = "auto"
+    assert a.origin() == "eco"
+    # the vote would say escape for this one (test_escape_questions_get_escape_context_...)
+    assert a.topic("how do I digitize by delay bins?") is None
+    # eco words too: one alone stays eco, two together are analysis
+    assert a.topic("how do I set up the jungfrau detector for a scan?") is None
+    assert a.topic("how do I make a histogram of the jungfrau images?") == "escape"
+    # clear words switch from anywhere
+    assert a.topic("how do I have several Array instances in one file?") == "escape"
+    assert a.topic("can dask do this faster?") == "escape"
+    a.ask("how do I set the attenuator transmission?", report=None)
+    assert "Asked from an eco session" in backend.calls[-1][0]["content"]
+
+    (tmp_path / "nb").mkdir()
+    nb = _assistant(tmp_path / "nb", backend)  # no eco namespace
+    nb.config["origin"] = "auto"
+    assert nb.origin() is None
+    nb.user_ns = {"esc": types.ModuleType("escape"), "x": 1}  # import escape as esc
+    assert nb.origin() == "escape"
+    assert nb.topic("how do I set the attenuator transmission?") == "escape"
+    assert nb.topic("what does this jungfrau correction do?") == "escape"
+    nb.ask("how do I set the attenuator transmission?", report=None)
+    system = backend.calls[-1][0]["content"]
+    assert "a session with escape loaded and no eco session" in system and "Answer for escape" in system
+
+    Array = type("Array", (), {"__module__": "escape.array"})
+    nb.user_ns = {"a": Array()}  # from escape import Array; a = ...
+    assert nb.origin() == "escape"
+    nb.user_ns = {"np": sys}
+    assert nb.origin() is None  # neither: the matches vote, as before
+    nb.config["origin"] = "eco"
+    assert nb.origin() == "eco"
+
+
+def test_the_saved_old_escape_words_follow_todays_default(tmp_path):
+    path = tmp_path / "ei.json"
+    path.write_text(json.dumps({"topics": {"escape": ei.FORMER_TOPICS["escape"]}}))
+    assert "jungfrau" not in ei.load_config(path)["topics"]["escape"]["words"]
+    mine = dict(ei.FORMER_TOPICS["escape"], words=["mine"])
+    path.write_text(json.dumps({"topics": {"escape": mine}}))
+    assert ei.load_config(path)["topics"]["escape"]["words"] == ["mine"]
