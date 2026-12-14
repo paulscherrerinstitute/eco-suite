@@ -6,6 +6,7 @@ from eco.devices_general.motors import PshellMotor
 from eco.elements.detector import DetectorGet
 from eco.elements.adj_obj import AdjustableObject, DetectorObject
 from eco.devices_general.utilities import Changer
+import logging
 import threading
 from contextlib import contextmanager
 from threading import Thread
@@ -21,6 +22,9 @@ BERNINA_URDF_PATH = "/sf/bernina/config/src/python/bernina_urdf/"
 
 import requests
 from requests import HTTPError
+
+
+logger = logging.getLogger(__name__)
 
 
 class RobotError(Exception):
@@ -1361,6 +1365,10 @@ class StaeubliTx200(Assembly):
     )
     EVENTS_SILENT = ("robot_state",)
     OWN_COMMAND_GRACE_S = 2.0
+    #: Event kinds this client has no handler for, already reported once.
+    #: Class-level on purpose: every session's client sees the same server,
+    #: so the second one does not repeat what the first already said.
+    _unknown_events_seen = set()
     _own_lock = threading.Lock()
     _own_active = 0
     _own_last_end = 0.0
@@ -1483,4 +1491,28 @@ class StaeubliTx200(Assembly):
                 # message. The next polling event restores the cache.
                 print(f"Robot server lost the controller: {value}")
         else:
+            self._report_unknown_event(name, value)
+
+    def _report_unknown_event(self, name, value):
+        """An event kind this client has no handler for.
+
+        Printing each one unconditionally, as this did, is how a 16 GB log
+        happened: the server grew a "tree" event carrying the whole
+        frame/tool tree and sent it on every update, and a headless status
+        server wrote all of it to an uncapped file. The *kind* is worth
+        knowing once - it usually means the server is newer than this
+        client - but not once per update, and not at full payload size.
+        """
+        if self.show_all_events:
             print(name, value)
+            return
+        logger.debug("unhandled robot event %s: %s", name, value)
+        if name in self._unknown_events_seen:
+            return
+        self._unknown_events_seen.add(name)
+        text = str(value)
+        if len(text) > 200:
+            text = f"{text[:200]}... ({len(text)} chars)"
+        print(f"robot: no handler for server event {name!r}: {text}\n"
+              f"  (further {name!r} events silenced; set rob.show_all_events "
+              "= True to see them)")

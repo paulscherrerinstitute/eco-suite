@@ -34,9 +34,14 @@ import logging
 import logging.handlers
 import os
 import socket
+import sys
 from pathlib import Path
 
-from eco.utilities import datafiles
+# NOTE: no `from eco...` import at module scope. This file is also run as a
+# *script* (`python logs.py sink ...`, see rotating_sink below), where a cold
+# `import eco` costs ~50 s and pulls in EPICS, Qt and the rest - for a process
+# whose whole job is to copy bytes into a file. Everything eco-internal is
+# imported inside the function that needs it.
 
 __all__ = [
     "DEFAULT_ROOT",
@@ -45,6 +50,7 @@ __all__ = [
     "log_dir",
     "install_file_logging",
     "component_log",
+    "rotating_sink",
 ]
 
 # Shared, group-writable, readable from any machine with /sf mounted.
@@ -73,6 +79,8 @@ def log_root() -> Path:
 
 def _usable(directory: Path) -> bool:
     try:
+        from eco.utilities import datafiles
+
         datafiles.ensure_dir(directory, warn=False)
     except Exception:
         return False
@@ -100,6 +108,8 @@ def log_dir(root=None) -> Path:
             f"(no Kerberos ticket, or not mounted); using {fallback}\x1b[0m"
         )
     try:
+        from eco.utilities import datafiles
+
         datafiles.ensure_dir(fallback, warn=False)
     except Exception:
         pass
@@ -115,6 +125,8 @@ def _handler(path: Path, level) -> logging.Handler:
     # The handler creates the file with the process umask (0644); everyone
     # in the group has to be able to rotate and append to it, not only read.
     try:
+        from eco.utilities import datafiles
+
         datafiles.ensure_group_writable(path, warn=False)
     except Exception:
         pass
@@ -163,3 +175,141 @@ def install_file_logging(app: str, level=logging.INFO, components=None,
     for logger_name, short in (components or {}).items():
         component_log(app, short, logger_name, level=level, root=root)
     return path
+
+
+# --------------------------------------------------------------------------
+# Capping a service's raw stdout/stderr
+#
+# install_file_logging above only covers what a service logs through the
+# `logging` module. Its *stdout* is a separate stream, and on a long-running
+# service it is the dangerous one: it carries every stray print() in every
+# component, plus C-level output from libraries (pyepics' CA messages are
+# written to fd 2 by libca itself, which no Python-side redirection can
+# catch). Nobody chose to write it and nobody prunes it.
+#
+# That is not hypothetical: ~/.eco/status_server_saresb-cons-05.log reached
+# **16 GB** by 2026-11-16, from a robot client that printed one event - a
+# whole frame/tool tree - per update, amplified by a reconnect loop that
+# replayed the event history each time. Those particular printers are fixed,
+# but the next one will not announce itself either, and `nohup ... >> file`
+# has no cap at all. A bounded sink in front of the file turns "the home
+# directory filled up" into "the oldest output was dropped".
+
+SINK_MAX_BYTES = 20 * 1024 * 1024
+SINK_BACKUPS = 4  # so the total is bounded at (SINK_BACKUPS + 1) * MAX_BYTES
+
+
+def _rotate(path: Path, backups: int):
+    """`path` -> `path.1`, `path.1` -> `path.2`, ... dropping the oldest."""
+    oldest = path.with_name(path.name + f".{backups}")
+    try:
+        if oldest.exists():
+            oldest.unlink()
+    except OSError:
+        pass
+    for n in range(backups - 1, 0, -1):
+        src_path = path.with_name(path.name + f".{n}")
+        if src_path.exists():
+            try:
+                src_path.replace(path.with_name(path.name + f".{n + 1}"))
+            except OSError:
+                pass
+    try:
+        path.replace(path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
+def rotating_sink(path, max_bytes=SINK_MAX_BYTES, backups=SINK_BACKUPS,
+                  stream=None):
+    """Copy *stream* (default stdin) into *path*, rotating at *max_bytes*.
+
+    Meant to be the right-hand side of a pipe:
+    ``service 2>&1 | python logs.py sink /path/to.log``. Total on disk is
+    bounded by ``(backups + 1) * max_bytes``.
+
+    Two rules, both learned from what this replaces:
+
+    - **It never dies.** If the write fails - the disk is full, the quota is
+      reached, the directory went away with an NFS mount - it keeps draining
+      the pipe and throws the bytes away instead of exiting. A sink that
+      exits closes the pipe, and the next print in the service raises
+      BrokenPipeError somewhere that may not be expecting one. Losing log
+      output is the acceptable failure here; taking the service down with it
+      is not.
+    - **It flushes every line**, so `tail -f` shows what just happened. The
+      whole reason anyone looks at this file is that something is going
+      wrong right now.
+    """
+    path = Path(path).expanduser()
+    stream = stream if stream is not None else getattr(sys.stdin, "buffer", sys.stdin)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+    handle = None
+    written = 0
+
+    def _open():
+        nonlocal handle, written
+        try:
+            handle = open(path, "ab")
+            written = handle.tell()
+        except OSError:
+            handle = None
+
+    _open()
+    for line in iter(stream.readline, b""):
+        if handle is None:
+            _open()          # the next line retries; a full disk may empty
+            if handle is None:
+                continue     # ... and until it does, drop rather than die
+        try:
+            handle.write(line)
+            handle.flush()
+            written += len(line)
+        except OSError:
+            try:
+                handle.close()
+            except OSError:
+                pass
+            handle = None
+            continue
+        if written >= max_bytes:
+            try:
+                handle.close()
+            except OSError:
+                pass
+            _rotate(path, backups)
+            _open()
+    if handle is not None:
+        try:
+            handle.close()
+        except OSError:
+            pass
+    return path
+
+
+def _sink_main(argv):
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="logs.py sink",
+        description="copy stdin into a size-capped, rotating log file",
+    )
+    parser.add_argument("path")
+    parser.add_argument("--max-bytes", type=int, default=SINK_MAX_BYTES)
+    parser.add_argument("--backups", type=int, default=SINK_BACKUPS)
+    args = parser.parse_args(argv)
+    rotating_sink(args.path, max_bytes=args.max_bytes, backups=args.backups)
+    return 0
+
+
+if __name__ == "__main__":
+    # Run as a *script* (`python .../logs.py sink ...`), never `-m`: as a
+    # module it would import the eco package first, which takes ~50 s cold
+    # and pulls in the whole stack. See the note at the top of the file.
+    if len(sys.argv) > 1 and sys.argv[1] == "sink":
+        raise SystemExit(_sink_main(sys.argv[2:]))
+    print(__doc__)

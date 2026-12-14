@@ -122,3 +122,93 @@ def test_the_root_is_configurable_by_environment(tmp_path, monkeypatch):
 def test_the_default_root_is_the_shared_tree():
     """Named explicitly: changing it moves where every service writes."""
     assert logs.DEFAULT_ROOT == "/sf/bernina/config/eco-logs"
+
+
+# --------------------------------------------------------------------------
+# the stdout sink
+#
+# What this guards is a real 16 GB file: a service's raw stdout written with
+# `nohup ... >> file` and nothing to bound it. The sink's two promises are
+# that the total stays bounded and that it never takes the service with it.
+
+
+import io
+import subprocess
+import sys
+from pathlib import Path
+
+from eco.utilities import logs
+
+
+class _Pipe:
+    """stdin-like: readline() returns b"" at the end, as a real pipe does."""
+
+    def __init__(self, lines):
+        self._stream = io.BytesIO(b"".join(lines))
+
+    def readline(self):
+        return self._stream.readline()
+
+
+def test_the_total_on_disk_is_bounded(tmp_path):
+    target = tmp_path / "out.log"
+    lines = [b"x" * 99 + b"\n" for _ in range(500)]  # 50 kB of input
+    logs.rotating_sink(target, max_bytes=1000, backups=2, stream=_Pipe(lines))
+
+    files = sorted(tmp_path.glob("out.log*"))
+    total = sum(f.stat().st_size for f in files)
+    assert total <= 3 * 1000, f"{total} bytes in {[f.name for f in files]}"
+    assert len(files) == 3, "oldest rotations must be deleted, not kept"
+
+
+def test_the_newest_output_is_the_one_kept(tmp_path):
+    """Rotating the wrong way round would keep the useless half."""
+    target = tmp_path / "out.log"
+    lines = [f"line {i}\n".encode() for i in range(500)]
+    logs.rotating_sink(target, max_bytes=500, backups=2, stream=_Pipe(lines))
+    assert target.read_text().strip().endswith("line 499")
+
+
+def test_an_unwritable_target_drains_instead_of_dying(tmp_path):
+    """A sink that exits closes the pipe, and the next print in the service
+    raises BrokenPipeError somewhere that is not expecting one. Dropping the
+    output is the acceptable failure; taking the server down is not."""
+    target = tmp_path / "nope" / "deeper"   # a directory, not a file
+    target.mkdir(parents=True)
+    logs.rotating_sink(target, max_bytes=100, backups=1,
+                       stream=_Pipe([b"a\n"] * 100))
+    # got here without raising, and consumed the whole stream
+
+
+def test_it_recovers_when_the_target_becomes_writable(tmp_path):
+    """The disk filling up is temporary; the sink must not be."""
+    target = tmp_path / "gone" / "out.log"
+
+    class _MakesDirHalfway:
+        def __init__(self):
+            self.n = 0
+
+        def readline(self):
+            self.n += 1
+            if self.n == 3:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            return b"line\n" if self.n <= 5 else b""
+
+    logs.rotating_sink(target, stream=_MakesDirHalfway())
+    assert target.exists() and target.read_bytes().count(b"line") >= 2
+
+
+def test_running_it_as_a_script_does_not_import_eco(tmp_path):
+    """It is the right-hand side of a pipe and has to start at once; a cold
+    `import eco` is ~50 s and pulls in EPICS and Qt to copy bytes."""
+    target = tmp_path / "out.log"
+    script = Path(logs.__file__)
+    proc = subprocess.run(
+        [sys.executable, "-X", "importtime", str(script), "sink", str(target)],
+        input=b"hello\n", capture_output=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-2000:]
+    assert target.read_bytes() == b"hello\n"
+    imported = proc.stderr.decode()
+    assert " eco" not in imported and "eco." not in imported, \
+        "the sink must not import the eco package"
