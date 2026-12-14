@@ -923,6 +923,7 @@ def _glow_terminal(monkeypatch):
     from eco import ei_wait
 
     rendered = []
+    monkeypatch.setitem(ei.DEFAULT_CONFIG, "render", "glow")  # rich is the default
     monkeypatch.setattr(ei_wait, "in_terminal", lambda out=None: True)
     monkeypatch.setattr(ei, "glow_path", lambda: "/usr/bin/true")
     monkeypatch.setattr(ei, "_render", lambda config, out, text: rendered.append(text) or True)

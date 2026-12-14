@@ -111,10 +111,17 @@ def test_a_stale_lock_is_taken_over_a_held_one_waited_for(shared):
 def test_the_shared_folder_comes_from_the_config_or_the_beamline_configuration(tmp_path, shared, monkeypatch):
     assert es.shared_dir({"shared_dir": str(shared)}) == shared
     assert es.shared_dir({"shared_dir": str(tmp_path / "missing")}) is None
+    assert es.shared_dir({}) is None  # tests/conftest.py: ECO_EI_SHARED_DIR=off
+    monkeypatch.setenv("ECO_EI_SHARED_DIR", str(shared))
+    assert es.shared_dir({}) == shared
+    monkeypatch.delenv("ECO_EI_SHARED_DIR")
     site = tmp_path / "bernina_config.json"
     site.write_text(json.dumps({"ei_shared_dir": str(shared)}))
     monkeypatch.setenv("ECO_SITE_CONFIG", str(site))
     assert es.shared_dir({}) == shared and es.shared_dir({"shared_dir": None}) == shared
+    site.write_text("{}")
+    monkeypatch.setattr(es, "DEFAULT_SHARED_DIR", str(shared))  # what every account gets otherwise
+    assert es.shared_dir({}) == shared
 
 
 def test_howto_indexes_of_the_shared_folder_are_searched_unless_a_local_copy_exists(tmp_path, shared):

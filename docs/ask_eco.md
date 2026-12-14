@@ -420,10 +420,11 @@ and slow to make goes into one shared folder instead:
 | `howto/*.sqlite` | dated howto indexes, searched by every session (a local one of the same name wins) |
 | `wishes/*.json` | `%ei --wish` requests, one file each |
 
-Set it with `%ei --shared PATH` (saved as `"shared_dir"` in
-`~/.eco/ei.json`), or once for everybody as `"ei_shared_dir"` in the
-beamline configuration (`config_bernina`). Without either, nothing is
-shared. `%ei --shared` shows what the folder holds and whether this account
+Every account uses `/sf/bernina/code/gac-bernina/expi` unless something
+else is set: `%ei --shared PATH` (saved as `"shared_dir"` in
+`~/.eco/ei.json`), `$ECO_EI_SHARED_DIR` (`off` for none), or
+`"ei_shared_dir"` in the beamline configuration (`config_bernina`). Where
+the folder does not exist, nothing is shared. `%ei --shared` shows what the folder holds and whether this account
 may update it.
 
 A session that reads new elog entries publishes them back: it updates a
@@ -493,8 +494,8 @@ Where eco builds something at run time, such as components named in a
 loop, nothing is claimed.
 
 If something does not fit, the model gets the list, with the real API of
-the names involved, and corrects its answer once; in a terminal with glow
-you only see the corrected answer. What still does not fit is listed at the
+the names involved, and corrects its answer once; the corrected answer
+follows the first one, marked as such. What still does not fit is listed at the
 end of the answer under **Not verified**. The last line says
 `code checked against eco` when everything fits. `"check_code": false` in
 `~/.eco/ei.json` switches the check off; `"revise_code": false` keeps the
@@ -733,19 +734,25 @@ riding a conveyor into the DAQ, a Bragg reflection. `"wait_animations"` in
 the spinner). Jupyter, qtconsole and output that is not a terminal get
 neither.
 
-The answer is shown as the model writes it, in full: each line is styled
-as soon as it is complete (headings, **bold**, `code`, bullets, code
-blocks). If [glow](https://github.com/charmbracelet/glow) is installed (on
-the SwissFEL consoles it is, as `/sf/daq/bin/glow`) and the finished
-answer still fits on the screen, it is drawn once more in the same place,
-rendered by glow; a longer answer stays as streamed. When the code check
-asks the model for a correction, the corrected answer replaces the first
-one the same way (or follows it, marked, if it no longer fits).
+The answer is shown as the model writes it, in full, rendered by
+[rich](https://github.com/Textualize/rich) block by block: a paragraph, a
+list, a heading, a table or a code block is printed for good as soon as the
+next one begins, with headings at the left margin, bullets and numbers in
+colour, tables drawn, and code highlighted as Python on a background of its
+own. The block being written is shown below them, rendered as well and
+redrawn as the words arrive (its last lines when it is taller than the
+screen). Nothing printed is erased again, so a long answer ends up whole in
+the scrollback. Paragraphs are not wrapped wider than 110 columns. When the
+code check asks the model for a correction, the corrected answer follows
+the first one, marked.
 
 **Ctrl-C** stops the answer; what was written stays on the screen, marked
-incomplete. In `~/.eco/ei.json`, `"render": "plain"` leaves out glow, and
-`"glow_style": "light"` suits a terminal with a light background; the
-default, `"auto"`, picks light or dark from `$COLORFGBG` and otherwise dark.
+incomplete. In `~/.eco/ei.json`:
+
+| key | values |
+|---|---|
+| `"render"` | `"rich"` (default); `"glow"`: each line styled as it comes, then the whole answer drawn again by [glow](https://github.com/charmbracelet/glow) if it still fits on the screen (as before 2026-12-14); `"plain"`: each line styled, nothing else |
+| `"theme"` | `"auto"` (default: light or dark from `$COLORFGBG`, otherwise dark), `"dark"`, `"light"` -- the colours of the code blocks |
 
 ## The session's magics
 

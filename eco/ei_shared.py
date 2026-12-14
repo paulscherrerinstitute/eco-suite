@@ -12,9 +12,11 @@ all and slow to make:
                       config "howtos")
   wishes/*.json       feature requests from `%ei --wish`, one file each
 
-The folder is config "shared_dir" in ~/.eco/ei.json, else "ei_shared_dir"
-in the beamline configuration (eco.utilities.site_config); without either,
-nothing is shared and everything works as before.
+The folder is config "shared_dir" in ~/.eco/ei.json, else
+$ECO_EI_SHARED_DIR, else "ei_shared_dir" in the beamline configuration
+(eco.utilities.site_config), else DEFAULT_SHARED_DIR -- the same for every
+account. Where none of them exists, nothing is shared and everything works
+as before.
 
 The elog file is never changed in place (SQLite over NFS with several
 writers is not safe): a session that read new entries from the elog builds
@@ -46,9 +48,19 @@ FULL_AFTER_S = 60 * 86400
 _COLUMNS = "text, context, kind, status, flags, t, source, path"
 
 
+#: the beamline's shared folder, used when nothing else names one
+DEFAULT_SHARED_DIR = "/sf/bernina/code/gac-bernina/expi"
+
+
 def shared_dir(config=None):
-    """The shared folder (a Path that exists), or None."""
+    """The shared folder (a Path that exists), or None. In this order:
+    config "shared_dir", $ECO_EI_SHARED_DIR ("off": none), "ei_shared_dir"
+    in the beamline configuration, DEFAULT_SHARED_DIR."""
     path = (config or {}).get("shared_dir")
+    if not path:
+        path = os.environ.get("ECO_EI_SHARED_DIR")
+        if path and path.lower() in ("off", "none", "0"):
+            return None
     if not path:
         try:
             from eco.utilities import site_config
@@ -56,8 +68,7 @@ def shared_dir(config=None):
             path = site_config.get("ei_shared_dir")
         except Exception:
             path = None
-    if not path:
-        return None
+    path = path or DEFAULT_SHARED_DIR
     path = Path(str(path)).expanduser()
     return path if path.is_dir() else None
 
@@ -278,8 +289,8 @@ def read_wishes(folder):
 def status(folder):
     """What the shared folder holds, as lines for `%ei --shared`."""
     if folder is None:
-        return ["no shared folder: set \"shared_dir\" in ~/.eco/ei.json (`%ei --shared PATH`) or "
-                "\"ei_shared_dir\" in the beamline configuration"]
+        return [f"no shared folder ({DEFAULT_SHARED_DIR} is not there): set \"shared_dir\" in "
+                "~/.eco/ei.json (`%ei --shared PATH`) or \"ei_shared_dir\" in the beamline configuration"]
     folder = Path(folder)
     lines = [f"shared folder {folder} ({'writable' if writable(folder / 'index') else 'read-only'} for this account)"]
     elog = folder / ELOG_FILE

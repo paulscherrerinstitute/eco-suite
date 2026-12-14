@@ -151,13 +151,15 @@ DEFAULT_CONFIG = {
     # share of questions (0..1) that get a small animation above the
     # spinner while %ei works (terminal only); 0: only the spinner
     "wait_animations": 1.0,
-    # the answer streams in full, styled line by line; "auto": once complete
-    # it is rendered again by glow (https://github.com/charmbracelet/glow) in
-    # its place, when glow is found and the answer still fits on the screen;
-    # "plain" keeps the stream; "glow_style" "dark" or "light" ("auto": from
-    # $COLORFGBG, else dark)
-    "render": "auto",
-    "glow_style": "auto",
+    # how an answer is shown in a terminal, as it streams: "rich" renders it
+    # block by block (headings, lists, tables, highlighted code blocks);
+    # "glow" styles it line by line and has glow
+    # (https://github.com/charmbracelet/glow) draw it again when complete,
+    # if it fits on the screen; "plain" styles it line by line. "theme":
+    # "dark" or "light" terminal background ("auto": from $COLORFGBG, else
+    # dark), for the code colours
+    "render": "rich",
+    "theme": "auto",
     # the model may look things up while it answers (eco.ei_tools: search,
     # describe, check_code, storage; all read-only), at most "tool_calls"
     # times per question; `%ei -q` answers once without lookups
@@ -242,8 +244,8 @@ DEFAULT_CONFIG = {
     # "always" sends it without asking, false shows the SyntaxError as before
     "ask_on_syntax_error": "ask",
     # the folder %ei sessions share (eco.ei_shared: the elog part of the
-    # index, howto indexes, wishes); null: the beamline configuration's
-    # "ei_shared_dir", else nothing is shared
+    # index, howto indexes, wishes); null: $ECO_EI_SHARED_DIR, else the
+    # beamline configuration's "ei_shared_dir", else ei_shared.DEFAULT_SHARED_DIR
     "shared_dir": None,
 }
 
@@ -347,6 +349,8 @@ def load_packs(dirs=None):
 #: the current default instead of pinning the old one
 FORMER_DEFAULTS = {
     "wait_animations": (0.25, 0.4),
+    # glow was the default renderer until 2026-12-14
+    "render": ("auto",),
     "elog_logbooks": (["SwissFEL commissioning", "SwissFEL Diagnostics"],),
     # ai.psi.ch no longer offers it (2026-12-13)
     "model": ("Qwen3.8-27B",),
@@ -1803,11 +1807,18 @@ def _print_answer(asst, question, **kwargs):
         animation = ei_wait.pick(asst.config.get("wait_animations", 1.0))
         waiting.append(ei_wait.Waiting(out, label="getting ready", animation=animation).start())
         waiting[0].hint = "Ctrl-C: stop"
-    # the answer is shown as it is written, in full; in a terminal styled line
-    # by line, and once complete rendered by glow in its place if it still
-    # fits on the screen (config "render": "auto"; "plain" keeps the stream)
-    printer = ei_wait.StreamPrinter(out, style=terminal)
-    glow_after = terminal and asst.config.get("render", "auto") == "auto" and glow_path() is not None
+    # the answer is shown as it is written, in full. In a terminal (config
+    # "render"): "rich" renders it block by block (eco.ei_render); "glow"
+    # styles it line by line and has glow draw it again in its place when it
+    # is complete and fits on the screen; "plain" styles it line by line
+    render = asst.config.get("render", "rich")
+    if terminal and render == "rich":
+        from eco import ei_render
+
+        printer = ei_render.RichStreamPrinter(out, style=_terminal_style(asst.config))
+    else:
+        printer = ei_wait.StreamPrinter(out, style=terminal)
+    glow_after = terminal and render == "glow" and glow_path() is not None
     lock = threading.Lock()  # on_delta runs in the answering thread
     stop = threading.Event()
     state = {"abandoned": False}
@@ -1982,8 +1993,12 @@ def glow_path():
     return shutil.which("glow") or next((p for p in GLOW_PLACES if os.access(p, os.X_OK)), None)
 
 
-def _glow_style(config):
-    style = config.get("glow_style", "auto")
+def _terminal_style(config):
+    """"dark" or "light": config "theme" (or the older "glow_style"), else
+    from $COLORFGBG, else dark."""
+    style = config.get("theme", "auto")
+    if style not in ("dark", "light"):
+        style = config.get("glow_style", "auto")
     if style in ("dark", "light"):
         return style
     # COLORFGBG="15;0": foreground;background, a light background is 7 or 15
@@ -2001,7 +2016,7 @@ def glow(text, width, config=None):
     env = dict(os.environ, CLICOLOR_FORCE="1")  # colours also into a pipe
     try:
         r = subprocess.run(
-            [exe, "-s", _glow_style(config or {}), "-w", str(max(40, min(width, 120))), "-"],
+            [exe, "-s", _terminal_style(config or {}), "-w", str(max(40, min(width, 120))), "-"],
             input=text, capture_output=True, text=True, timeout=10, env=env,
         )
     except (OSError, subprocess.SubprocessError):

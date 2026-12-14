@@ -144,7 +144,7 @@ def test_the_answer_streams_styled_and_glow_redraws_it_when_it_fits(tmp_path, mo
                 time.sleep(0.03)
             return self.text
 
-    def run(backend, render="auto"):
+    def run(backend, render="glow"):
         a = _assistant(tmp_path, 0)
         a.config["render"] = render
         a._backend = backend
