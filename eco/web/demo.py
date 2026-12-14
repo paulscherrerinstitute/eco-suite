@@ -5,6 +5,8 @@ one that fails. Pure Python, no EPICS.
 
     python -m eco.web --demo            # serve it (read-only)
     python -m eco.web --demo --writes   # with writes
+
+ei: skip -- the web app's own machinery; users start it with `eco web` or eco.start_web()
 """
 import enum
 import math

@@ -109,7 +109,7 @@ SRC_DIR = Path(__file__).resolve().parent
 _SRC_SKIP = ("textual test", "__pycache__")
 _MAX_OUTCOME = 400  # chars of result/error/output kept per command
 _SCHEMA_VERSION = 2
-_API_VERSION = "3"  # bump when _api_chunks/_doc_chunks change: re-extracts the api and doc items only
+_API_VERSION = "4"  # bump when _api_chunks/_doc_chunks change: re-extracts the api and doc items only
 
 #: output (results, printed text, logged warnings) matching one of these
 #: marks the command it followed as "warning". Case-insensitive. Extend it
@@ -132,7 +132,7 @@ _STATUS_ORDER = {"ok": 0, "warning": 1, "error": 2}
 
 @dataclass
 class Hit:
-    kind: str  # "command" | "doc" | "api" | "example" | "scilog" | "elog" | "note" | "note_command" | "howto"
+    kind: str  # "command" | "doc" | "api" | "example" | "scilog" | "elog" | "note" | "note_command" | "howto" | "magic"
     text: str  # the command, or the text chunk
     context: str  # command: what came back; doc: "file > heading"; scilog/note: author/file
     status: str  # "ok" | "warning" | "error" (commands); "ok" otherwise
@@ -164,6 +164,8 @@ class Hit:
             return f"[elog {when} {self.context}]"
         if self.kind == "howto":
             return f"[howto {self.context}, {_dates(self)}]"
+        if self.kind == "magic":
+            return f"[magic {self.context}]"
         return f"[note {when} {Path(self.source).name}]"
 
     def location(self):
@@ -180,7 +182,9 @@ def _connect(db_path):
             shutil.copyfile(LEGACY_DB, db_path)
         except OSError:
             pass
-    con = sqlite3.connect(str(db_path))
+    # the elog may be written by a thread of its own (eco.ei: its first read)
+    # while a question searches or updates the rest: wait for it, do not fail
+    con = sqlite3.connect(str(db_path), timeout=60)
     if con.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
         # prototype: an index is a cache of files that are still on disk,
         # so an old layout is simply rebuilt
@@ -382,7 +386,9 @@ def _api_chunks_marked(path, src_root=SRC_DIR):
     public methods and the components it _append()s, so "what can `att`
     do" and "the fel energy" find them. An `ei:` line (or `.. deprecated::`)
     in a docstring marks the item; a class's mark holds for its methods
-    unless they have their own; "skip" leaves the item out."""
+    unless they have their own; "skip" leaves the item out. An `ei:` line in
+    the module's docstring holds for everything in it ("skip": internal code,
+    e.g. a front-end's server side, that users never call)."""
     try:
         module = ".".join((Path(src_root).name, *path.relative_to(src_root).with_suffix("").parts))
     except ValueError:
@@ -391,10 +397,14 @@ def _api_chunks_marked(path, src_root=SRC_DIR):
     with warnings.catch_warnings():  # old files' invalid escape sequences
         warnings.simplefilter("ignore", SyntaxWarning)
         tree = ast.parse(path.read_text(errors="replace"))
+    module_mark, module_note, _ = find_mark(ast.get_docstring(tree))
+    if module_mark == "skip":
+        return []
+    inherited = (module_mark, module_note) if module_mark in ("preferred", "legacy") else ("", "")
     chunks = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
-            cmark, cnote, cdoc = _docstring_mark(node)
+            cmark, cnote, cdoc = _docstring_mark(node, inherited)
             if cmark == "skip":
                 continue
             bases = ", ".join(ast.unparse(b) for b in node.bases)[:120]
@@ -422,7 +432,7 @@ def _api_chunks_marked(path, src_root=SRC_DIR):
                 text += "\ncomponents: " + ", ".join(components)[:1500]
             chunks.append((f"{module}.{node.name}", text, mark_flag(cmark, cnote)))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
-            mark, note, doc = _docstring_mark(node)
+            mark, note, doc = _docstring_mark(node, inherited)
             doc = _first_paragraph(doc)
             if doc and mark != "skip":
                 chunks.append((f"{module}.{node.name}", f"{node.name}{_signature(node)}: {doc}", mark_flag(mark, note)))

@@ -8,6 +8,8 @@ in its status collection is "hidden"; the value text comes from
 live_values.format_value. Kept as a small parallel implementation on purpose
 rather than importing display_widget (ipywidgets) -- see web_frontend/
 ARCHITECTURE.md on keeping the front-ends independent.
+
+ei: skip -- the web app's own machinery; users start it with `eco web` or eco.start_web()
 """
 import enum
 import math

@@ -8,6 +8,8 @@ Qt and ipywidgets grids), writes go through live_values.start_write.
 Values are coalesced: `flush()` returns at most one "values" event with the
 latest value per item since the last flush; the gateway calls it on a timer
 (FLUSH_INTERVAL), so a fast channel cannot flood a phone on a tunnel.
+
+ei: skip -- the web app's own machinery; users start it with `eco web` or eco.start_web()
 """
 import logging
 import threading

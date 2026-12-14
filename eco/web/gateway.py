@@ -12,6 +12,8 @@ console host can reach 127.0.0.1. The token comes once in the URL
 (``/?token=...``) and is then kept in an HttpOnly cookie, so the installed
 app reopens without it. Writes are off unless the gateway was started with
 them.
+
+ei: skip -- the web app's own machinery; users start it with `eco web` or eco.start_web()
 """
 import asyncio
 import hmac

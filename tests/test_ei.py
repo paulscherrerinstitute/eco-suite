@@ -1,6 +1,7 @@
 """eco.ei (%ei): API key lookup, namespace context without initialising
 anything, retrieval and prompt, follow-ups, the streamed answer from an
 OpenAI-style server (a local fake), and the magic's options."""
+import io
 import json
 import re
 import threading
@@ -234,6 +235,7 @@ def _config():
     cfg["check_code"] = False  # tests/test_ei_check.py
     cfg["storage"] = False  # no network: tests/test_ei_tools.py
     cfg["howtos"] = {"enabled": False, "indexes": []}  # not this machine's index: tests/test_ei_howtos.py
+    cfg["shared_dir"] = "/nonexistent/ei-shared"  # never the beamline's shared folder: tests/test_ei_shared.py
     return cfg
 
 
@@ -604,7 +606,7 @@ def test_register_magic_installs_the_transform_once():
     shell.input_transformers_cleanup = []
     ei.register_magic(shell)
     ei.register_magic(shell)
-    assert shell.input_transformers_cleanup == [ei._question_mark_transform]
+    assert shell.input_transformers_cleanup == [ei._question_mark_transform, ei._prose_transform]
 
 
 # -- the HTTP backend ---------------------------------------------------------------
@@ -934,24 +936,33 @@ def _ctrl_c_after(*seconds):
         threading.Timer(s, _thread.interrupt_main).start()
 
 
-def test_ctrl_c_first_shows_a_glow_answer_as_it_comes(tmp_path, monkeypatch, capsys):
+def test_the_answer_streams_in_full_then_glow_shows_it_in_place(tmp_path, monkeypatch, capsys):
     rendered = _glow_terminal(monkeypatch)
-    a = _assistant(tmp_path, _SlowBackend(pieces=30))
+    a = _assistant(tmp_path, _SlowBackend(pieces=30, delay=0.005))
     a.config["wait_animations"] = 0
-    _ctrl_c_after(0.5)
     ei._print_answer(a, "how do I set the attenuator?", tools=False)
     out = capsys.readouterr().out
-    assert "w0 w1" in out and "w29" in out  # what was written before, and the rest as it came
-    assert rendered == []  # not shown a second time with glow
-    assert "stopped" not in out and "Ctrl-C: show the answer as it is written" in out
+    assert "w0 w1" in out and "w29" in out  # all of it, as it came: no preview box
+    assert rendered == [a.last.text]  # then rendered by glow ...
+    assert re.search(r"w29 \n\x1b\[\d+A\r\x1b\[J", out)  # ... in the place of the streamed text
 
 
-def test_ctrl_c_twice_stops_the_answer(tmp_path, monkeypatch, capsys):
+def test_glow_is_skipped_when_something_was_printed_in_between(tmp_path, monkeypatch, capsys):
+    rendered = _glow_terminal(monkeypatch)
+    from eco import ei_wait
+
+    printer = ei_wait.StreamPrinter(io.StringIO())
+    printer.write("one\n")
+    printer.clean = False
+    assert printer.erase() is False and rendered == []
+
+
+def test_ctrl_c_stops_the_answer(tmp_path, monkeypatch, capsys):
     rendered = _glow_terminal(monkeypatch)
     a = _assistant(tmp_path, _SlowBackend(pieces=200))
     a.config["wait_animations"] = 0
     t0 = time.time()
-    _ctrl_c_after(0.5, 1.0)
+    _ctrl_c_after(0.5)
     ei._print_answer(a, "how do I set the attenuator?", tools=False)
     out = capsys.readouterr().out
     assert time.time() - t0 < 4  # 200 pieces would take 10 s
@@ -1032,3 +1043,143 @@ def test_background_refresh_does_not_start_the_first_indexing(tmp_path, monkeypa
     ei.start_background_refresh(None, delay=0)
     time.sleep(0.5)
     assert not builds and not a.db_path.exists()
+
+
+# -- magics, doubts, prose at the prompt, wishes (2026-12-14) -------------------------------
+
+
+_QUEUE_HELP = "%queue [-q NAME] STATEMENT\n%queue -n N STATEMENT   append it N times\n  repeat_last   append the last task again"
+
+
+def test_a_magic_the_question_names_comes_with_its_own_help(tmp_path, monkeypatch):
+    a = _assistant(tmp_path, _FakeBackend())
+    monkeypatch.setattr(a, "magics", lambda: {"queue": _QUEUE_HELP, "time": "time a statement", "ei": "ask eco"})
+    for question in ("how to use queues?", "is there some magic to repeat a %queue entry?"):
+        hits = a.magic_hits(question)
+        assert [h.context for h in hits] == ["%queue"] and "repeat_last" in hits[0].text
+    assert a.magic_hits("how much time does a scan take?") == []  # "time" is an everyday word ...
+    assert [h.context for h in a.magic_hits("the %time magic")] == ["%time"]  # ... unless written as a magic
+    a.ask("how do I use queues?", tools=False)
+    context = a._backend.calls[-1][-1]["content"]
+    assert "[magic %queue] (the magic's own help" in context and "append it N times" in context
+
+
+def test_the_lookup_tools_find_magics_too(tmp_path, monkeypatch):
+    from eco import ei_tools
+
+    a = _assistant(tmp_path, _FakeBackend())
+    monkeypatch.setattr(a, "magics", lambda: {"queue": _QUEUE_HELP})
+    box = ei_tools.Toolbox(a)
+    assert "repeat_last" in box.tool_describe("%queue") and "no magic %nope" in box.tool_describe("%nope")
+    assert "[magic %queue]" in box.tool_search("queue repeat", where="magics")
+
+
+def test_the_sessions_own_magics_are_read_from_ipython_not_its_builtins(tmp_path):
+    from IPython.testing.globalipapp import get_ipython
+
+    from eco.utilities import task_queue
+
+    shell = get_ipython()
+    task_queue.register_magics(shell)
+    found = _assistant(tmp_path).magics()
+    assert "repeat_last" in found["queue"] and found["q"] == found["queue"]
+    assert "timeit" not in found and "pinfo" not in found  # IPython's own
+
+
+def test_a_doubting_follow_up_searches_again_and_says_so(tmp_path, monkeypatch):
+    a = _assistant(tmp_path, _FakeBackend("There is no such flag."))
+    monkeypatch.setattr(a, "magics", lambda: {"queue": _QUEUE_HELP})
+    a.ask("how do I queue the same scan several times?", tools=False)
+    a.ask("isn't there some repeat option?", tools=False)
+    last = a._backend.calls[-1][-1]["content"]
+    assert "The user doubts your previous answer" in last and "[magic %queue]" in last
+    a.ask("and with the attenuator?", tools=False)
+    assert "doubts" not in a._backend.calls[-1][-1]["content"]
+
+
+def test_the_rules_forbid_saying_that_something_does_not_exist_without_the_full_list():
+    assert "Say that something does not exist" in ei.BASE_PROMPT
+
+
+@pytest.mark.parametrize("line, prose", [
+    ("hmm doesn't the queue magic have some repetitions?", True),
+    ("how do I queue a scan twice", True),
+    ("is there a way to see the fel energy?", True),
+    ("scans.ascan(mot, 0, 1, 10, 100", False),  # code with a typo
+    ("mv mot 5", False),  # a name the session knows: autocall, not prose
+    ("ls -la /tmp", False),
+    ("%queue status", False),
+    ("x = 1", False),  # Python
+    ("print hello world", False),  # no sentence words
+    ("mono.energy?", False),
+])
+def test_prose_lines_are_told_from_code(line, prose):
+    assert ei.looks_like_prose(line, names={"mv", "ls", "mono"}) is prose
+
+
+def test_a_prose_line_goes_to_ei_which_asks_first(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(ei, "load_config", lambda path=None: {"ask_on_syntax_error": "ask"})
+    out = ei._prose_transform(["how do I queue a scan twice?\n"])
+    assert out == ["get_ipython().run_line_magic('ei', '--from-prompt how do I queue a scan twice?')\n"]
+    assert ei._prose_transform(["x = 1\n"]) == ["x = 1\n"]
+    monkeypatch.setattr(ei, "load_config", lambda path=None: {"ask_on_syntax_error": False})
+    assert ei._prose_transform(["how do I queue a scan twice?\n"]) == ["how do I queue a scan twice?\n"]
+
+    a = _assistant(tmp_path, _FakeBackend())
+    asked = []
+    monkeypatch.setattr(ei, "_print_answer", lambda asst, q, **kw: asked.append(q))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")  # Enter: yes
+    ei._maybe_ask(a, None, "how do I queue a scan twice?")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    with pytest.raises(SyntaxError):  # no: the error it would have been (shown by IPython in a session)
+        ei._maybe_ask(a, None, "how do I queue a scan twice?")
+    a.config["ask_on_syntax_error"] = "always"
+    ei._maybe_ask(a, None, "isn't there a repeat?")
+    assert asked == ["how do I queue a scan twice?", "isn't there a repeat?"]
+
+
+def test_wish_records_the_last_question_and_answer(tmp_path, monkeypatch, capsys):
+    shared = tmp_path / "shared"
+    (shared / "wishes").mkdir(parents=True)
+    a = _assistant(tmp_path, _FakeBackend("There is no such flag."))
+    a.config["shared_dir"] = str(shared)
+    monkeypatch.setattr(ei, "assistant", lambda namespace=None: a)
+    a.ask("is there a %queue repeat flag?", tools=False)
+    ei.ei_magic("--wish %queue -n N")
+    ei.ei_magic("--wishes")
+    out = capsys.readouterr().out
+    assert "wish recorded" in out and ": %queue -n N" in out and "after: is there a %queue repeat flag?" in out
+    (record,) = [json.loads(p.read_text()) for p in (shared / "wishes").glob("*.json")]
+    assert record["answer"] == "There is no such flag."
+
+
+def test_an_answer_saying_no_points_to_wish(tmp_path, monkeypatch, capsys):
+    a = _assistant(tmp_path, _FakeBackend("No, there is no such flag."))
+    ei._print_answer(a, "is there a repeat flag?", tools=False)
+    assert "`%ei --wish WHAT`" in capsys.readouterr().out
+
+
+def test_lines_are_styled_once_complete_and_never_get_wider():
+    from eco import ei_wait
+
+    state = type("S", (), {"code": False})()
+    assert ei_wait.style_line("## Options", state) == "\x1b[1;35mOptions\x1b[0m"
+    assert ei_wait.style_line("- use **repeat_last** or `%q`", state) == "• use \x1b[1mrepeat_last\x1b[22m or \x1b[36m%q\x1b[39m"
+    ei_wait.style_line("```python", state)
+    assert state.code and ei_wait.style_line("x = 1  # **not bold**", state) == "\x1b[36mx = 1  # **not bold**\x1b[0m"
+    ei_wait.style_line("```", state)
+    assert not state.code
+    assert ei_wait.rows_of("x" * 81, 80) == 2 and ei_wait.rows_of("", 80) == 1
+
+
+def test_a_streamed_line_is_redrawn_styled_over_all_its_rows():
+    from eco import ei_wait
+
+    out = io.StringIO()
+    p = ei_wait.StreamPrinter(out, columns=lambda: 10)
+    p.write("**bold** text that wraps")
+    p.write(" around\nplain\n")
+    text = out.getvalue()
+    # 31 columns on a 10-wide terminal: 4 rows, so 3 up before the styled copy
+    assert "\x1b[3A\r\x1b[J\x1b[1mbold\x1b[22m text that wraps around\n" in text
+    assert text.endswith("plain\n") and p.rows == 5

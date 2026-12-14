@@ -39,6 +39,7 @@ _WHERE = {
     "logbooks": ("scilog", "elog", "note"),
     "examples": ("example",),
     "howtos": ("howto",),
+    "magics": (),  # the session's own magics (%queue, %ei, ...), with their help
 }
 
 TOOLS = [
@@ -53,7 +54,8 @@ TOOLS = [
     {"type": "function", "function": {
         "name": "describe",
         "description": "Components and methods (with parameters) of an eco object of the session, by its name: "
-                       "'mono', 'xrd.nu', 'scans'. Use it before writing code that uses an object.",
+                       "'mono', 'xrd.nu', 'scans'; or the full help of a magic: '%queue'. "
+                       "Use it before writing code that uses an object or a magic.",
         "parameters": {"type": "object", "properties": {
             "name": {"type": "string", "description": "a dotted name as typed in the session"},
         }, "required": ["name"]}}},
@@ -110,12 +112,16 @@ class Toolbox:
 
     def tool_search(self, query, where="all"):
         kinds = _WHERE.get(where, logs_ask.ALL_KINDS)
-        hits = self.asst.search(query, k=8, kinds=kinds)
+        magics = self.asst.magic_hits(query if where != "magics" else query + " magic") if where in ("all", "docs", "magics") else []
+        hits = magics + (self.asst.search(query, k=8, kinds=kinds) if kinds else [])
         if not hits:
             return "nothing found"
         return "\n\n".join(self.asst.context_item(h) for h in hits)
 
     def tool_describe(self, name):
+        if name.strip().startswith("%"):
+            doc = self.asst.magics().get(name.strip().lstrip("%"))
+            return f"{name.strip()}\n{doc}" if doc else f"no magic {name.strip()} in this session"
         return describe(name, self.asst.symbols(), self.asst.namespace.entries() or self.asst.host.static_devices(),
                         self.asst.user_ns)
 

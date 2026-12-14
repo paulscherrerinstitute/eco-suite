@@ -394,13 +394,45 @@ more of the question's other words first) in time order, and the model is
 told the current time. The answer goes through them in order, citing each
 entry, and the sources link to the entries themselves.
 
-The first question reads each logbook completely (SwissFEL
-commissioning and Bernina are ~42 000 entries each, about 30 s each); after that, each update (at most every ten minutes, before a
-question) fetches only the days since the last one, in about a second.
+The first time, each logbook is read completely (SwissFEL commissioning
+and Bernina are ~42 000 entries each, a minute or more). That runs in the
+background: the question that started it is answered from what is indexed
+already, and the next ones include the elog. With a shared folder (below)
+there is nothing to read the first time: the entries are copied from there
+in a few seconds. After that, each update (at most every ten minutes,
+before a question, and in the background) fetches only the days since the
+last one, in about a second.
 An entry edited more than a day after it was written keeps its indexed
 version until `%ei --elog --rebuild`. Which logbooks are read is set by
 `"elog_logbooks"` in `~/.eco/ei.json` (logbook names as on the elog's
 tabs, `[]` for none).
+
+### Shared between sessions: the shared folder
+
+Every account keeps its own index (command history and SciLog read as
+yourself are not everyone's), on a local disk: SQLite does not work on
+network shares like gac-bernina's `~/.eco`. What is the same for everyone
+and slow to make goes into one shared folder instead:
+
+| in the folder | what |
+|---|---|
+| `index/elog.sqlite` | the elog entries: a new session copies them instead of reading the elog |
+| `howto/*.sqlite` | dated howto indexes, searched by every session (a local one of the same name wins) |
+| `wishes/*.json` | `%ei --wish` requests, one file each |
+
+Set it with `%ei --shared PATH` (saved as `"shared_dir"` in
+`~/.eco/ei.json`), or once for everybody as `"ei_shared_dir"` in the
+beamline configuration (`config_bernina`). Without either, nothing is
+shared. `%ei --shared` shows what the folder holds and whether this account
+may update it.
+
+A session that reads new elog entries publishes them back: it updates a
+copy on its own disk and swaps the shared file for it (`os.replace`, under
+a lock directory `index/elog.lock`). The shared file is never changed in
+place, and readers open it read-only, so several accounts and consoles can
+use it at the same time. Publishing needs write access to the folder only,
+not to the file another account wrote; an account that can only read the
+folder still gets the entries and just does not publish.
 
 ### Which experiment an entry belongs to
 
@@ -691,28 +723,74 @@ the beamline.
 
 From the moment you ask, a terminal shows a spinner with the step `%ei`
 is at (updating the index, searching, asking the model) and the seconds
-waited -- and now and then, at random, a small animation instead (a
-chicken working on the chicken-and-egg question, an electron lasing
-through an undulator, a coffee brewing, a cat after a laser dot, a scan
-finding its peak). `"wait_animations"` in `~/.eco/ei.json` is the share of
-questions that get one (0.4; 0 for always the spinner). Jupyter, qtconsole
-and output that is not a terminal get neither.
+waited, under a small animation picked at random, never the same twice in
+a row: a chicken working on the chicken-and-egg question, an electron
+lasing through an undulator, a coffee brewing, a cat after a laser dot, a
+scan finding its peak, a pump and a probe pulse meeting at time zero, the
+detector robot swinging its arm, powder rings growing on a detector, tasks
+riding a conveyor into the DAQ, a Bragg reflection. `"wait_animations"` in
+`~/.eco/ei.json` is the share of questions that get one (1: all; 0: only
+the spinner). Jupyter, qtconsole and output that is not a terminal get
+neither.
 
-If [glow](https://github.com/charmbracelet/glow) is installed (on the
-SwissFEL consoles it is, as `/sf/daq/bin/glow`), a finished answer is shown
-rendered: headings, bold, lists and highlighted code instead of Markdown
-symbols. While the model writes, the wait display shows the last lines of
-the answer; when it is complete, the whole answer is printed rendered.
+The answer is shown as the model writes it, in full: each line is styled
+as soon as it is complete (headings, **bold**, `code`, bullets, code
+blocks). If [glow](https://github.com/charmbracelet/glow) is installed (on
+the SwissFEL consoles it is, as `/sf/daq/bin/glow`) and the finished
+answer still fits on the screen, it is drawn once more in the same place,
+rendered by glow; a longer answer stays as streamed. When the code check
+asks the model for a correction, the corrected answer replaces the first
+one the same way (or follows it, marked, if it no longer fits).
 
-**Ctrl-C while it writes:** the first Ctrl-C unfolds the answer: what is
-written so far is printed, and the rest follows as it comes (as plain
-Markdown, not rendered again at the end). A second Ctrl-C stops the
-request; what was written stays on the screen, marked incomplete. The line
-under the spinner says this while you wait. Without glow the answer is
-printed as it comes anyway, and Ctrl-C stops it. In
-`~/.eco/ei.json`, `"render": "plain"` switches this off, and
+**Ctrl-C** stops the answer; what was written stays on the screen, marked
+incomplete. In `~/.eco/ei.json`, `"render": "plain"` leaves out glow, and
 `"glow_style": "light"` suits a terminal with a light background; the
 default, `"auto"`, picks light or dark from `$COLORFGBG` and otherwise dark.
+
+## The session's magics
+
+A magic's help is often put together when the magic is registered (`%queue`
+lists its sub-commands that way), so it is not in eco's source for the
+index to find. `%ei` therefore reads the help of every magic registered in
+the running session (not IPython's own) and gives it to the model as an
+authoritative item whenever the question names the magic: `%queue`, or
+just "queue"/"queues", or the name together with the word "magic". The
+model's lookups can fetch it too (`describe('%queue')`).
+
+## When you doubt an answer
+
+A follow-up like "isn't there ...?", "doesn't it have ...?" or "are you
+sure?" searches the docs, the API and the magics again on that question
+alone, and the model is told to look again instead of repeating itself.
+The model is also told not to claim that something does not exist unless
+the context shows the complete list it would be in (a magic's help is
+one).
+
+## Typed without `%ei`
+
+A line at the prompt that is not Python but reads like a question --
+"how do I queue a scan twice?", "hmm doesn't the queue magic have
+repetitions?" -- is not shown as a `SyntaxError`; you are asked
+`ask %ei? [Y/n]` instead. Enter asks it; `n` shows the SyntaxError as
+before. Lines that start with a name the session knows (`mv mot 5`, `ls
+-la`), magics, `obj?` help requests and code with a typo are left alone.
+`"ask_on_syntax_error"` in `~/.eco/ei.json`: `"ask"` (default), `"always"`
+(no question), `false` (off).
+
+## Feature requests: `%ei --wish`
+
+When `%ei` says something does not exist and you think it should, record
+it:
+
+```python
+%ei --wish a repeat count for %queue
+%ei --wishes          # what has been asked for, newest first
+```
+
+The wish is stored with the last question and answer, as a file of its own
+in the shared folder's `wishes/` (else `~/.eco/ei_wishes`), for eco's
+maintainers. An answer that says something is not there ends with a
+reminder of `--wish`.
 
 ## In the browser
 
@@ -770,6 +848,9 @@ indexes a notes folder.
 | `%ei --guidelines` | Open points %ei could not settle from the guides, for eco's maintainers. |
 | `%ei --flag [NOTE]` | Log the last answer as not good enough, with the model's view of what was missing. |
 | `%ei --gaps` | What %ei could not answer well and what was missing, for eco's maintainers. |
+| `%ei --wish TEXT` | Record a feature you are missing, with the last question and answer (shared folder). |
+| `%ei --wishes [N]` | The recorded wishes, newest first. |
+| `%ei --shared [PATH]` | What the shared folder holds (elog entries, howto indexes, wishes); with PATH, use that folder (saved). |
 | `%ei -q QUESTION`, `--quick`, `--no-tools` | Ask for one quick answer, without the model's lookups. |
 | `%ei -t QUESTION`, `--tools` | Ask with lookups (the default; matters only with `"tools": false`). |
 | `%ei -s WORDS`, `--search` | Only search, without the model: the matching docs, API, command history, logbook entries and notes. |

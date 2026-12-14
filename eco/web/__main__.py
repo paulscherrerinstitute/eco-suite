@@ -5,6 +5,8 @@ Serves a namespace to the web client from this process alone, without an
 IPython session (`eco web --no-console`). Normally `eco web` starts an IPython
 session with the gateway inside it instead, so the terminal and the browser
 share one session.
+
+ei: skip -- the web app's own machinery; users start it with `eco web` or eco.start_web()
 """
 import argparse
 import importlib

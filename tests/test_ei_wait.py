@@ -10,11 +10,12 @@ import eco.ei_wait as ew
 
 
 def _screen(data):
-    """The lines a terminal shows after `data` (newlines, \\r, cursor up, clear below)."""
+    """The lines a terminal shows after `data` (newlines, \\r, cursor up, clear below;
+    colours and styles are dropped)."""
     screen, row, col = [[]], 0, 0
-    for tok in re.findall(r"\x1b\[\??\d*[A-Za-z]|\n|.", data, re.S):
+    for tok in re.findall(r"\x1b\[\??[\d;]*[A-Za-z]|\n|.", data, re.S):
         if tok.startswith("\x1b"):
-            m = re.match(r"\x1b\[(\??)(\d*)([A-Za-z])", tok)
+            m = re.match(r"\x1b\[(\??)([\d;]*)([A-Za-z])", tok)
             if m.group(3) == "A":
                 row = max(0, row - int(m.group(2) or 1))
             elif m.group(3) == "J":
@@ -126,7 +127,7 @@ class _MarkdownBackend:
         return self.text
 
 
-def test_with_glow_the_answer_is_previewed_then_rendered_whole(tmp_path, monkeypatch):
+def test_the_answer_streams_styled_and_glow_redraws_it_when_it_fits(tmp_path, monkeypatch):
     import shutil
     import sys
 
@@ -135,9 +136,6 @@ def test_with_glow_the_answer_is_previewed_then_rendered_whole(tmp_path, monkeyp
     monkeypatch.setattr(shutil, "get_terminal_size", lambda *a: shutil.os.terminal_size((80, 20)))
     monkeypatch.setattr(ei, "glow_path", lambda: "/usr/bin/glow")
     monkeypatch.setattr(ei, "glow", lambda text, width, config=None: "  RENDERED\n  " + text.replace("**", "") + "\n\n")
-    previews = []
-    real = ew.Waiting._draw
-    monkeypatch.setattr(ew.Waiting, "_draw", lambda self, frame: previews.append(list(self.preview)) or real(self, frame))
 
     class Slow(_MarkdownBackend):
         def chat(self, msgs, on_delta=None, stop=None):
@@ -156,13 +154,16 @@ def test_with_glow_the_answer_is_previewed_then_rendered_whole(tmp_path, monkeyp
         ei._print_answer(a, "q")
         return _screen(tty.getvalue())
 
-    screen = run(Slow(30))  # taller than the screen: rendered whole all the same
-    assert screen[:3] == ["In [1]: %ei q", "  RENDERED", "  line 0"] and "line 29" in screen
-    assert not any("**" in line for line in screen) and any(line.startswith("-- ") for line in screen)
-    assert any(p and p[-1].startswith("**line") for p in previews) and max(map(len, previews)) <= ei.PREVIEW_LINES
+    screen = run(Slow(3))  # fits: the streamed lines are replaced by glow's
+    assert screen[:3] == ["In [1]: %ei q", "  RENDERED", "  line 0"] and screen.count("line 0") == 0
+    assert any(line.startswith("-- ") for line in screen)
 
-    screen = run(_MarkdownBackend(3), render="plain")  # streamed as it comes
-    assert screen[1] == "**line 0**" and "  RENDERED" not in screen
+    screen = run(Slow(30))  # taller than the screen: stays as streamed, styled line by line
+    assert screen[1:4] == ["line 0", "line 1", "line 2"] and "line 29" in screen and "  RENDERED" not in screen
+    assert not any("**" in line for line in screen)
+
+    screen = run(_MarkdownBackend(3), render="plain")  # streamed and styled, no glow
+    assert screen[1] == "line 0" and "  RENDERED" not in screen
 
 
 def test_glow_renders_when_it_is_there():

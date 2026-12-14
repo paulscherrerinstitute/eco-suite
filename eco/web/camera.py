@@ -11,6 +11,8 @@ behind. The relay stops when its last viewer goes.
 PTZ control (tap to center, drag a box to zoom, zoom steps, home, wide)
 goes through the client session (`ClientSession._op_ptz`), with the
 same write permissions as any other write.
+
+ei: skip -- the web app's own machinery; users start it with `eco web` or eco.start_web()
 """
 import logging
 import threading

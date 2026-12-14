@@ -49,6 +49,9 @@ excerpts, are sent to that endpoint -- nothing else leaves the machine.
                     are logged for the maintainers: %ei --guidelines
     %ei --flag ...  the last answer was not good enough (a note helps); weak
                     answers are also logged by themselves: %ei --gaps
+    %ei --wish ...  a feature you are missing, recorded for the maintainers
+                    with the last question (shared folder, eco.ei_shared);
+                    %ei --wishes lists them
     %ei -b ...      answer in the browser   %ei -b       the last answer there
     %ei -m openai/gpt-oss-120b ...          another model (kept)
     %ei --paste     last answer's code to the next prompt
@@ -113,6 +116,7 @@ From Python: `eco.ei.ask("...")`, `eco.ei.assistant()`, `.scan(paths)`,
 """
 import contextlib
 import datetime
+import inspect
 import json
 import os
 import queue
@@ -124,7 +128,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from eco import ei_gaps, ei_host, ei_reading, logs_ask, logs_sources
+from eco import ei_gaps, ei_host, ei_reading, ei_shared, logs_ask, logs_sources
 
 CONFIG_PATH = Path.home() / ".eco" / "ei.json"
 KEY_PATH = Path.home() / ".eco" / "ei_api_key"
@@ -144,12 +148,13 @@ DEFAULT_CONFIG = {
     # where scanned and captured pictures are kept (mode 700)
     "scan_dir": "~/.eco/ei_scans",
     "max_tokens": 1500,
-    # share of questions (0..1) that get a small animation instead of the
-    # spinner while the model thinks (terminal only); 0: always the spinner
-    "wait_animations": 0.4,
-    # how a finished answer is shown in a terminal: "auto" renders it with
-    # glow (https://github.com/charmbracelet/glow) when glow is found, "plain"
-    # leaves the streamed text; "glow_style" "dark" or "light" ("auto": from
+    # share of questions (0..1) that get a small animation above the
+    # spinner while %ei works (terminal only); 0: only the spinner
+    "wait_animations": 1.0,
+    # the answer streams in full, styled line by line; "auto": once complete
+    # it is rendered again by glow (https://github.com/charmbracelet/glow) in
+    # its place, when glow is found and the answer still fits on the screen;
+    # "plain" keeps the stream; "glow_style" "dark" or "light" ("auto": from
     # $COLORFGBG, else dark)
     "render": "auto",
     "glow_style": "auto",
@@ -232,6 +237,14 @@ DEFAULT_CONFIG = {
     # itself). false: only a question updates it. ECO_EI_BACKGROUND=0 too.
     "background_refresh": True,
     "background_interval": 300,
+    # a line typed at the prompt that is not Python but reads like a question
+    # ("how do I ...", "isn't there a ...?"): "ask" offers to send it to %ei,
+    # "always" sends it without asking, false shows the SyntaxError as before
+    "ask_on_syntax_error": "ask",
+    # the folder %ei sessions share (eco.ei_shared: the elog part of the
+    # index, howto indexes, wishes); null: the beamline configuration's
+    # "ei_shared_dir", else nothing is shared
+    "shared_dir": None,
 }
 
 #: the system prompt, assembled from the host(s): BASE_PROMPT with their
@@ -276,6 +289,11 @@ context items you used by their [tag].
 or starts an acquisition.
 - A context item marked "!! code check" holds code that does not fit today's \
 code: never copy it; say it is outdated if it is the only source.
+- Say that something does not exist (an option, a sub-command, a method, a \
+keyword) only when the context shows the complete list it would be in -- a \
+[magic ...] item is a magic's complete help. Otherwise say you did not find \
+it and how to check (`%name help`, `help(obj)`), and look it up first if you \
+can.
 {rules}"""
 
 
@@ -328,7 +346,7 @@ def load_packs(dirs=None):
 #: values ~/.eco/ei.json got as defaults when it was written; they follow
 #: the current default instead of pinning the old one
 FORMER_DEFAULTS = {
-    "wait_animations": (0.25,),
+    "wait_animations": (0.25, 0.4),
     "elog_logbooks": (["SwissFEL commissioning", "SwissFEL Diagnostics"],),
     # ai.psi.ch no longer offers it (2026-12-13)
     "model": ("Qwen3.8-27B",),
@@ -744,6 +762,9 @@ class Assistant:
         self._scilog_failed = False
         self._elog_failed = False
         self._index_lock = threading.Lock()
+        # the first, long read of an elog logbook runs in a thread of its own
+        self._elog_lock = threading.Lock()
+        self._elog_thread = None
         self.user_ns = None  # the session's names, for the code check (set by %ei)
         self._symbols = None
         self._logcheck = None
@@ -937,7 +958,7 @@ class Assistant:
     def first_index_steps(self):
         """The long first-time parts of the next refresh_index():
         [(what, rough seconds)], empty once everything is indexed."""
-        from eco import logs_elog, logs_scilog
+        from eco import logs_scilog
 
         exists = Path(self.db_path).exists()
         steps = [] if exists else [("docs, eco source and command history", 90)]
@@ -945,10 +966,8 @@ class Assistant:
             filters = (logs_scilog.load_selection(self.db_path) if exists else None) or self.config.get("scilog_default")
             if filters and not self._scilog_failed and not (exists and logs_scilog.indexed_logbooks(self.db_path)):
                 steps.append(("SciLog", 20))
-            known = logs_elog.indexed_logbooks(self.db_path) if exists else {}
-            fresh = [lb for lb in self.config.get("elog_logbooks") or [] if lb not in known]
-            if fresh and not self._elog_failed:
-                steps.append((f"the elog {', '.join(fresh)}", 30))
+            # the elog is not among them: it is copied from the shared folder
+            # or read in the background (_refresh_elog)
         except Exception:
             pass  # an unreadable index: refresh_index reports it
         return steps
@@ -1088,33 +1107,83 @@ class Assistant:
         if report and r["dropped"]:
             report(f"eco.ei: {r['dropped']} SciLog posts removed: {r['identity']} can no longer read their logbooks")
 
-    def _refresh_elog(self, report, rebuild=False, first_time=True):
+    def shared_dir(self):
+        """The folder %ei sessions share (eco.ei_shared), or None."""
+        return ei_shared.shared_dir(self.config)
+
+    def _refresh_elog(self, report, rebuild=False, first_time=True, background=None):
         """New entries of config["elog_logbooks"] (first_time=False: only
-        of those indexed already). One failure report per session; the
-        existing index is searched regardless."""
+        of those indexed already). What the shared folder has (eco.ei_shared)
+        is copied first, so the elog is asked only for what came after, and
+        what was read is published there for the other sessions.
+
+        A logbook read for the first time (all its entries: a minute or
+        more) is read in a thread of its own when `background` (default:
+        when called for a question, i.e. with a report): the question is
+        answered meanwhile from what is indexed. One failure report per
+        session; the existing index is searched regardless."""
         from eco import logs_elog
 
-        logbooks = self.config.get("elog_logbooks") or []
+        logbooks = list(self.config.get("elog_logbooks") or [])
+        shared = self.shared_dir()
+        imported = {}
+        if shared is not None and logbooks and not rebuild:
+            try:
+                imported = ei_shared.import_elog(self.db_path, logbooks, shared)
+            except Exception as exc:
+                if report and not self._elog_failed:
+                    report(f"eco.ei: the shared elog index in {shared} was not read ({type(exc).__name__}: {exc})")
+            if imported and report and sum(imported.values()) > 500:
+                report("eco.ei: " + ", ".join(f"{lb}: {n} entries" for lb, n in imported.items())
+                       + f" copied from the shared index ({shared})")
         try:
             known = logs_elog.indexed_logbooks(self.db_path)
-            if not first_time:
-                logbooks = [lb for lb in logbooks if lb in known]
-            if not logbooks and not known:
+        except Exception:
+            known = {}
+        if not first_time:
+            logbooks = [lb for lb in logbooks if lb in known]
+        if not logbooks and not known:
+            return None
+        fresh = [lb for lb in logbooks if lb not in known]
+        if background is None:
+            background = report is not None
+        if (fresh or rebuild) and background:
+            if self._elog_thread is not None and self._elog_thread.is_alive():
                 return None
-            fresh = [lb for lb in logbooks if lb not in known]
-            if (fresh or rebuild) and report:
-                report(f"eco.ei: reading the elog {', '.join(fresh or logbooks)} -- all entries, ~30 s for SwissFEL commissioning ...")
-            periods = {lb: logs_elog.read_periods(p) for lb, p in (self.config.get("elog_experiments") or {}).items()}
-            r = logs_elog.update(
-                logbooks, db_path=self.db_path, report=report if (fresh or rebuild) else None, rebuild=rebuild,
-                periods=periods,
+            if report:
+                report(f"eco.ei: reading the elog {', '.join(fresh or logbooks)} in the background (a minute or more); "
+                       "this answer comes from what is indexed, the next ones include it")
+            self._elog_thread = threading.Thread(
+                target=self._update_elog, args=(logbooks, None, rebuild, shared), name="eco-ei-elog", daemon=True
             )
+            self._elog_thread.start()
+            return None
+        return self._update_elog(logbooks, report if (fresh or rebuild) else None, rebuild, shared, failures=report)
+
+    def _update_elog(self, logbooks, report, rebuild, shared, failures=None):
+        """logs_elog.update(), then the result published to the shared folder."""
+        from eco import logs_elog
+
+        if not self._elog_lock.acquire(blocking=False):
+            return None  # another thread is reading it
+        try:
+            periods = {lb: logs_elog.read_periods(p) for lb, p in (self.config.get("elog_experiments") or {}).items()}
+            r = logs_elog.update(logbooks, db_path=self.db_path, report=report, rebuild=rebuild, periods=periods)
         except Exception as exc:
-            if report and not self._elog_failed:
-                report(f"eco.ei: elog not updated ({type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''})")
+            if failures and not self._elog_failed:
+                failures(f"eco.ei: elog not updated ({type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''})")
             self._elog_failed = True
             return None
+        finally:
+            self._elog_lock.release()
         self._elog_failed = False
+        if shared is not None and r and (r["new_entries"] or rebuild):
+            try:
+                r["published"] = ei_shared.publish_elog(self.db_path, logbooks, shared)
+            except Exception as exc:
+                r["published"] = {}
+                if failures:
+                    failures(f"eco.ei: the elog entries were not shared ({type(exc).__name__}: {exc})")
         return r
 
     def howto_indexes(self):
@@ -1122,7 +1191,9 @@ class Assistant:
         h = self.config.get("howtos") or {}
         if not h.get("enabled", True):
             return []
-        return [str(Path(p).expanduser()) for p in h.get("indexes", []) if Path(p).expanduser().is_file()]
+        found = [str(Path(p).expanduser()) for p in h.get("indexes", []) if Path(p).expanduser().is_file()]
+        names = {Path(p).name for p in found}  # a local copy of a shared one wins
+        return found + [p for p in ei_shared.howto_indexes(self.shared_dir()) if Path(p).name not in names]
 
     def search(self, query, k=10, kinds=logs_ask.ALL_KINDS, **kw):
         """logs_ask.search over this assistant's index and its howto indexes."""
@@ -1185,7 +1256,8 @@ class Assistant:
                 (("api",), quota.get("api", 8), "eco." if module_out else None, None),
                 (("example",), quota.get("example", 3), None, None),
             ]
-        hits = self.recent_hits(question) if not topic else []
+        hits = self.magic_hits(question + (" " + self.history[-1][0] if follow_up and self.history else ""))
+        hits += self.recent_hits(question) if not topic else []
         if not topic:
             # the class of each device the question names, with its components
             for _name, cls in self.namespace.named(question)[:3]:
@@ -1201,6 +1273,44 @@ class Assistant:
                     found.sort(key=lambda h: logs_ask._STATUS_ORDER[h.status])
                 hits += [h for h in found if h not in hits]
         return hits
+
+    def magics(self):
+        """{name: help text} of the session's line/cell magics that are not
+        IPython's own: what the source index cannot see, since a magic's
+        help is often put together when it is registered."""
+        try:
+            from IPython import get_ipython
+
+            shell = get_ipython()
+            table = shell.magics_manager.magics if shell is not None else {}
+        except Exception:
+            return {}
+        found = {}
+        for kind in ("line", "cell"):
+            for name, fn in table.get(kind, {}).items():
+                owner = getattr(fn, "__self__", None)
+                module = getattr(fn, "__module__", None) or (type(owner).__module__ if owner is not None else "")
+                if not module or module.startswith("IPython") or name in found:
+                    continue
+                doc = inspect.getdoc(fn) or ""
+                if doc:
+                    found[name] = doc
+        return found
+
+    def magic_hits(self, question):
+        """The help of each magic the question names: `%queue`, or the name
+        itself (queue, queues) when it says "magic" or the name is not an
+        everyday word of questions."""
+        text = question.lower()
+        words = {w.rstrip("s") for w in re.findall(r"[a-z_][a-z0-9_]*", text)}
+        magic_word = "magic" in text or "%" in text
+        hits = []
+        for name, doc in sorted(self.magics().items()):
+            low = name.lower()
+            named = f"%{low}" in text or (len(low) >= 3 and low.rstrip("s") in words and (magic_word or low not in _COMMON_WORDS))
+            if named:
+                hits.append(logs_ask.Hit("magic", f"%{name}\n{doc}", f"%{name}", "ok", "", 0.0, "magic", 0.0))
+        return hits[:3]
 
     def recent_hits(self, question, now=None):
         """The logbook entries (elog, SciLog) of the time span the question
@@ -1295,6 +1405,8 @@ class Assistant:
             old = logs_ask.howto_age_years(h) > logs_ask.HOWTO_OLD_YEARS
             by = f"; by {h.flags}" if h.flags else ""
             return (f"{h.cite()} (howto{by}{'; may be outdated' if old else ''})\n{h.text[:1500]}")
+        if h.kind == "magic":
+            return f"{h.cite()} (the magic's own help, as registered in this session: authoritative)\n{h.text[:3500]}"
         if h.kind == "doc":
             return f"{h.cite()} (documentation{mark.strip(' ()') and ', ' + mark.strip(' ()')})\n{h.text[:1200]}{self.outdated(h)}"
         return f"{h.cite()}\n{h.text[:1200]}{self.outdated(h)}"
@@ -1386,6 +1498,14 @@ class Assistant:
         if on_phase:
             on_phase("searching")
         hits = self.retrieve(question, follow_up=not search_only)
+        doubted = bool(self.history) and not search_only and bool(_DOUBT_RX.search(question))
+        if doubted:
+            # the last answer missed something: search again on this question
+            # alone, so the previous one's words do not decide what is found
+            again = self.magic_hits(question + " " + self.history[-1][0] + " magic")
+            for kinds in (("doc",), ("api",)):
+                again += self.search(question, k=5, kinds=kinds)
+            hits += [h for h in again if h not in hits]
         if stop is not None and stop.is_set():  # stopped while indexing or searching: no model
             self.shown = Answer(question, "(stopped before the model was asked)", hits, "", time.time() - t0)
             return self.shown
@@ -1416,6 +1536,8 @@ class Assistant:
             self.shown = Answer(question, "(stopped before the model was asked)", hits, "", time.time() - t0)
             return self.shown
         msgs = self.messages(question, hits)
+        if doubted:
+            msgs[-1]["content"] += DOUBT_NOTE
         if reading is not None:
             msgs[-1]["content"] += "\n\n" + reading.note()
         if on_phase:
@@ -1675,10 +1797,20 @@ def _print_answer(asst, question, **kwargs):
     out = sys.stdout
     # one display for the whole wait: the index update and the search come
     # before the model, and on a console they take seconds too
+    terminal = ei_wait.in_terminal(out)
     waiting = []
-    if ei_wait.in_terminal(out):
-        animation = ei_wait.pick(asst.config.get("wait_animations", 0))
+    if terminal:
+        animation = ei_wait.pick(asst.config.get("wait_animations", 1.0))
         waiting.append(ei_wait.Waiting(out, label="getting ready", animation=animation).start())
+        waiting[0].hint = "Ctrl-C: stop"
+    # the answer is shown as it is written, in full; in a terminal styled line
+    # by line, and once complete rendered by glow in its place if it still
+    # fits on the screen (config "render": "auto"; "plain" keeps the stream)
+    printer = ei_wait.StreamPrinter(out, style=terminal)
+    glow_after = terminal and asst.config.get("render", "auto") == "auto" and glow_path() is not None
+    lock = threading.Lock()  # on_delta runs in the answering thread
+    stop = threading.Event()
+    state = {"abandoned": False}
 
     def paused():
         shown = waiting[:1]  # the answering thread may take it off the screen meanwhile
@@ -1690,40 +1822,18 @@ def _print_answer(asst, question, **kwargs):
 
     def report(text):
         with paused():
+            if printer.started:
+                printer.finish()
+                printer.clean = False  # the answer can no longer be redrawn in place
             print(text)
-
-    streamed = []
-    # with glow the answer is shown once complete, rendered; meanwhile its
-    # last lines are a preview in the wait display -- until Ctrl-C unfolds it
-    rendering = bool(waiting) and asst.config.get("render", "auto") == "auto" and glow_path() is not None
-    state = {"unfolded": False, "abandoned": False}
-    lock = threading.Lock()  # on_delta runs in the answering thread
-    stop = threading.Event()
-    if waiting:
-        waiting[0].hint = ("Ctrl-C: show the answer as it is written · again: stop" if rendering else "Ctrl-C: stop")
 
     def on_delta(piece):
         with lock:
             if state["abandoned"]:
                 return
-            streamed.append(piece)
-            if rendering and not state["unfolded"] and waiting:
-                waiting[0].label = f"{asst.model} is writing"
-                waiting[0].preview = "".join(streamed).rstrip().split("\n")[-PREVIEW_LINES:]
-                return
             if waiting:
                 waiting.pop().stop()
-            out.write(piece)
-            out.flush()
-
-    def unfold():
-        """The answer so far, then the rest as it comes (no glow rendering at the end)."""
-        with lock:
-            state["unfolded"] = True
-            if waiting:
-                waiting.pop().stop()
-            out.write("".join(streamed) or f"eco.ei: the answer appears here as {asst.model} writes it; Ctrl-C again stops\n")
-            out.flush()
+            printer.write(piece)
 
     def confirm(steps):
         what = ", ".join(f"{name} ~{seconds} s" for name, seconds in steps)
@@ -1753,20 +1863,13 @@ def _print_answer(asst, question, **kwargs):
         return through_session(clarify, reading)
 
     def on_revise(problems):
-        # with glow nothing was printed yet: the corrected answer replaces it
+        # the corrected answer replaces the first one where it can, else follows it
         with lock:
-            if state["unfolded"]:
-                streamed.append(REVISED_NOTE)
-                out.write(REVISED_NOTE)
-                out.flush()
-                return
-            streamed.clear()
-            if waiting:
-                waiting[0].preview = []
+            if not printer.erase():
+                printer.write(REVISED_NOTE)
 
-    if rendering:
-        kwargs.setdefault("on_revise", on_revise)
-    if ei_wait.in_terminal(out) and sys.stdin.isatty():
+    kwargs.setdefault("on_revise", on_revise)
+    if terminal and sys.stdin.isatty():
         kwargs.setdefault("confirm", confirm_here)
         kwargs.setdefault("clarify", clarify_here)
     kwargs.setdefault("report", report)
@@ -1784,10 +1887,9 @@ def _print_answer(asst, question, **kwargs):
             done.set()
 
     # The answer is worked out in a thread and waited for in slices here, so that Ctrl-C reaches
-    # this loop instead of breaking off the request: the first unfolds a glow answer, the next stops.
+    # this loop instead of breaking off the request.
     worker = threading.Thread(target=work, name="eco-ei-answer", daemon=True)
     worker.start()
-    interrupts = 0
     try:
         while not done.is_set():
             try:
@@ -1799,10 +1901,6 @@ def _print_answer(asst, question, **kwargs):
                     finally:
                         box["done"].set()
             except KeyboardInterrupt:
-                interrupts += 1
-                if rendering and not state["unfolded"] and interrupts == 1:
-                    unfold()
-                    continue
                 stop.set()
                 done.wait(3)  # a stream ends at its next piece
                 if not done.is_set():  # still indexing or searching: left to finish on its own
@@ -1817,6 +1915,7 @@ def _print_answer(asst, question, **kwargs):
         with lock:  # erased before anything else is printed
             if waiting:
                 waiting.pop().stop()
+            printer.finish()
     if "exc" in result:
         exc = result["exc"]
         if isinstance(exc, KeyboardInterrupt):
@@ -1829,17 +1928,17 @@ def _print_answer(asst, question, **kwargs):
         print("\neco.ei: stopped")
         return None
     if stop.is_set():
-        if rendering and not state["unfolded"] and streamed:
-            print("".join(streamed))
-        print("\neco.ei: stopped" + (" -- the answer above is incomplete" if streamed else ""))
+        print("\neco.ei: stopped" + (" -- the answer above is incomplete" if printer.started else ""))
         return None
-    rendering = rendering and not state["unfolded"]  # unfolded: already shown as it came
     if ans.model:
-        rendered = _render(asst.config, out, ans.text) if rendering else False
+        if not printer.started:  # nothing streamed (a backend without streaming)
+            printer.write(ans.text)
+            printer.finish()
+        rendered = glow_after and printer.erase() and _render(asst.config, out, ans.text)
         checked = {None: "", True: "; code checked against eco", False: "; code NOT verified (see the note)"}[
             None if ans.problems is None else not ans.problems
         ] + (" after a correction" if ans.revised and not ans.problems else "")
-        print(f"{'' if rendered else chr(10)}\n-- {ans.model}, {ans.seconds:.1f} s; context: {ans.sources()}{checked}")
+        print(f"{'' if rendered else chr(10)}-- {ans.model}, {ans.seconds:.1f} s; context: {ans.sources()}{checked}")
         if ans.tool_calls:
             print("-- looked up: " + "; ".join(f"{n} {_short_args(a, 40)}" for n, a, _r in ans.tool_calls))
         if ans.reading is not None:
@@ -1849,6 +1948,8 @@ def _print_answer(asst, question, **kwargs):
             print(sources)
         if ans.code:
             print("-- `%ei --paste` puts the code at the next prompt")
+        if _MISSING_RX.search(ans.text):
+            print("-- missing something? `%ei --wish WHAT` records it as a feature request")
     elif ans.reading is not None:
         print(ans.text)  # stopped at the questions asked back
     else:
@@ -1906,10 +2007,6 @@ def glow(text, width, config=None):
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 and r.stdout.strip() else None
-
-
-#: lines of the answer shown while it is being written (with glow)
-PREVIEW_LINES = 3
 
 
 def _render(config, out, text):
@@ -2036,6 +2133,8 @@ def ei_magic(line, cell=None):
     asst = assistant(_shell_namespace(shell))
     asst.user_ns = getattr(shell, "user_ns", None)
     text = (line + ("\n" + cell if cell else "")).strip()
+    if text.startswith(_MAYBE + " "):
+        return _maybe_ask(asst, shell, text[len(_MAYBE):].strip())
     try:
         args = shlex.split(text.split("\n")[0]) if text.startswith("-") else []
     except ValueError:
@@ -2130,7 +2229,7 @@ def ei_magic(line, cell=None):
         _scilog_magic(asst, "--scilog-index", _scilog_default(asst, rest.strip()))
         return None
     if opt == "--elog":
-        r = asst._refresh_elog(print, rebuild="--rebuild" in rest)
+        r = asst._refresh_elog(print, rebuild="--rebuild" in rest, background=False)
         if r:
             print(f"eco.ei: elog read as {r['identity']}: {r['new_entries']} entries from {r['logbooks']} logbooks, {r['items']} items in the index")
         return None
@@ -2191,6 +2290,35 @@ def ei_magic(line, cell=None):
         return None
     if opt == "--gaps":
         print(ei_gaps.report(ei_gaps.read()))
+        return None
+    if opt == "--shared":
+        if rest:
+            path = Path(rest).expanduser()
+            if not path.is_dir():
+                print(f"eco.ei: {path} is not a folder")
+                return None
+            asst.config["shared_dir"] = str(path)
+            _save_config_value("shared_dir", str(path))
+        print("\n".join(ei_shared.status(asst.shared_dir())))
+        return None
+    if opt == "--wish":
+        last = asst.last
+        if not rest and last is None:
+            print("eco.ei: `%ei --wish WHAT YOU WOULD LIKE` -- recorded for eco's maintainers, "
+                  "together with the last question and answer")
+            return None
+        path = ei_shared.record_wish(asst.shared_dir(), rest, last.question if last else "",
+                                     last.text if last else "", asst.model)
+        print(f"eco.ei: wish recorded ({path}); `%ei --wishes` lists them. Thanks.")
+        return None
+    if opt == "--wishes":
+        wishes = ei_shared.read_wishes(asst.shared_dir())
+        if not wishes:
+            print("eco.ei: no wishes recorded yet")
+        for w in wishes[: int(rest) if rest.isdigit() else 20]:
+            print(f"{w.get('time', '?')}  {w.get('user', '?')}: {w.get('wish') or '(no note)'}")
+            if w.get("question"):
+                print(f"    after: {w['question'][:110]}")
         return None
     if opt == "--flag":
         if asst.flag(rest):
@@ -2446,12 +2574,37 @@ def _status(asst, key_where):
         f"API key {'from ' + key_where if key_where else 'MISSING -- search only, `%ei --key` once you have one'}; "
         f"{len(asst.history)} earlier question(s) in this conversation.\n"
         "%ei <question> | -n new | -a read & ask back | -d direct | -t with lookups | -s search only | -b browser | "
-        "-m MODEL | --paste | --flag [NOTE] | --gaps | --guidelines | --bad TEXT | --check-logs | "
+        "-m MODEL | --paste | --flag [NOTE] | --wish TEXT | --wishes | --shared [PATH] | --gaps | --guidelines | --bad TEXT | --check-logs | "
         "--scan FILES | --scan-image VAR | --webcam | --key | --index | --rebuild | --scilog [pgroup] | --notes PATH | "
         "--scilog-token | --scilog-logbooks | --scilog-index | --scilog-search TEXT | "
         "--examples PATH | --models | --config | --help"
     )
 
+
+#: an answer saying that what was asked for does not exist
+_MISSING_RX = re.compile(
+    r"\b(there is no|there's no|does not exist|doesn'?t exist|is not (available|possible|supported)|"
+    r"not (yet )?(available|supported)|no such|cannot do it|can'?t do it|isn'?t possible)\b",
+    re.I,
+)
+
+#: a follow-up that doubts the last answer ("isn't there ...?", "are you sure?")
+_DOUBT_RX = re.compile(
+    r"\b(isn'?t there|is there (really )?no|aren'?t there|doesn'?t (it|the|that|this)|don'?t (they|the)|"
+    r"are you sure|i (think|thought|believe) there|you missed|didn'?t you|there should be|shouldn'?t there|"
+    r"what about|i remember|missing)\b",
+    re.I,
+)
+
+DOUBT_NOTE = (
+    "\n\nThe user doubts your previous answer. Do not repeat it: check the context above again (the "
+    "[magic ...] and [doc ...] items first) and look the thing up (search, describe '%name' for a magic) "
+    "before answering. If you were wrong, say so plainly and give the right way."
+)
+
+#: magic names that are also ordinary words: such a magic's help is added
+#: only when the question also says "magic" or writes %name
+_COMMON_WORDS = {"time", "timeit", "run", "load", "save", "edit", "history", "list", "who", "store", "paste", "reset", "env", "set"}
 
 _QUESTION_LINE_RX = re.compile(r"^%ei(\s.*)?$", re.S)
 
@@ -2467,6 +2620,87 @@ def _question_mark_transform(lines):
     if not line.rstrip().endswith("?") or not _QUESTION_LINE_RX.match(line):
         return lines
     return [f"get_ipython().run_line_magic('ei', {line[3:].strip()!r})\n"]
+
+
+#: the option a prose line typed at the prompt is handed to %ei with
+_MAYBE = "--from-prompt"
+
+_FUNCTION_WORDS = {
+    "the", "a", "an", "is", "are", "was", "how", "what", "why", "where", "which", "who", "when", "can", "could",
+    "should", "would", "there", "i", "you", "we", "to", "do", "does", "doesn't", "isn't", "aren't", "don't", "it",
+    "this", "that", "of", "for", "with", "not", "my", "me", "some", "any", "have", "has", "if", "in", "on", "and",
+    "or", "please", "hmm", "ok", "so", "way", "possible",
+}
+_STARTS_ESCAPE = ("%", "!", "?", "/", ",", ";", "#")
+
+
+def looks_like_prose(text, names=()):
+    """True when `text`, which is not valid Python, reads like an English
+    question or sentence: a few lines at most, mostly words, several of them
+    the small words sentences are made of, not starting with a name the
+    session knows (`mv mot 5`, `ls -l` stay what they are)."""
+    import ast as _ast
+
+    stripped = text.strip()
+    if not stripped or stripped.startswith(_STARTS_ESCAPE) or stripped.count("\n") > 2:
+        return False
+    try:
+        _ast.parse(stripped)
+        return False
+    except SyntaxError:
+        pass
+    words = re.findall(r"[A-Za-z][A-Za-z']*", stripped)
+    if len(words) < 3 or words[0] in names:
+        return False
+    letters = sum(len(w) for w in words)
+    if letters < 0.7 * len(re.sub(r"\s", "", stripped)):
+        return False  # mostly symbols: code with a typo
+    small = sum(1 for w in words if w.lower() in _FUNCTION_WORDS)
+    return small >= 2 or (small >= 1 and stripped.endswith("?"))
+
+
+def _prose_transform(lines):
+    """IPython cleanup transform: a cell that is prose, not Python, goes to
+    %ei (which asks first, config "ask_on_syntax_error")."""
+    text = "".join(lines)
+    if len(lines) > 3 or not text.strip():
+        return lines
+    try:
+        from IPython import get_ipython
+
+        shell = get_ipython()
+        names = set(shell.user_ns) | set(shell.magics_manager.magics["line"])
+        names |= {name for name, _cmd in shell.alias_manager.aliases}  # ls, cat, ...
+    except Exception:
+        shell, names = None, set()
+    if not looks_like_prose(text, names):
+        return lines
+    if (load_config().get("ask_on_syntax_error", "ask") in (False, None, "off", "no")):
+        return lines
+    return [f"get_ipython().run_line_magic('ei', {(_MAYBE + ' ' + text.strip())!r})\n"]
+
+
+def _maybe_ask(asst, shell, text):
+    """A prose line from the prompt: offer it to %ei, or show the
+    SyntaxError it would have given."""
+    mode = asst.config.get("ask_on_syntax_error", "ask")
+    go = mode in ("always", "yes")
+    if not go:
+        try:
+            reply = input("eco: that is not Python -- ask %ei? [Y/n] ")
+        except (EOFError, KeyboardInterrupt):
+            reply = "n"
+        go = reply.strip().lower() in ("", "y", "yes", "j", "ja")
+    if go:
+        return _print_answer(asst, text)
+    try:
+        compile(text, "<ipython-input>", "exec")
+    except SyntaxError:
+        if shell is not None:
+            shell.showsyntaxerror()
+        else:
+            raise
+    return None
 
 
 _background = {"thread": None, "stop": None}
@@ -2534,4 +2768,6 @@ def register_magic(shell):
     cleanup = getattr(shell, "input_transformers_cleanup", None)
     if cleanup is not None and _question_mark_transform not in cleanup:
         cleanup.append(_question_mark_transform)
+    if cleanup is not None and _prose_transform not in cleanup:
+        cleanup.append(_prose_transform)
     start_background_refresh(shell)

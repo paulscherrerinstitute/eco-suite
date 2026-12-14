@@ -2,6 +2,8 @@
 what runs, what waits, how far the running scan is, what a task printed --
 and the controls of the Qt queue panel (ScanQueuePanel) that act on what is
 already queued. Nothing here adds, repeats or edits a task.
+
+ei: skip -- the web app's own machinery; users start it with `eco web` or eco.start_web()
 """
 import re
 

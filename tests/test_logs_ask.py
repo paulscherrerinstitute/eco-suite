@@ -152,3 +152,27 @@ def test_the_index_stays_off_network_shares(tmp_path, monkeypatch):
     assert con.execute("SELECT value FROM meta WHERE key = 'k'").fetchone() == ("v",)
     con.close()
     assert oct(new.parent.stat().st_mode & 0o777) == "0o700"
+
+
+def test_an_ei_line_in_the_module_docstring_holds_for_the_whole_module(tmp_path):
+    pkg = tmp_path / "eco"
+    pkg.mkdir()
+    (pkg / "internal.py").write_text(
+        '"""Server side of something.\n\nei: skip -- the web app\'s own machinery\n"""\n\n'
+        'def act(name, what):\n    """Do it."""\n\nclass Panel:\n    """A panel."""\n'
+    )
+    (pkg / "old.py").write_text(
+        '"""Old helpers.\n\nei: legacy -- use eco.new\n"""\n\n'
+        'def helper(x):\n    """Help."""\n\ndef kept(y):\n    """Kept.\n\n    ei: preferred\n    """\n'
+    )
+    assert la._api_chunks_marked(pkg / "internal.py", src_root=pkg) == []
+    marks = {name: flags for name, _text, flags in la._api_chunks_marked(pkg / "old.py", src_root=pkg)}
+    assert marks == {"eco.old.helper": "legacy: use eco.new", "eco.old.kept": "preferred"}
+
+
+def test_the_web_apps_machinery_is_not_offered_as_api():
+    from pathlib import Path
+
+    web = Path(la.SRC_DIR) / "web"
+    assert la._api_chunks_marked(web / "queues.py") == []
+    assert la._api_chunks_marked(web / "gateway.py") == []

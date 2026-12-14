@@ -8,6 +8,8 @@ is meant to implement the same small interface later:
 - ``names()``               -- {"initialized": [...], "lazy": [...], "failed": {name: reason}}
 - ``resolve(name)``         -- a top-level object, initializing a lazy one
 - ``svg(obj, live)``        -- (svg text, click prefix) for an object with a panel
+
+ei: skip -- the web app's own machinery; users start it with `eco web` or eco.start_web()
 """
 import logging
 import os
