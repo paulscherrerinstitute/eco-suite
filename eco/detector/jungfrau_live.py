@@ -653,14 +653,26 @@ class RegionRoi:
         c = self.cut(image)
         return float(np.nanmean(c)) if c.size else float("nan")
 
-    def bbox(self):
-        """The bounding rectangle of the bound pixel map as a ``Roi`` (e.g.
-        for DAP, which only takes rectangles), None if no pixel is in it."""
+    def bbox(self, margin=0, name=None):
+        """The smallest rectangle (``Roi``) holding every selected pixel of
+        the bound map, widened by ``margin`` pixels (clipped to the image),
+        e.g. for DAP, which only takes rectangles; None if no pixel is in it.
+        It holds other pixels too (a whole ring gives nearly the full image)
+        and is fixed: the region moves with the diffractometer, the box not."""
         m = self._need_mask()
         rows, cols = np.nonzero(m)
         if not rows.size:
             return None
-        return Roi(cols.min(), cols.max() + 1, rows.min(), rows.max() + 1, name=self.name)
+        h, w = m.shape
+        margin = int(margin)
+        return Roi(max(cols.min() - margin, 0), min(cols.max() + 1 + margin, w),
+                   max(rows.min() - margin, 0), min(rows.max() + 1 + margin, h), name=name or self.name)
+
+    def fill_fraction(self):
+        """Selected pixels / pixels of the bounding box: how much of the box
+        the region really is (1: a rectangle anyway)."""
+        b = self.bbox()
+        return 0.0 if b is None else self.n_pixels / (b.shape[0] * b.shape[1])
 
     def spec(self):
         """JSON form (settings file, jfview): {"ranges": {axis: [lo, hi]}}."""
@@ -1190,6 +1202,26 @@ class JungfrauLive:
                 m |= r.mask(shape)
         return m
 
+    def region_to_rect(self, name, new_name=None, margin=0, shape=None, crystal=None, angles=None, energy=None,
+                       ub=None):
+        """Store the rectangle enclosing all pixels the region ROI ``name``
+        selects at this position (``RegionRoi.bbox``) as an ordinary ROI
+        ``new_name`` (default "<name>_box"; ``new_name=name`` replaces the
+        region), e.g. for DAP. ``margin``: pixels added on every side."""
+        r = self.rois[name]
+        if not isinstance(r, RegionRoi):
+            raise ValueError(f"{name!r} is a rectangle already")
+        m = self.pixel_mask(name, shape, crystal, angles, energy, ub)
+        box = RegionRoi(r.ranges, name)
+        box._mask = m
+        new_name = new_name or f"{name}_box"
+        rect = box.bbox(margin, name=new_name)
+        if rect is None:
+            raise ValueError(f"{name!r} selects no pixel at this position")
+        self.rois[new_name] = rect
+        self.save()
+        return rect
+
     def _shape(self):
         key, c = self._coord_cache
         if self.receiver is None and c is not None:
@@ -1236,12 +1268,17 @@ class JungfrauLive:
         rois = self._bound_rois(img.shape, crystal, angles, energy, ub)
         return {k: getattr(r, what)(img) for k, r in rois.items()}
 
-    def rois_to_dap(self, names=None, rois=None):
+    def rois_to_dap(self, names=None, rois=None, regions="skip", margin=0, crystal=None, angles=None, energy=None,
+                    ub=None):
         """Use these ROIs in DAP (roi_intensities, data_online_processing_roiN),
         in this order; DAP's other settings are kept (read fresh first).
 
         ``rois``: {name: (x1, x2, y1, y2)} instead of jf.live's own (the
-        viewer's "ROIs -> DAP" passes its ROIs). Changes the DAP settings of
+        viewer's "ROIs -> DAP" passes its ROIs). DAP only takes rectangles:
+        region ROIs are left out (``regions="skip"``) or sent as the
+        rectangle enclosing their pixels at this position (``regions="bbox"``,
+        ``margin`` pixels wider; position from ``crystal`` or ``angles`` +
+        ``energy``, else the coordinates computed last). Changes the DAP settings of
         the running detector, so it is refused unless
         ``JungfrauLive.allow_dap_write`` is set to False (default True)."""
         if not self.allow_dap_write:
@@ -1253,14 +1290,29 @@ class JungfrauLive:
         if rois is None:
             names = names or list(self.rois)
             rois = {n: self.rois[n] for n in names}
-        regions = [n for n, r in rois.items() if isinstance(r, (RegionRoi, dict))]
+        if regions not in ("skip", "bbox"):
+            raise ValueError(f"regions: 'skip' or 'bbox', not {regions!r}")
+        as_box, regions = regions == "bbox", [n for n, r in rois.items() if isinstance(r, (RegionRoi, dict))]
+        if regions and as_box:
+            boxed = {}
+            for n in regions:
+                r = rois[n] if isinstance(rois[n], RegionRoi) else roi_from_spec(n, rois[n])
+                tmp = RegionRoi(r.ranges, n)
+                tmp._mask = r.mask(self._coords_or_last(self._shape(), crystal, angles, energy, ub))
+                b = tmp.bbox(margin)
+                if b is None:
+                    raise ValueError(f"region ROI {n!r} selects no pixel at this position")
+                boxed[n] = b
+            rois = {n: boxed.get(n, r) for n, r in rois.items()}
+            regions = []
         if regions:
-            # DAP only knows rectangles: region ROIs are left out (their
-            # bounding box would count other pixels; use pixel_mask instead)
-            logger.warning(f"region ROIs {regions} not sent to DAP (rectangles only)")
+            # DAP only knows rectangles: region ROIs are left out
+            logger.warning(f"region ROIs {regions} not sent to DAP (rectangles only; regions='bbox' "
+                           f"sends their enclosing rectangles)")
             rois = {n: r for n, r in rois.items() if n not in regions}
             if not rois:
-                raise ValueError(f"DAP takes rectangles only; {regions} are region ROIs")
+                raise ValueError(f"DAP takes rectangles only; {regions} are region ROIs "
+                                 f"(regions='bbox' sends the rectangles enclosing them)")
         rois = {n: [int(v) for v in (r.as_dap() if isinstance(r, Roi) else r)] for n, r in rois.items()}
         params = self._jf.get_dap_settings(force=True)
         if not params:

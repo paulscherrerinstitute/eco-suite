@@ -528,3 +528,42 @@ def test_live_region_rois_not_sent_to_dap(tmp_path):
     live.add_roi("box", 0, 10, 0, 5)
     assert live.rois_to_dap() == {0: "box"}
     assert live._jf.dap["roi_x1"] == [0]
+
+
+def test_region_enclosing_rectangle(tmp_path):
+    class JF:
+        jf_id = "JFTEST"
+        dap = {"threshold": 1}
+
+        def get_dap_settings(self, force=False):
+            return dict(self.dap)
+
+        def set_dap_settings(self, p):
+            self.dap = dict(p)
+            return True
+
+    live = JungfrauLive(JF(), settings_file=tmp_path / "s.json")
+    live.set_geometry(distance=500, center=(50, 30))
+    live.add_region_roi("spot", gamma=(-0.2, 0.3), delta=(9.9, 10.2))
+    angles = dict(delta=10)
+    m = live.pixel_mask("spot", shape=SHAPE, angles=angles, energy=ENERGY)
+    rows, cols = np.nonzero(m)
+    expect = (cols.min(), cols.max() + 1, rows.min(), rows.max() + 1)
+    # the rectangle holds every selected pixel, and is the smallest one doing so
+    rect = live.region_to_rect("spot")                   # coordinates computed last
+    assert rect.as_dap() == expect and live.rois["spot_box"] is rect
+    assert (rect.mask(SHAPE) | m).sum() == rect.mask(SHAPE).sum()
+    wide = live.region_to_rect("spot", "wide", margin=1000)
+    assert wide.as_dap() == (0, SHAPE[1], 0, SHAPE[0])    # clipped to the image
+    with pytest.raises(ValueError, match="rectangle already"):
+        live.region_to_rect("wide")
+    # DAP: regions left out by default, as enclosing rectangles on request
+    del live.rois["spot_box"], live.rois["wide"]
+    with pytest.raises(ValueError, match="regions='bbox'"):
+        live.rois_to_dap()
+    assert live.rois_to_dap(regions="bbox", angles=angles, energy=ENERGY) == {0: "spot"}
+    d = live._jf.dap
+    assert (d["roi_x1"][0], d["roi_x2"][0], d["roi_y1"][0], d["roi_y2"][0]) == expect
+    r = live.rois["spot"]
+    r.bind(pixel_coordinates(SHAPE, live.geometry, angles, ENERGY))
+    assert r.fill_fraction() == pytest.approx(m.sum() / ((expect[1] - expect[0]) * (expect[3] - expect[2])))

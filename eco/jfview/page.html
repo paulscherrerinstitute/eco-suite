@@ -565,6 +565,11 @@ const det = {
     }
     const { s, ox, oy } = pl;
     ctx.save(); ctx.imageSmoothingEnabled = false; ctx.drawImage(this.rtint.canvas, ox, oy, w * s, h * s);
+    const boxes = (ST.state && ST.state.region_boxes) || {}, bb = ST.meta.bin;
+    ctx.setLineDash([2, 4]); ctx.lineWidth = 1;
+    for (const [n, r, col] of regs) { const bx = boxes[n] && boxes[n].rect; if (!bx) continue;
+      ctx.strokeStyle = col; ctx.strokeRect(ox + bx[0] / bb * s, oy + (h - bx[3] / bb) * s, (bx[1] - bx[0]) / bb * s, (bx[3] - bx[2]) / bb * s); }
+    ctx.setLineDash([]);
     for (const [n, col, top, p, cnt] of this.rtint.labels) {
       ctx.fillStyle = col; ctx.fillText((p ? n + " …" : n) + (top ? "" : " (no pixel here)"), top ? ox + top[0] * s + 2 : ox + 4, top ? oy + top[1] * s - 3 : oy + 14);
     }
@@ -1521,12 +1526,19 @@ $("roiToDap").onclick = async () => {
   const d = (ST.state && ST.state.dap) || {}, rois = ST.state ? ST.state.rois : {}, names = Object.keys(rois);
   if (!d.connected) { alert("No eco session attached: DAP is written by the eco session that started this viewer."); return; }
   if (!d.allowed) { alert("DAP writes are switched off in this eco session. To allow them, in eco:\n\n    JungfrauLive.allow_dap_write = True\n\n(or jf.live.allow_dap_write = True for this detector only)"); return; }
-  const rects = names.filter(n => !REG.is(rois[n])), regions = names.filter(n => REG.is(rois[n]));
-  if (!rects.length) { alert(names.length ? "DAP takes rectangles only; these are region ROIs (drawn in the angular map)." : "No ROIs to write."); return; }
-  const txt = rects.map((n, i) => `  DAP ${i}: ${n}  ${rois[n].join(", ")}`).join("\n")
-    + (regions.length ? `\n\nnot sent (region ROIs, DAP takes rectangles only): ${regions.join(", ")}` : "");
+  const regions = names.filter(n => REG.is(rois[n])), boxes = (ST.state && ST.state.region_boxes) || {};
+  let asBox = false;
+  if (regions.length) {
+    const bl = regions.map(n => boxes[n] && boxes[n].rect ? `  ${n}: ${boxes[n].rect.join(", ")}  (region fills ${Math.round(100 * boxes[n].fill)} % of it)` : `  ${n}: no pixels / no position yet`).join("\n");
+    asBox = confirm(`DAP takes rectangles only. Send the region ROIs as the rectangles enclosing all their pixels at this position?\n\n${bl}\n\nThe rectangle holds other pixels too, and stays fixed while the region moves with the diffractometer.\n\nOK: send the rectangles. Cancel: leave the region ROIs out.`);
+  }
+  const sent = names.filter(n => !REG.is(rois[n]) || (asBox && boxes[n] && boxes[n].rect));
+  if (!sent.length) { alert(names.length ? "Nothing to write: only region ROIs, left out." : "No ROIs to write."); return; }
+  const rect = n => REG.is(rois[n]) ? boxes[n].rect : rois[n];
+  const txt = sent.map((n, i) => `  DAP ${i}: ${n}  ${rect(n).join(", ")}` + (REG.is(rois[n]) ? "  (enclosing rectangle)" : "")).join("\n")
+    + (sent.length < names.length ? `\n\nnot sent: ${names.filter(n => !sent.includes(n)).join(", ")}` : "");
   if (!confirm(`Replace the DAP ROIs of ${d.detector || "this detector"} with these?\n\n${txt}\n\nDAP's roi_intensities then follow this order. The other DAP settings stay as they are.`)) return;
-  try { const r = await post("/api/dap", { write: true }); if (r.error) alert(r.error); } catch (e) { alert(e); }
+  try { const r = await post("/api/dap", { write: true, regions: asBox ? "bbox" : "skip" }); if (r.error) alert(r.error); } catch (e) { alert(e); }
   pollState();
 };
 for (const id of ["dDap", "dDap2"]) $(id).addEventListener("change", ev => {
@@ -1578,10 +1590,18 @@ async function pollState() {
   $("roiList").innerHTML = names.map(n => {
     const f = (rs.frames || {})[n], v = (rs.last || {})[n];
     const ev = f ? `${f} fr, last ${fmtg(v)}` : "no frame yet";
-    return `<div class="row"><span>${n}</span><span class="small" title="${REG.is(s.rois[n]) ? "region: pixel mask from these coordinate ranges, at every position" : "rectangle x1, x2, y1, y2 (pixels)"}">${REG.text(s.rois[n])}</span><span style="flex:1"></span><span class="small">${ev}</span><button data-roi="${n}">✕</button></div>`;
+    return `<div class="row"><span>${n}</span><span class="small" title="${REG.is(s.rois[n]) ? "region: pixel mask from these coordinate ranges, at every position" : "rectangle x1, x2, y1, y2 (pixels)"}">${REG.text(s.rois[n])}</span><span style="flex:1"></span><span class="small">${ev}</span>${REG.is(s.rois[n]) ? `<button data-box="${n}" title="add the rectangle enclosing all pixels of ${n} at this position as a ROI (e.g. for DAP)">▭</button>` : ""}<button data-roi="${n}">✕</button></div>`;
   }).join("") || '<div class="small">no ROIs</div>';
   showRoiSync(rs); showDap(s.dap);
-  $("roiList").querySelectorAll("button").forEach(b => b.onclick = async () => { await post("/api/roi", { name: b.dataset.roi, remove: true }); pollState(); });
+  $("roiList").querySelectorAll("button[data-roi]").forEach(b => b.onclick = async () => { await post("/api/roi", { name: b.dataset.roi, remove: true }); pollState(); });
+  $("roiList").querySelectorAll("button[data-box]").forEach(b => b.onclick = async () => {
+    const src = b.dataset.box, bx = (s.region_boxes || {})[src];
+    if (!bx || !bx.rect) { alert(`${src}: no pixels at this position (or no position from eco yet).`); return; }
+    const name = prompt(`Rectangle enclosing ${src} at this position: ${bx.rect.join(", ")} (x1, x2, y1, y2; the region fills ${Math.round(100 * bx.fill)} % of it). ROI name:`, `${src}_box`);
+    if (!name) return;
+    const r = await post("/api/roi", { name, bbox_of: src }); if (r.error) alert(r.error);
+    pollState();
+  });
   const sel = $("trRoi"), cur = sel.value;
   if ([...sel.options].map(o => o.value).join() !== names.join()) { sel.innerHTML = names.map(n => `<option>${n}</option>`).join(""); if (names.includes(cur)) sel.value = cur; }
   hist.options();

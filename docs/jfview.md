@@ -96,8 +96,15 @@ m = jf.live.pixel_mask("ring", crystal=si)   # the same in eco, once synced
 the detector at this position. Right: the polar map with the outlines.*
 
 `GET /api/roi_mask?name=ring` serves it as one byte per pixel (shape in the
-`X-Meta` header). DAP takes rectangles only. "ROIs → DAP" sends the
-rectangles and names the region ROIs it leaves out.
+`X-Meta` header).
+
+DAP takes rectangles only. On the detector image each region shows, dotted,
+the smallest rectangle holding all its pixels at this position. The **▭**
+button next to a region ROI in the list stores that rectangle as an ordinary
+ROI ("<name>_box"). "ROIs → DAP" asks whether to send the region ROIs as these
+rectangles (listing each with how much of it the region fills) or to leave
+them out. The rectangle holds other pixels too, and does not follow the
+region when the diffractometer moves.
 
 ### ROIs and DAP
 
@@ -229,8 +236,8 @@ clears the stored data on the server. The 3D patches live in the page ("clear 3D
 | `GET /api/roi_mask?name=` | boolean pixel mask of one ROI at the current position (uint8, full resolution; shape in `X-Meta`) |
 | `POST /api/position` | angles, energy, matrices, parameters (from the client) |
 | `POST /api/config` | geometry, ROIs, bin, laser key, planes, address, block, interval |
-| `POST /api/dap` | `{show}`: eco reads DAP's ROIs for the page; `{write: true}`: eco writes the viewer's ROIs to DAP (refused if `allow_dap_write` is False) |
-| `POST /api/roi` | `{name, x1, x2, y1, y2}` (rectangle), `{name, ranges: {axis: [lo, hi]}}` (region), `{name, remove: true}` |
+| `POST /api/dap` | `{show}`: eco reads DAP's ROIs for the page; `{write: true}`: eco writes the viewer's ROIs to DAP (refused if `allow_dap_write` is False); `regions: "bbox"` sends region ROIs as their enclosing rectangles |
+| `POST /api/roi` | `{name, x1, x2, y1, y2}` (rectangle), `{name, ranges: {axis: [lo, hi]}}` (region), `{name, bbox_of: region, margin}` (the rectangle enclosing a region now), `{name, remove: true}` |
 | `POST /api/reset`, `/api/acquire`, `/api/stop` | |
 
 ## Untested on the beamline

@@ -370,6 +370,19 @@ def test_region_rois_from_the_angular_map(server, tmp_path):
     st = server.dap({"write": True})
     assert server._dap_request["names"] == ["r"] and server._dap_request["skipped"] == ["upper"]
 
+    # the enclosing rectangle: reported in the state, stored as a ROI on request, sent to DAP on request
+    rows, cols = np.nonzero(m2)
+    box = [int(cols.min()), int(cols.max()) + 1, int(rows.min()), int(rows.max()) + 1]
+    st = json.loads(get(u + "api/state")[0])
+    assert st["region_boxes"]["upper"]["rect"] == box
+    assert st["region_boxes"]["upper"]["fill"] == pytest.approx(m2.sum() / ((box[1] - box[0]) * (box[3] - box[2])), abs=1e-4)
+    assert post(u + "api/roi", {"name": "upper_box", "bbox_of": "upper"})["rois"]["upper_box"] == box
+    post(u + "api/roi", {"name": "upper_box", "remove": True})
+    server.eco_time = time.time()
+    server.dap({"write": True, "regions": "bbox"})
+    req = server._dap_request
+    assert req["names"] == ["r", "upper"] and req["rois"][1] == box and req["boxed"] == ["upper"] and req["skipped"] == []
+
 
 def test_subprocess_lifecycle():
     v = JFView(None, angles=lambda: {"delta": 10}, energy=lambda: 9000, interval=0.1, title="t")

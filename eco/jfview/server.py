@@ -25,11 +25,13 @@ POST /api/position         {angles, energy, k, D, S, UB, params, crystal, ...}
                            from eco (``JFView``); a change starts a new position
 POST /api/config           {geometry, rois, laser_key, bin, address, block, interval}
 POST /api/roi              {name, x1, x2, y1, y2}  /  {name, ranges: {axis: [lo, hi]}}
+                           /  {name, bbox_of: region, margin}: the rectangle enclosing it now
                            (region ROI: ranges of tth, azimuth, gamma, delta, q, ...;
                            its pixel mask follows the position)  /  {name, remove: true}
 POST /api/reset            {what: "accumulation" | "history" | "trace" | "all"}
 POST /api/dap              {show: bool} (eco reads DAP's ROIs for the page) /
-                           {write: true}: eco writes the viewer's ROIs to DAP.
+                           {write: true}: eco writes the viewer's ROIs to DAP
+                           (regions: "bbox" -> as their enclosing rectangles).
                            Only eco can: this process never talks to DAP, and
                            eco refuses if JungfrauLive.allow_dap_write is False
 POST /api/acquire          {n, timeout}: waits for n new frames, returns their
@@ -384,6 +386,31 @@ class JFViewServer:
             except KeyError:  # e.g. h/k/l without a UB
                 r._mask, r.bound_key = None, None
 
+    def _region_bbox(self, r, margin=0, name=None):
+        """Enclosing rectangle of a region at the current position (lock held),
+        None if it selects nothing; ValueError while no frame / position."""
+        if not self.full_shape:
+            raise ValueError("no frame yet: the pixel space is not known")
+        self._bind_regions(self.full_shape)
+        if not r.bound:
+            raise ValueError(f"{r.name!r} has no pixel map yet (no position from eco)")
+        return r.bbox(margin, name=name)
+
+    def region_boxes(self):
+        """{region name: {"rect": [x1, x2, y1, y2] or None, "fill": selected /
+        box pixels}} at the current position (lock held; cached per mask)."""
+        out, cache = {}, getattr(self, "_box_cache", {})
+        for n, r in self.rois.items():
+            if not isinstance(r, self._live.RegionRoi) or not r.bound:
+                continue
+            key = (n, r.bound_key, json.dumps(r.spec()))
+            if key not in cache:
+                b = r.bbox()
+                cache[key] = {"rect": b.spec() if b else None, "fill": round(r.fill_fraction(), 4)}
+            out[n] = cache[key]
+        self._box_cache = {k: v for k, v in cache.items() if k[0] in out}
+        return out
+
     def _roi_sum(self, r, img):
         if isinstance(r, self._live.RegionRoi) and not r.bound:
             return np.nan  # no position yet (or no UB for h/k/l)
@@ -476,6 +503,15 @@ class JFViewServer:
             rois = dict(self.rois)
             if msg.get("remove"):
                 rois.pop(name, None)
+            elif msg.get("bbox_of"):
+                # the rectangle enclosing every pixel a region selects now
+                src = self.rois.get(msg["bbox_of"])
+                if not isinstance(src, self._live.RegionRoi):
+                    raise ValueError(f"{msg['bbox_of']!r} is not a region ROI")
+                rect = self._region_bbox(src, msg.get("margin", 0), name)
+                if rect is None:
+                    raise ValueError(f"{msg['bbox_of']!r} selects no pixel at this position")
+                rois[name] = rect
             elif "ranges" in msg:
                 rg = msg["ranges"]
                 unknown = set(rg) - set(self._live.COORDINATES)
@@ -515,21 +551,31 @@ class JFViewServer:
 
     def dap(self, msg):
         """From the page: {"show": bool} and / or {"write": true} (eco writes
-        the ROIs the viewer has now, in this order, to DAP)."""
+        the ROIs the viewer has now, in this order, to DAP). Region ROIs are
+        left out, or with {"regions": "bbox"} sent as the rectangles
+        enclosing their pixels at the current position."""
         with self._lock:
             if "show" in msg:
                 self.dap_show = bool(msg["show"])
             if msg.get("write"):
                 if not self.roi_sync_state()["connected"]:
                     raise ValueError("no eco session attached: only eco writes to DAP")
-                rects = {n: r for n, r in self.rois.items() if isinstance(r, self._live.Roi)}
+                rects, boxed = {}, []
+                for n, r in self.rois.items():
+                    if isinstance(r, self._live.Roi):
+                        rects[n] = r
+                    elif msg.get("regions") == "bbox":
+                        b = self._region_bbox(r, msg.get("margin", 0))
+                        if b is not None:
+                            rects[n] = b
+                            boxed.append(n)
                 if not rects:
                     raise ValueError("no rectangle ROIs to write (DAP takes rectangles only)"
                                      if self.rois else "no ROIs to write")
                 self._dap_id += 1
                 self._dap_request = {"id": self._dap_id, "names": list(rects),
                                      "rois": [list(r.as_dap()) for r in rects.values()],
-                                     "skipped": [n for n in self.rois if n not in rects]}
+                                     "skipped": [n for n in self.rois if n not in rects], "boxed": boxed}
             return self.dap_state()
 
     def roi_specs(self):
@@ -641,6 +687,7 @@ class JFViewServer:
                 "bin": frame.binner.b if frame.binner else None,
                 "geometry": self.geometry,
                 "rois": self.roi_specs(),
+                "region_boxes": self.region_boxes(),
                 "roi_sync": self.roi_sync_state(),
                 "dap": self.dap_state(),
                 "history_len": len(self.history),

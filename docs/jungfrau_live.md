@@ -104,9 +104,22 @@ A pixel is in the region when every coordinate is in `[lo, hi)`; on
 azimuth and γ a range with lo > hi wraps through ±180°. Without a crystal or
 angles + energy, the coordinates computed last are used. In the viewer
 (`jf.live.viewer()`), shift-drag in the angular map draws such a ROI
-(see [jfview](jfview.md)). DAP only takes rectangles: `rois_to_dap` leaves
-region ROIs out (`jf.live.rois["ring"].bbox()` gives the bounding rectangle
-of a bound region, if an approximation is wanted).
+(see [jfview](jfview.md)).
+
+DAP only takes rectangles. A region can be turned into the smallest rectangle
+that holds all its pixels at the current position:
+
+```python
+jf.live.region_to_rect("spot")                       # stored as ROI "spot_box"
+jf.live.region_to_rect("spot", "spot_box", margin=5, crystal=si)
+jf.live.rois_to_dap()                                # region ROIs left out
+jf.live.rois_to_dap(regions="bbox", crystal=si)      # region ROIs as their enclosing rectangles
+```
+
+The rectangle holds other pixels too (a whole ring gives nearly the full
+image; `rois["spot"].fill_fraction()` says how much of the box the region
+is). It stays fixed while the region moves with the diffractometer, so make it again
+after a move.
 
 ## Geometry and projections
 
