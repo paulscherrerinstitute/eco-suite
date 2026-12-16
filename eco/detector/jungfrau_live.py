@@ -969,6 +969,9 @@ class JungfrauLive:
     # settings (only ROIs; it is only called on request: rois_to_dap() or the
     # viewer's "ROIs -> DAP" after a confirmation). False turns it off.
     allow_dap_write = True
+    # rois_to_daq() changes what the DAQ stores (cropped ROIs instead of the
+    # full image, from the next run); only called on request, False turns it off
+    allow_daq_write = True
 
     def __init__(self, jungfrau=None, stream_address=None, settings_file=None, buffer_size=100,
                  block=10, interval=1.0):
@@ -1222,6 +1225,19 @@ class JungfrauLive:
         self.save()
         return rect
 
+    def _known_shape(self):
+        """Image shape from the last frame or coordinates, without connecting; None if unknown."""
+        r = self.receiver
+        if r is not None:
+            md = r.latest(1)
+            if md and md[0][1] is not None:
+                try:
+                    return tuple(self.receiver.process(md)[0].shape)
+                except Exception:
+                    pass
+        c = self._coord_cache[1]
+        return tuple(np.shape(c["row"])) if c is not None else None
+
     def _shape(self):
         key, c = self._coord_cache
         if self.receiver is None and c is not None:
@@ -1268,25 +1284,10 @@ class JungfrauLive:
         rois = self._bound_rois(img.shape, crystal, angles, energy, ub)
         return {k: getattr(r, what)(img) for k, r in rois.items()}
 
-    def rois_to_dap(self, names=None, rois=None, regions="skip", margin=0, crystal=None, angles=None, energy=None,
-                    ub=None):
-        """Use these ROIs in DAP (roi_intensities, data_online_processing_roiN),
-        in this order; DAP's other settings are kept (read fresh first).
-
-        ``rois``: {name: (x1, x2, y1, y2)} instead of jf.live's own (the
-        viewer's "ROIs -> DAP" passes its ROIs). DAP only takes rectangles:
-        region ROIs are left out (``regions="skip"``) or sent as the
-        rectangle enclosing their pixels at this position (``regions="bbox"``,
-        ``margin`` pixels wider; position from ``crystal`` or ``angles`` +
-        ``energy``, else the coordinates computed last). Changes the DAP settings of
-        the running detector, so it is refused unless
-        ``JungfrauLive.allow_dap_write`` is set to False (default True)."""
-        if not self.allow_dap_write:
-            raise PermissionError(
-                "DAP writes from jf.live are switched off here (JungfrauLive.allow_dap_write = False); "
-                "set it to True to copy these ROIs to DAP (or use jf.set_dap_rois directly).")
-        if self._jf is None:
-            raise RuntimeError("not attached to a Jungfrau")
+    def _rect_rois(self, names, rois, regions, margin, crystal, angles, energy, ub, target):
+        """{name: [x1, x2, y1, y2]} for a target that takes rectangles only:
+        region ROIs left out (``regions="skip"``) or as the rectangle
+        enclosing their pixels at this position (``"bbox"``)."""
         if rois is None:
             names = names or list(self.rois)
             rois = {n: self.rois[n] for n in names}
@@ -1306,14 +1307,34 @@ class JungfrauLive:
             rois = {n: boxed.get(n, r) for n, r in rois.items()}
             regions = []
         if regions:
-            # DAP only knows rectangles: region ROIs are left out
-            logger.warning(f"region ROIs {regions} not sent to DAP (rectangles only; regions='bbox' "
+            logger.warning(f"region ROIs {regions} not sent to {target} (rectangles only; regions='bbox' "
                            f"sends their enclosing rectangles)")
             rois = {n: r for n, r in rois.items() if n not in regions}
             if not rois:
-                raise ValueError(f"DAP takes rectangles only; {regions} are region ROIs "
+                raise ValueError(f"{target} takes rectangles only; {regions} are region ROIs "
                                  f"(regions='bbox' sends the rectangles enclosing them)")
-        rois = {n: [int(v) for v in (r.as_dap() if isinstance(r, Roi) else r)] for n, r in rois.items()}
+        return {n: [int(v) for v in (r.as_dap() if isinstance(r, Roi) else r)] for n, r in rois.items()}
+
+    def rois_to_dap(self, names=None, rois=None, regions="skip", margin=0, crystal=None, angles=None, energy=None,
+                    ub=None):
+        """Use these ROIs in DAP (roi_intensities, data_online_processing_roiN),
+        in this order; DAP's other settings are kept (read fresh first).
+
+        ``rois``: {name: (x1, x2, y1, y2)} instead of jf.live's own (the
+        viewer's "ROIs -> DAP" passes its ROIs). DAP only takes rectangles:
+        region ROIs are left out (``regions="skip"``) or sent as the
+        rectangle enclosing their pixels at this position (``regions="bbox"``,
+        ``margin`` pixels wider; position from ``crystal`` or ``angles`` +
+        ``energy``, else the coordinates computed last). Changes the DAP settings of
+        the running detector, so it is refused unless
+        ``JungfrauLive.allow_dap_write`` is set to False (default True)."""
+        if not self.allow_dap_write:
+            raise PermissionError(
+                "DAP writes from jf.live are switched off here (JungfrauLive.allow_dap_write = False); "
+                "set it to True to copy these ROIs to DAP (or use jf.set_dap_rois directly).")
+        if self._jf is None:
+            raise RuntimeError("not attached to a Jungfrau")
+        rois = self._rect_rois(names, rois, regions, margin, crystal, angles, energy, ub, "DAP")
         params = self._jf.get_dap_settings(force=True)
         if not params:
             raise RuntimeError(f"could not read the DAP settings of {self._name()} (broker)")
@@ -1323,6 +1344,90 @@ class JungfrauLive:
         if not self._jf.set_dap_settings(params):
             raise RuntimeError(f"the broker did not accept the DAP settings of {self._name()}")
         return {i: n for i, n in enumerate(rois)}
+
+    # DAQ (data storage): sf-daq's "roi" in the detector's run parameters
+    def _daq_config(self):
+        cfg = getattr(self._jf, "config_daq", None)
+        if cfg is None or not hasattr(cfg, "storage_rois"):
+            raise RuntimeError(f"{self._name()} has no DAQ configuration (config_daq.storage_rois) here")
+        return cfg
+
+    def daq_status(self):
+        """What the DAQ will store for this detector: its ROIs ({name:
+        [x1, x2, y1, y2]}, jf.live order) and the settings they depend on,
+        with ``problems`` (why storage ROIs would not apply as drawn here)."""
+        cfg = self._daq_config()
+
+        def get(name, default=None):
+            try:
+                return getattr(cfg, name).get_current_value()
+            except Exception:
+                return default
+
+        st = {"rois": {n: [r[2], r[3], r[0], r[1]] for n, r in (get("storage_rois") or {}).items()},
+              "adc_to_energy": get("convert_adc_to_energy"), "geometry": get("apply_tile_geometry"),
+              "downsample": get("downsample"), "keep_raw_data": get("keep_raw_data")}
+        problems = []
+        if st["adc_to_energy"] is not True:
+            problems.append("convert_adc_to_energy is off: sf-daq applies ROIs only to converted data")
+        if st["geometry"] is not True:
+            problems.append("apply_tile_geometry is off: the stored image is not the geometry-corrected one "
+                            "shown here, so the pixel coordinates differ")
+        if st["downsample"] not in (None, [1, 1], (1, 1)):
+            problems.append(f"downsample {st['downsample']}: jungfrau_utils does not do ROIs with downsampling")
+        st["problems"] = problems
+        return st
+
+    def daq_rois(self):
+        """The ROIs the DAQ stores now: {name: [x1, x2, y1, y2]} (only reads)."""
+        return self.daq_status()["rois"]
+
+    def rois_to_daq(self, names=None, rois=None, regions="skip", margin=0, crystal=None, angles=None, energy=None,
+                    ub=None, force=False, shape=None):
+        """Store only these ROIs from now on: sf-daq's "roi" for this
+        detector (``jf.config_daq.storage_rois``). From the next run the data
+        file holds one cropped dataset per ROI, ``data/<JF>:ROI_<name>/data``
+        (with its pixel mask and position in ``meta``), and **no full image**
+        (the raw file is removed too unless ``keep_raw_data``).
+        ``rois={}`` with ``names=[]`` stores full images again.
+
+        Rectangles only (``regions`` as in ``rois_to_dap``). The coordinates
+        are those of jf.live's geometry-corrected images, so the DAQ needs
+        adc_to_energy and geometry on and no downsampling; otherwise it is
+        refused (``force=True`` writes anyway). ``shape``: the image shape
+        (default: from the last frame); jungfrau_utils refuses ROIs reaching
+        the last row / column, so they are clipped by one. Refused also with
+        ``JungfrauLive.allow_daq_write = False``."""
+        if not self.allow_daq_write:
+            raise PermissionError("DAQ ROI writes from jf.live are switched off here "
+                                  "(JungfrauLive.allow_daq_write = False)")
+        cfg = self._daq_config()
+        if names == [] and not rois:
+            cfg.storage_rois.set_target_value({}).wait()
+            return {}
+        rects = self._rect_rois(names, rois, regions, margin, crystal, angles, energy, ub, "the DAQ")
+        bad = [n for n in rects if not n or any(c in n for c in "/ ")]
+        if bad:
+            raise ValueError(f"ROI names {bad} cannot be HDF5 dataset names (ROI_<name>)")
+        st = self.daq_status()
+        if st["problems"] and not force:
+            raise ValueError("the DAQ would not store these ROIs as drawn: " + "; ".join(st["problems"])
+                             + " (force=True writes anyway)")
+        shape = tuple(shape)[-2:] if shape is not None else self._known_shape()
+        if shape is None:
+            logger.warning("image shape unknown: DAQ ROIs not checked against the image edge "
+                           "(jungfrau_utils refuses y2 >= rows or x2 >= columns)")
+        out = {}
+        for n, (x1, x2, y1, y2) in rects.items():
+            if shape is not None:
+                # jungfrau_utils refuses y2 / x2 reaching the image edge (>=, not >)
+                if y2 >= shape[0] or x2 >= shape[1]:
+                    logger.warning(f"DAQ ROI {n}: clipped to {shape[0] - 1} rows / {shape[1] - 1} columns "
+                                   f"(jungfrau_utils needs y2 < {shape[0]}, x2 < {shape[1]})")
+                y2, x2 = min(y2, shape[0] - 1), min(x2, shape[1] - 1)
+            out[n] = [y1, y2, x1, x2]  # sf-daq / jungfrau_utils order: rows first
+        cfg.storage_rois.set_target_value(out).wait()
+        return {n: [r[2], r[3], r[0], r[1]] for n, r in out.items()}
 
     def dap_rois(self, fresh=True):
         """The ROIs DAP uses now: [[x1, x2, y1, y2], ...] (only reads)."""

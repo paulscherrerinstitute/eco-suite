@@ -120,6 +120,7 @@ class JFView:
         self._dap = {}              # rois, read_time, read_error, write
         self._dap_done = 0          # id of the last write request handled
         self._dap_read_t = 0.0
+        self._daq_read_t = 0.0
         self._dap_busy = threading.Lock()
 
     # lifecycle
@@ -280,19 +281,32 @@ class JFView:
         req = rep.get("dap_request")
         write = req is not None and req.get("id", 0) > self._dap_done
         read = rep.get("dap_show") and time.time() - self._dap_read_t > self.dap_read_period
-        if not (write or read) or getattr(self.live, "_jf", None) is None or not self._dap_busy.acquire(blocking=False):
+        # the DAQ's storage ROIs: an eco setting, not the broker, so always kept current
+        read_daq = time.time() - self._daq_read_t > self.dap_read_period
+        if not (write or read or read_daq) or getattr(self.live, "_jf", None) is None or not self._dap_busy.acquire(blocking=False):
             return
 
         def run():
             try:
                 if write:
                     self._dap_done = req["id"]
+                    target = req.get("target", "dap")
                     try:
-                        self.live.rois_to_dap(rois=dict(zip(req["names"], req["rois"])))
-                        self._dap["write"] = {"id": req["id"], "ok": True, "time": time.time(), "names": req["names"]}
+                        rois = dict(zip(req["names"], req["rois"]))
+                        if target == "daq":
+                            self.live.rois_to_daq(names=list(rois), rois=rois, force=req.get("force", False),
+                                                  shape=req.get("shape"))
+                            self._daq_read()
+                        else:
+                            self.live.rois_to_dap(rois=rois)
+                        self._dap["write"] = {"id": req["id"], "ok": True, "time": time.time(), "names": req["names"],
+                                              "target": target}
                         self._dap_read_t = 0.0  # show what DAP has now
                     except Exception as e:
-                        self._dap["write"] = {"id": req["id"], "ok": False, "time": time.time(), "error": str(e)}
+                        self._dap["write"] = {"id": req["id"], "ok": False, "time": time.time(), "error": str(e),
+                                              "target": target}
+                if read_daq and not write:
+                    self._daq_read()
                 if read or (write and rep.get("dap_show")):
                     self._dap_read_t = time.time()
                     try:
@@ -303,6 +317,15 @@ class JFView:
                 self._dap_busy.release()
 
         threading.Thread(target=run, daemon=True, name="jfview-dap").start()
+
+    def _daq_read(self):
+        """The DAQ's storage ROIs and the settings they depend on, for the page."""
+        self._daq_read_t = time.time()
+        try:
+            self._dap["daq"] = {**self.live.daq_status(), "available": True,
+                                "allowed": bool(getattr(self.live, "allow_daq_write", True))}
+        except Exception as e:
+            self._dap["daq"] = {"available": False, "error": str(e)}
 
     def set_block(self, block=None, interval=None):
         """Blocks of ``block`` consecutive frames (1, 10, 100, 1000; 0: full

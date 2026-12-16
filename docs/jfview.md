@@ -106,12 +106,34 @@ rectangles (listing each with how much of it the region fills) or to leave
 them out. The rectangle holds other pixels too, and does not follow the
 region when the diffractometer moves.
 
-### ROIs and DAP
+### ROIs to DAP (online processing) or the DAQ (data storage)
 
 ROIs drawn in the page go to `jf.live` (with "auto → eco", or "→ eco").
-**ROIs → DAP** writes the ROIs shown in the page, in their order, into the
+**apply ROIs…** asks where the ROIs shown in the page should be used:
+
+- **DAP, online processing**: per-frame `roi_intensities` (bs channels), from now on;
+- **DAQ, data storage**: sf-daq's `roi` for the detector (`jf.config_daq.storage_rois`).
+  From the next run the data file holds one cropped dataset per ROI,
+  `data/<JF>:ROI_<name>/data` (with its own pixel mask and position in `meta`),
+  and **no full image**. The raw file is removed too unless `keep_raw_data` is on.
+
+Both take rectangles only. Region ROIs are left out, or sent as the rectangles enclosing
+their pixels at this position (a checkbox in the dialog, showing how much of each rectangle the region fills).
+For the DAQ, the dialog lists the crops in rows / columns and their size, and what it
+replaces. It also says when the stored image would not be the one drawn on:
+
+- adc_to_energy off: sf-daq applies ROIs only to converted data;
+- apply_tile_geometry off: other pixel coordinates;
+- downsampling: jungfrau_utils does no ROIs then.
+
+In those cases the write is refused unless "write anyway" is ticked.
+"DAQ: full images again" removes the storage ROIs. jungfrau_utils refuses a crop
+that reaches the last row or column, so such crops are made one pixel smaller. The
+line under the button shows what the DAQ stores now.
+
+**DAP:** the ROIs go, in their order, into the
 detector's DAP settings (`roi_x1 … roi_y2`, so DAP's `roi_intensities`
-follow that order), after a confirmation that lists them. The other DAP
+follow that order). The other DAP
 settings are kept: they are read from the broker just before the write.
 The write is done by the eco session (the jfview process never talks to
 DAP), through `jf.live.rois_to_dap()`. This is allowed by default; to
@@ -236,7 +258,7 @@ clears the stored data on the server. The 3D patches live in the page ("clear 3D
 | `GET /api/roi_mask?name=` | boolean pixel mask of one ROI at the current position (uint8, full resolution; shape in `X-Meta`) |
 | `POST /api/position` | angles, energy, matrices, parameters (from the client) |
 | `POST /api/config` | geometry, ROIs, bin, laser key, planes, address, block, interval |
-| `POST /api/dap` | `{show}`: eco reads DAP's ROIs for the page; `{write: true}`: eco writes the viewer's ROIs to DAP (refused if `allow_dap_write` is False); `regions: "bbox"` sends region ROIs as their enclosing rectangles |
+| `POST /api/dap` | `{show}`: eco reads DAP's ROIs for the page; `{write: true, target: "dap" \| "daq"}`: eco writes the viewer's ROIs to DAP or to the DAQ's storage ROIs (refused if `allow_dap_write` / `allow_daq_write` is False); `regions: "bbox"` sends region ROIs as their enclosing rectangles; `force` writes to the DAQ despite settings problems; `{target: "daq", clear: true}`: full images again |
 | `POST /api/roi` | `{name, x1, x2, y1, y2}` (rectangle), `{name, ranges: {axis: [lo, hi]}}` (region), `{name, bbox_of: region, margin}` (the rectangle enclosing a region now), `{name, remove: true}` |
 | `POST /api/reset`, `/api/acquire`, `/api/stop` | |
 

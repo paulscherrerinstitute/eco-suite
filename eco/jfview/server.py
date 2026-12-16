@@ -30,7 +30,9 @@ POST /api/roi              {name, x1, x2, y1, y2}  /  {name, ranges: {axis: [lo,
                            its pixel mask follows the position)  /  {name, remove: true}
 POST /api/reset            {what: "accumulation" | "history" | "trace" | "all"}
 POST /api/dap              {show: bool} (eco reads DAP's ROIs for the page) /
-                           {write: true}: eco writes the viewer's ROIs to DAP
+                           {write: true, target: "dap" | "daq"}: eco writes the viewer's
+                           ROIs to DAP (online processing) or to the DAQ's storage ROIs
+                           (data files hold only the ROI crops; {clear: true}: full images)
                            (regions: "bbox" -> as their enclosing rectangles).
                            Only eco can: this process never talks to DAP, and
                            eco refuses if JungfrauLive.allow_dap_write is False
@@ -558,8 +560,11 @@ class JFViewServer:
             if "show" in msg:
                 self.dap_show = bool(msg["show"])
             if msg.get("write"):
+                target = msg.get("target", "dap")
+                if target not in ("dap", "daq"):
+                    raise ValueError(f"target: 'dap' (online processing) or 'daq' (data storage), not {target!r}")
                 if not self.roi_sync_state()["connected"]:
-                    raise ValueError("no eco session attached: only eco writes to DAP")
+                    raise ValueError("no eco session attached: only eco writes to DAP / the DAQ")
                 rects, boxed = {}, []
                 for n, r in self.rois.items():
                     if isinstance(r, self._live.Roi):
@@ -569,13 +574,17 @@ class JFViewServer:
                         if b is not None:
                             rects[n] = b
                             boxed.append(n)
-                if not rects:
-                    raise ValueError("no rectangle ROIs to write (DAP takes rectangles only)"
+                if not rects and not (target == "daq" and msg.get("clear")):
+                    raise ValueError("no rectangle ROIs to write (DAP / DAQ take rectangles only)"
                                      if self.rois else "no ROIs to write")
+                if target == "daq" and msg.get("clear"):
+                    rects, boxed = {}, []
                 self._dap_id += 1
                 self._dap_request = {"id": self._dap_id, "names": list(rects),
                                      "rois": [list(r.as_dap()) for r in rects.values()],
-                                     "skipped": [n for n in self.rois if n not in rects], "boxed": boxed}
+                                     "skipped": [n for n in self.rois if n not in rects], "boxed": boxed,
+                                     "target": target, "force": bool(msg.get("force")),
+                                     "shape": list(self.full_shape) if self.full_shape else None}
             return self.dap_state()
 
     def roi_specs(self):

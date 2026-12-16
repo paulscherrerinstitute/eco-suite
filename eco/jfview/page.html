@@ -61,6 +61,12 @@ table.kv td:last-child { text-align:right; }
 .ctl { display:inline-flex; align-items:center; gap:3px; }
 .ctl input.s { width:58px; } .ctl .lbl { font-variant-numeric:tabular-nums; }
 .msg { position:absolute; left:8px; top:8px; color:var(--muted); pointer-events:none; }
+#applyDlg { background:var(--panel, #161b22); color:inherit; border:1px solid var(--line); border-radius:6px; max-width:min(640px, 94vw); padding:12px 14px; }
+#applyDlg::backdrop { background:rgba(0,0,0,0.5); }
+#applyDlg label { display:block; margin:4px 0; }
+#applyDlg pre { white-space:pre-wrap; font-size:12px; margin:6px 0; max-height:30vh; overflow:auto; }
+#applyDlg .warn { color:var(--bad, #ff6b6b); }
+#applyDlg .btns { display:flex; gap:8px; justify-content:flex-end; margin-top:8px; flex-wrap:wrap; }
 </style>
 </head>
 <body>
@@ -113,10 +119,11 @@ table.kv td:last-child { text-align:right; }
     <div class="row"><button id="roiToEco" title="eco (jf.live) takes the viewer's ROIs">→ eco</button>
       <button id="roiFromEco" title="the viewer takes eco's (jf.live) ROIs">← eco</button>
       <label class="w"><input type="checkbox" id="roiAuto" checked> auto → eco</label></div>
-    <div class="row"><button id="roiToDap" title="write the ROIs shown here to the detector's DAP settings (roi_x1 … roi_y2), through the eco session">ROIs → DAP</button>
+    <div class="row"><button id="roiToDap" title="use the ROIs shown here in online processing (DAP) or in data storage (DAQ), through the eco session; asks which">apply ROIs…</button>
       <label class="w" title="draw the ROIs DAP uses now (read by the eco session every 10 s)"><input type="checkbox" id="dDap"> show DAP ROIs</label></div>
     <div class="row"><span id="dapLine" class="small">DAP: –</span></div>
     <div id="dapList" class="small"></div>
+    <div class="row"><span id="daqLine" class="small"></span></div>
     <div class="row"><label>x</label><select id="hX" title="time: every block (or frame) as it comes; the others: the mean per diffractometer position"></select></div>
     <div class="row"><label>y (ROI)</label><select id="hY"></select></div>
     <div class="row"><label class="w"><input type="checkbox" id="hSplit" checked> on / off / diff</label><button id="hReset" title="forget the per-position means">reset history</button></div>
@@ -217,6 +224,17 @@ table.kv td:last-child { text-align:right; }
 </main>
 </div>
 <button id="toggle" title="controls">☰</button>
+<dialog id="applyDlg">
+  <b>Apply the ROIs to …</b>
+  <label><input type="radio" name="applyTarget" value="dap" checked> <b>DAP</b>, online processing: <code>roi_intensities</code> per frame (bs channels), from now on</label>
+  <label><input type="radio" name="applyTarget" value="daq"> <b>DAQ</b>, data storage: from the next run the data files hold only these ROI crops (<code>data/&lt;JF&gt;:ROI_&lt;name&gt;</code>), <b>no full image</b></label>
+  <label id="applyBoxRow"><input type="checkbox" id="applyBox"> region ROIs as the rectangles enclosing their pixels at this position</label>
+  <pre id="applyList"></pre>
+  <div id="applyWarn" class="small warn"></div>
+  <label id="applyForceRow" class="small"><input type="checkbox" id="applyForce"> write anyway</label>
+  <div class="btns"><button id="applyClear" title="the DAQ stores full images again (removes its storage ROIs)">DAQ: full images again</button>
+    <span style="flex:1"></span><button id="applyCancel">cancel</button><button id="applyOk"><b>apply</b></button></div>
+</dialog>
 
 <script>
 /*THREE_JS*/
@@ -1522,25 +1540,63 @@ $("sInterval").onchange = setBlock;
 $("roiToEco").onclick = () => roiSync({ direction: "to_eco" });
 $("roiFromEco").onclick = () => roiSync({ direction: "from_eco" });
 $("roiAuto").onchange = ev => roiSync({ auto: ev.target.checked });
-$("roiToDap").onclick = async () => {
-  const d = (ST.state && ST.state.dap) || {}, rois = ST.state ? ST.state.rois : {}, names = Object.keys(rois);
-  if (!d.connected) { alert("No eco session attached: DAP is written by the eco session that started this viewer."); return; }
-  if (!d.allowed) { alert("DAP writes are switched off in this eco session. To allow them, in eco:\n\n    JungfrauLive.allow_dap_write = True\n\n(or jf.live.allow_dap_write = True for this detector only)"); return; }
-  const regions = names.filter(n => REG.is(rois[n])), boxes = (ST.state && ST.state.region_boxes) || {};
-  let asBox = false;
-  if (regions.length) {
-    const bl = regions.map(n => boxes[n] && boxes[n].rect ? `  ${n}: ${boxes[n].rect.join(", ")}  (region fills ${Math.round(100 * boxes[n].fill)} % of it)` : `  ${n}: no pixels / no position yet`).join("\n");
-    asBox = confirm(`DAP takes rectangles only. Send the region ROIs as the rectangles enclosing all their pixels at this position?\n\n${bl}\n\nThe rectangle holds other pixels too, and stays fixed while the region moves with the diffractometer.\n\nOK: send the rectangles. Cancel: leave the region ROIs out.`);
-  }
-  const sent = names.filter(n => !REG.is(rois[n]) || (asBox && boxes[n] && boxes[n].rect));
-  if (!sent.length) { alert(names.length ? "Nothing to write: only region ROIs, left out." : "No ROIs to write."); return; }
-  const rect = n => REG.is(rois[n]) ? boxes[n].rect : rois[n];
-  const txt = sent.map((n, i) => `  DAP ${i}: ${n}  ${rect(n).join(", ")}` + (REG.is(rois[n]) ? "  (enclosing rectangle)" : "")).join("\n")
-    + (sent.length < names.length ? `\n\nnot sent: ${names.filter(n => !sent.includes(n)).join(", ")}` : "");
-  if (!confirm(`Replace the DAP ROIs of ${d.detector || "this detector"} with these?\n\n${txt}\n\nDAP's roi_intensities then follow this order. The other DAP settings stay as they are.`)) return;
-  try { const r = await post("/api/dap", { write: true, regions: asBox ? "bbox" : "skip" }); if (r.error) alert(r.error); } catch (e) { alert(e); }
-  pollState();
+// "apply ROIs…": DAP (online processing) or the DAQ (data storage), both
+// written by the eco session (jf.live.rois_to_dap / rois_to_daq); both take rectangles only
+const applyDlg = {
+  target: () => document.querySelector('input[name="applyTarget"]:checked').value,
+  // what would be sent: [[name, [x1, x2, y1, y2], boxed]], left out
+  plan() {
+    const rois = ST.state ? ST.state.rois : {}, boxes = (ST.state && ST.state.region_boxes) || {}, asBox = $("applyBox").checked;
+    const sent = [], out = [];
+    for (const [n, r] of Object.entries(rois)) {
+      if (!REG.is(r)) sent.push([n, r, false]);
+      else if (asBox && boxes[n] && boxes[n].rect) sent.push([n, boxes[n].rect, true, boxes[n].fill]);
+      else out.push(n);
+    }
+    return { sent, out };
+  },
+  update() {
+    const d = (ST.state && ST.state.dap) || {}, daq = d.daq || {}, t = this.target(), { sent, out } = this.plan();
+    const regions = Object.values(ST.state ? ST.state.rois : {}).some(r => REG.is(r));
+    $("applyBoxRow").style.display = regions ? "" : "none";
+    const fmtR = ([n, r, boxed, fill]) => t === "dap"
+      ? `${n}  x ${r[0]}:${r[1]}  y ${r[2]}:${r[3]}` + (boxed ? `  (enclosing rectangle, region fills ${Math.round(100 * fill)} %)` : "")
+      : `ROI_${n}  rows ${r[2]}:${r[3]}  columns ${r[0]}:${r[1]}  → ${r[3] - r[2]} × ${r[1] - r[0]} px` + (boxed ? `  (enclosing rectangle, region fills ${Math.round(100 * fill)} %)` : "");
+    let txt = sent.length ? sent.map((x, i) => (t === "dap" ? `DAP ${i}: ` : "") + fmtR(x)).join("\n") : "(nothing to send)";
+    if (out.length) txt += `\n\nleft out (region ROIs; rectangles only): ${out.join(", ")}`;
+    if (t === "daq" && daq.rois && Object.keys(daq.rois).length) txt += `\n\nreplaces the DAQ's storage ROIs now: ${Object.entries(daq.rois).map(([n, r]) => `${n} ${r.join(", ")}`).join("; ")}`;
+    $("applyList").textContent = txt;
+    const warn = [];
+    if (!d.connected) warn.push("No eco session attached: only the eco session that started this viewer writes.");
+    if (t === "dap") {
+      if (!d.available) warn.push("The eco session has no detector to write to.");
+      else if (!d.allowed) warn.push("DAP writes are switched off in eco: JungfrauLive.allow_dap_write = True allows them.");
+      else warn.push("DAP's other settings stay as they are; roi_intensities follow this order.");
+    } else {
+      if (!daq.available) warn.push(`The DAQ configuration is not available in eco${daq.error ? ": " + daq.error : ""}.`);
+      else {
+        if (!daq.allowed) warn.push("DAQ ROI writes are switched off in eco: JungfrauLive.allow_daq_write = True allows them.");
+        for (const p of daq.problems || []) warn.push(p + ".");
+        warn.push("From the next run the full detector image is NOT stored, only these crops" + (daq.keep_raw_data ? " (the raw files are kept: keep_raw_data is on)." : " (and keep_raw_data is off: the raw files are removed too)."));
+      }
+    }
+    $("applyWarn").innerHTML = warn.map(w => `<div>${w}</div>`).join("");
+    const problems = t === "daq" && (daq.problems || []).length;
+    $("applyForceRow").style.display = problems ? "" : "none";
+    $("applyClear").style.display = t === "daq" && daq.rois && Object.keys(daq.rois).length ? "" : "none";
+    $("applyOk").disabled = !d.connected || !sent.length || (t === "dap" ? !(d.available && d.allowed) : !(daq.available && daq.allowed) || (problems && !$("applyForce").checked));
+  },
+  async send(msg) {
+    $("applyDlg").close();
+    try { const r = await post("/api/dap", { write: true, ...msg }); if (r.error) alert(r.error); } catch (e) { alert(e); }
+    pollState();
+  },
 };
+$("roiToDap").onclick = () => { $("applyForce").checked = false; applyDlg.update(); $("applyDlg").showModal(); };
+for (const el of [...document.querySelectorAll('input[name="applyTarget"]'), $("applyBox"), $("applyForce")]) el.addEventListener("change", () => applyDlg.update());
+$("applyCancel").onclick = () => $("applyDlg").close();
+$("applyOk").onclick = () => applyDlg.send({ target: applyDlg.target(), regions: $("applyBox").checked ? "bbox" : "skip", force: $("applyForce").checked });
+$("applyClear").onclick = () => { if (confirm("The DAQ stores full detector images again from the next run (its storage ROIs are removed)?")) applyDlg.send({ target: "daq", clear: true }); };
 for (const id of ["dDap", "dDap2"]) $(id).addEventListener("change", ev => {
   $("dDap").checked = $("dDap2").checked = ev.target.checked;
   post("/api/dap", { show: ev.target.checked }).catch(() => {}); det.draw();
@@ -1552,9 +1608,14 @@ function showDap(d) {
     : !d.allowed ? "DAP: writes switched off in eco (JungfrauLive.allow_dap_write = False)" : "DAP: writes allowed (after a confirmation)";
   if (d.pending) line += " — write requested, waiting for eco";
   const w = d.write;
-  if (w) line += w.ok ? ` — written ${age(w.time)}` : ` — write FAILED ${age(w.time)}: ${w.error}`;
+  if (w) line += (w.ok ? ` — ${(w.target || "dap").toUpperCase()} written ${age(w.time)}` : ` — ${(w.target || "dap").toUpperCase()} write FAILED ${age(w.time)}: ${w.error}`);
   $("dapLine").textContent = line; $("dapLine").style.color = w && !w.ok ? "var(--bad)" : "";
-  $("roiToDap").disabled = !(d.connected && d.available);
+  $("roiToDap").disabled = !d.connected;
+  const q = d.daq || {};
+  $("daqLine").textContent = !d.connected ? "" : !q.available ? "DAQ storage ROIs: not available" + (q.error ? ` (${q.error})` : "")
+    : Object.keys(q.rois || {}).length ? `DAQ stores only: ${Object.entries(q.rois).map(([n, r]) => `${n} [${r.join(", ")}]`).join("; ")}` + ((q.problems || []).length ? " — " + q.problems.join("; ") : "")
+    : "DAQ stores full images (no storage ROIs)";
+  if ($("applyDlg").open) applyDlg.update();
   if (!ST.dapInit && d.connected !== undefined) { ST.dapInit = true; if (d.show) $("dDap").checked = $("dDap2").checked = true; }
   $("dapList").innerHTML = !$("dDap").checked ? "" : d.rois ? (d.rois.length ? d.rois.map((r, i) => `DAP ${i}: ${r.join(", ")}`).join("<br>") : "DAP has no ROIs")
     + (d.read_time ? ` <span>(read ${age(d.read_time)})</span>` : "") : d.read_error ? `DAP ROIs not read: ${d.read_error}` : "DAP ROIs: waiting for eco";

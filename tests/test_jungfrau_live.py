@@ -567,3 +567,67 @@ def test_region_enclosing_rectangle(tmp_path):
     r = live.rois["spot"]
     r.bind(pixel_coordinates(SHAPE, live.geometry, angles, ENERGY))
     assert r.fill_fraction() == pytest.approx(m.sum() / ((expect[1] - expect[0]) * (expect[3] - expect[2])))
+
+
+class _Setting:
+    def __init__(self, v):
+        self.v = v
+
+    def get_current_value(self):
+        return self.v
+
+    def set_target_value(self, v):
+        self.v = v
+        return self
+
+    def wait(self):
+        return self
+
+
+class _DaqConfig:
+    def __init__(self, **kw):
+        d = dict(storage_rois={}, convert_adc_to_energy=True, apply_tile_geometry=True, downsample=[1, 1],
+                 keep_raw_data=False)
+        d.update(kw)
+        for k, v in d.items():
+            setattr(self, k, _Setting(v))
+
+
+def test_rois_to_daq_storage(tmp_path):
+    class JF:
+        jf_id = "JFTEST"
+
+    jf = JF()
+    jf.config_daq = _DaqConfig()
+    live = JungfrauLive(jf, settings_file=tmp_path / "s.json")
+    live.set_geometry(distance=500, center=(50, 30))
+    live.add_roi("peak", 10, 20, 5, 9)
+    live.add_region_roi("spot", gamma=(-0.2, 0.3), delta=(9.9, 10.2))
+    # rows first for sf-daq / jungfrau_utils; the region left out by default
+    assert live.rois_to_daq() == {"peak": [10, 20, 5, 9]}
+    assert jf.config_daq.storage_rois.v == {"peak": [5, 9, 10, 20]}
+    assert live.daq_rois() == {"peak": [10, 20, 5, 9]}
+    # region as its enclosing rectangle; jungfrau_utils needs y2 < rows, x2 < columns
+    angles = dict(delta=10)
+    m = live.pixel_mask("spot", shape=SHAPE, angles=angles, energy=ENERGY)
+    rows, cols = np.nonzero(m)
+    live.add_roi("edge", 90, 96, 60, 64)
+    out = live.rois_to_daq(regions="bbox")
+    assert out["spot"] == [cols.min(), cols.max() + 1, rows.min(), rows.max() + 1]
+    assert jf.config_daq.storage_rois.v["edge"] == [60, 63, 90, 95]           # clipped at the edge
+    # settings under which the stored image is not the one drawn on: refused unless forced
+    jf.config_daq.apply_tile_geometry.v = False
+    with pytest.raises(ValueError, match="apply_tile_geometry"):
+        live.rois_to_daq(names=["peak"])
+    live.rois_to_daq(names=["peak"], force=True)
+    assert jf.config_daq.storage_rois.v == {"peak": [5, 9, 10, 20]}
+    # full images again; switched off
+    assert live.rois_to_daq(names=[], rois={}) == {} and jf.config_daq.storage_rois.v == {}
+    live.allow_daq_write = False
+    with pytest.raises(PermissionError):
+        live.rois_to_daq()
+    with pytest.raises(ValueError, match="HDF5"):
+        JungfrauLive.allow_daq_write = True
+        live.allow_daq_write = True
+        jf.config_daq.apply_tile_geometry.v = True
+        live.rois_to_daq(rois={"a b": [0, 1, 0, 1]})

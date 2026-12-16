@@ -384,6 +384,49 @@ def test_region_rois_from_the_angular_map(server, tmp_path):
     assert req["names"] == ["r", "upper"] and req["rois"][1] == box and req["boxed"] == ["upper"] and req["skipped"] == []
 
 
+def test_apply_rois_to_daq_storage_from_the_page(server, tmp_path):
+    """"apply ROIs…" with target DAQ: eco writes jf.config_daq.storage_rois."""
+    import importlib
+
+    tj = importlib.import_module("test_jungfrau_live")
+    u = server.url
+    jf = _FakeJF()
+    jf.config_daq = tj._DaqConfig()
+    live = JungfrauLive(jf, settings_file=tmp_path / "l.json")
+    live.add_roi("r", 0, 4, 0, 4)
+    v = JFView(live, angles=lambda: {"delta": 20}, energy=lambda: 9000, interval=0.05)
+    from eco.jfview.client import _Http
+
+    v.http = _Http(u)
+    dap = lambda: json.loads(get(u + "api/state")[0])["dap"]
+    threading.Thread(target=v._feed, daemon=True).start()
+    try:
+        assert _until(lambda: (dap().get("daq") or {}).get("available"))
+        assert dap()["daq"]["rois"] == {} and dap()["daq"]["problems"] == []
+        assert "target" in post(u + "api/dap", {"write": True, "target": "nas"})["error"]
+        post(u + "api/dap", {"write": True, "target": "daq"})
+        assert _until(lambda: (dap().get("write") or {}).get("ok") is True)
+        assert dap()["write"]["target"] == "daq" and jf.writes == 0          # DAP untouched
+        assert jf.config_daq.storage_rois.v == {"r": [0, 4, 0, 4]}
+        # the viewer's image shape goes along: a ROI at the edge is clipped by one
+        feed(server, 1)
+        post(u + "api/roi", {"name": "edge", "x1": 10, "x2": 16, "y1": 4, "y2": 8})
+        post(u + "api/dap", {"write": True, "target": "daq"})
+        assert _until(lambda: "edge" in jf.config_daq.storage_rois.v)
+        assert jf.config_daq.storage_rois.v["edge"] == [4, 7, 10, 15]
+        post(u + "api/roi", {"name": "edge", "remove": True})
+        # reported back to the page (jf.live order)
+        assert _until(lambda: dap()["daq"]["rois"] == {"r": [0, 4, 0, 4], "edge": [10, 15, 4, 7]})
+        # problems are reported and refuse the write unless forced
+        jf.config_daq.convert_adc_to_energy.v = False
+        v._daq_read_t = 0
+        assert _until(lambda: any("adc_to_energy" in p for p in dap()["daq"]["problems"]))
+        post(u + "api/dap", {"write": True, "target": "daq", "clear": True})
+        assert _until(lambda: (dap().get("write") or {}).get("ok") is True and jf.config_daq.storage_rois.v == {})
+    finally:
+        v._stop.set()
+
+
 def test_subprocess_lifecycle():
     v = JFView(None, angles=lambda: {"delta": 10}, energy=lambda: 9000, interval=0.1, title="t")
     v.start(open_browser=False)

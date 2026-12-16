@@ -1022,6 +1022,14 @@ class JungfrauDaqConfig(Assembly):
         )
         self._append(
             AdjustableGetSet,
+            self._get_storage_rois,
+            self._set_storage_rois,
+            name="storage_rois",
+            is_display=True,
+            is_setting=True,
+        )
+        self._append(
+            AdjustableGetSet,
             self._get_binning,
             self._set_binning,
             name="downsample",
@@ -1167,6 +1175,24 @@ class JungfrauDaqConfig(Assembly):
             cfg[self._jf_id].pop("disabled_modules")
         else:
             cfg[self._jf_id]["disabled_modules"] = value
+        self._jf_daq_cfg.set_target_value(cfg).wait()
+
+    def _get_storage_rois(self, *args):
+        """sf-daq "roi": {label: [y1, y2, x1, x2]} of the converted image
+        (rows first). When set, the data file holds one cropped dataset per
+        ROI (data/<JF>:ROI_<label>/data) instead of the full image; applied
+        only with adc_to_energy. {} = full images."""
+        try:
+            return dict(self._jf_daq_cfg.get_current_value()[self._jf_id]["roi"])
+        except KeyError:
+            return {}
+
+    def _set_storage_rois(self, value):
+        cfg = self._jf_daq_cfg.get_current_value()
+        if not value:
+            cfg[self._jf_id].pop("roi", None)
+        else:
+            cfg[self._jf_id]["roi"] = {str(k): [int(v) for v in r] for k, r in dict(value).items()}
         self._jf_daq_cfg.set_target_value(cfg).wait()
 
     def _get_binning(self, *args):

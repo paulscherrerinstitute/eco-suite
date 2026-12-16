@@ -79,6 +79,13 @@ jf.live.rois_to_dap()                # same ROIs in DAP online processing (roi_i
                                      # DAP's other settings are read fresh and kept
 jf.live.dap_rois()                   # what DAP uses now: [[x1, x2, y1, y2], ...] (reads only)
 jf.live.rois_from_dap()              # the other way around
+jf.live.rois_to_daq(["peak"])        # data storage: from the next run only this crop is stored
+                                     # (data/<JF>:ROI_peak/data, no full image); needs adc_to_energy and
+                                     # geometry on, no downsampling (else refused; force=True)
+jf.live.daq_rois()                   # what the DAQ stores now: {name: [x1, x2, y1, y2]}
+jf.live.daq_status()                 # ... and the settings it depends on, with "problems"
+jf.live.rois_to_daq([], {})          # full images again
+jf.live.allow_daq_write = False      # switches DAQ ROI writes from jf.live off
 jf.live.watch()                      # updating image until the window is closed
 ```
 
