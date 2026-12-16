@@ -82,6 +82,32 @@ jf.live.rois_from_dap()              # the other way around
 jf.live.watch()                      # updating image until the window is closed
 ```
 
+### Region ROIs: ranges in 2θ/azimuth, γ/δ, |q|
+
+A ROI can also be a set of coordinate ranges instead of a rectangle: a
+2θ/azimuth sector, a γ/δ box, a |q| ring, or ranges of any other pixel
+coordinate (h, k, l with a crystal). Which pixels it covers follows the
+diffractometer and the geometry. `pixel_mask` converts it to a boolean map
+in the original pixel space:
+
+```python
+jf.live.add_region_roi("ring", tth=(20, 24))                           # whole 2θ ring
+jf.live.add_region_roi("sector", q=(2.1, 2.3), azimuth=(150, -150))    # lo > hi wraps through ±180
+jf.live.add_region_roi("spot", gamma=(10, 14), delta=(2, 5))           # γ/δ: the arm angles that point at a pixel
+m = jf.live.pixel_mask("ring", crystal=si)          # bool array, image shape, True = in the ROI
+m = jf.live.pixel_mask(["ring", "spot"], angles=dict(delta=30), energy=9000)   # union, explicit position
+jf.live.roi_values(n=50, crystal=si)                # sums: rectangles and regions (at si's position)
+jf.live.project("azimuth", crystal=si, roi="ring")  # projections restricted to a region
+```
+
+A pixel is in the region when every coordinate is in `[lo, hi)`; on
+azimuth and γ a range with lo > hi wraps through ±180°. Without a crystal or
+angles + energy, the coordinates computed last are used. In the viewer
+(`jf.live.viewer()`), shift-drag in the angular map draws such a ROI
+(see [jfview](jfview.md)). DAP only takes rectangles: `rois_to_dap` leaves
+region ROIs out (`jf.live.rois["ring"].bbox()` gives the bounding rectangle
+of a bound region, if an approximation is wanted).
+
 ## Geometry and projections
 
 ```python
@@ -92,7 +118,7 @@ jf.live.project("tth", "azimuth").plot(log=True)         # cake
 jf.live.project("q", n=100).plot()                       # |q| profile
 jf.live.project("h", "l", crystal=si, roi="peak").plot(log=True)
 jf.live.roi_center("peak", crystal=si)                   # intensity-weighted h, k, l, 2theta, q of the ROI
-c = jf.live.coordinates(crystal=si)                      # per-pixel arrays: tth, azimuth, q, q*_lab, qx/qy/qz, h, k, l
+c = jf.live.coordinates(crystal=si)                      # per-pixel arrays: tth, azimuth, gamma, delta, q, q*_lab, qx/qy/qz, h, k, l
 ```
 
 With a crystal, the diffractometer angles (its readbacks) and the energy come

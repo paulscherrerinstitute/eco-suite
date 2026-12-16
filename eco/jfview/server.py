@@ -17,12 +17,16 @@ GET  /api/frame            binary float32 [4, h, w]: last frame (block mean in
                            block mode), mean, laser
                            on, laser off (binned; NaN = no data); X-Meta header
 GET  /api/trace?since=i    per-frame ROI sums since index i
+GET  /api/roi_mask?name=   boolean pixel map of one ROI (uint8 0/1, full resolution,
+                           current position; shape in the X-Meta header)
 GET  /api/history          one record per diffractometer position: params,
                            angles, frames, ROI means (all / on / off)
 POST /api/position         {angles, energy, k, D, S, UB, params, crystal, ...}
                            from eco (``JFView``); a change starts a new position
 POST /api/config           {geometry, rois, laser_key, bin, address, block, interval}
-POST /api/roi              {name, x1, x2, y1, y2}  /  {name, remove: true}
+POST /api/roi              {name, x1, x2, y1, y2}  /  {name, ranges: {axis: [lo, hi]}}
+                           (region ROI: ranges of tth, azimuth, gamma, delta, q, ...;
+                           its pixel mask follows the position)  /  {name, remove: true}
 POST /api/reset            {what: "accumulation" | "history" | "trace" | "all"}
 POST /api/dap              {show: bool} (eco reads DAP's ROIs for the page) /
                            {write: true}: eco writes the viewer's ROIs to DAP.
@@ -213,7 +217,7 @@ class JFViewServer:
                          (geometry.to_dict() if geometry is not None else live.DetectorGeometry().to_dict()))
         self.rois = {}
         for name, r in (rois or {}).items():
-            self.rois[name] = live.Roi(*r, name=name) if not isinstance(r, live.Roi) else r
+            self.rois[name] = live.roi_from_spec(name, r)
         self.laser = laser
         self.title = title
         self.planes = None  # default planes of the page: [[u, v, w, name, c], ...]
@@ -236,6 +240,7 @@ class JFViewServer:
         self.n_processed = 0
         self.n_dropped = 0
         self.full_shape = None
+        self._region_coords = (None, None)  # (key, full-resolution pixel coordinates) for region ROIs
         self.httpd = None
         # ROI sync with eco (jf.live): what eco reported last, and when
         self.roi_auto_sync = True  # page -> eco without a click
@@ -324,7 +329,8 @@ class JFViewServer:
         self.acc.add(img, laser, b, metadata.get("block"))
         with self._lock:
             names = list(self.rois)
-            vals = np.array([self.rois[n].sum(img) for n in names]) if names else np.zeros(0)
+            self._bind_regions(img.shape)
+            vals = np.array([self._roi_sum(self.rois[n], img) for n in names]) if names else np.zeros(0)
             if names != self._pos_stats.names:
                 self._pos_stats = RoiStats(names)
             self._pos_stats.add(vals, laser)
@@ -337,6 +343,64 @@ class JFViewServer:
                 if len(a["frames"]) >= a["n"]:
                     a["done"].set()
             self.n_processed += 1
+
+    # region ROIs: ranges of pixel coordinates, a pixel mask per position
+    def _region_key(self, shape):
+        p = self.position
+        return (p["id"], json.dumps(self.geometry, sort_keys=True), tuple(shape))
+
+    def region_coordinates(self, shape=None):
+        """Full-resolution pixel coordinates at the current position (from
+        the matrices eco sends), None while no position is known."""
+        shape = tuple(shape or self.full_shape or ())
+        p = self.position
+        if len(shape) < 2 or not (p.get("D") and p.get("S") and p.get("k")):
+            return None
+        key = self._region_key(shape)
+        if self._region_coords[0] != key:
+            live = self._live
+            g = live.DetectorGeometry(**{k: tuple(v) if isinstance(v, list) else v for k, v in self.geometry.items()})
+            c = live.coordinates_from_matrices(shape, g, p["D"], p["S"], p["k"], p.get("beam"), p.get("UB"))
+            self._region_coords = (key, c)
+        return self._region_coords[1]
+
+    def _bind_regions(self, shape):
+        """Pixel masks of the region ROIs for this frame shape and position
+        (lock held); recomputed only when one of them changes."""
+        regions = [r for r in self.rois.values() if isinstance(r, self._live.RegionRoi)]
+        if not regions:
+            return
+        key = self._region_key(shape)
+        todo = [r for r in regions if r.bound_key != key]
+        if not todo:
+            return
+        coords = self.region_coordinates(shape)
+        for r in todo:
+            try:
+                if coords is None:
+                    r._mask, r.bound_key = None, None
+                else:
+                    r.bind(coords, key)
+            except KeyError:  # e.g. h/k/l without a UB
+                r._mask, r.bound_key = None, None
+
+    def _roi_sum(self, r, img):
+        if isinstance(r, self._live.RegionRoi) and not r.bound:
+            return np.nan  # no position yet (or no UB for h/k/l)
+        return r.sum(img)
+
+    def roi_mask(self, name, shape=None):
+        """Boolean pixel map of ROI ``name`` at the current position, in the
+        full-resolution pixel space."""
+        with self._lock:
+            r = self.rois[name]
+            shape = tuple(shape or self.full_shape or ())
+            if len(shape) < 2:
+                raise ValueError("no frame yet: the pixel space is not known")
+            if isinstance(r, self._live.RegionRoi):
+                self._bind_regions(shape)
+                return r.mask(shape)
+            return r.mask(shape)
 
     # position, config
     def set_position(self, msg):
@@ -386,7 +450,7 @@ class JFViewServer:
             if "geometry" in msg and msg["geometry"]:
                 self.geometry = {**self.geometry, **msg["geometry"]}
             if "rois" in msg and msg["rois"] is not None:
-                self._set_rois({n: self._live.Roi(*r, name=n) for n, r in msg["rois"].items()})
+                self._set_rois({n: self._live.roi_from_spec(n, r) for n, r in msg["rois"].items()})
             if msg.get("planes"):
                 self.planes = msg["planes"]
             if msg.get("bin"):
@@ -412,6 +476,12 @@ class JFViewServer:
             rois = dict(self.rois)
             if msg.get("remove"):
                 rois.pop(name, None)
+            elif "ranges" in msg:
+                rg = msg["ranges"]
+                unknown = set(rg) - set(self._live.COORDINATES)
+                if not rg or unknown:
+                    raise ValueError(f"region ROI {name!r}: ranges of {list(self._live.COORDINATES)}, got {list(rg)}")
+                rois[name] = self._live.RegionRoi(rg, name=name)
             else:
                 rois[name] = self._live.Roi(msg["x1"], msg["x2"], msg["y1"], msg["y2"], name=name)
             self._set_rois(rois)
@@ -419,9 +489,9 @@ class JFViewServer:
 
     def _set_rois(self, rois):
         """Replace the ROIs (lock held); evaluation counts restart for changed ones."""
-        old = {n: r.as_dap() for n, r in self.rois.items()}
+        old = {n: r.spec() for n, r in self.rois.items()}
         self.rois = rois
-        self._roi_since = {n: (self._roi_since.get(n, 0) if old.get(n) == r.as_dap() else self.n_processed)
+        self._roi_since = {n: (self._roi_since.get(n, 0) if old.get(n) == r.spec() else self.n_processed)
                            for n, r in rois.items()}
         self._pos_stats = RoiStats(list(self.rois))
 
@@ -430,7 +500,7 @@ class JFViewServer:
         """eco (JFView's feeder) reports jf.live's ROIs and the config version
         it applied; the answer says what the viewer has and what eco should do."""
         with self._lock:
-            self.eco_rois = {n: list(r) for n, r in (msg.get("rois") or {}).items()}
+            self.eco_rois = {n: (dict(r) if isinstance(r, dict) else list(r)) for n, r in (msg.get("rois") or {}).items()}
             self.eco_applied_version = msg.get("applied_version")
             self.eco_time = time.time()
             request, self._eco_request = self._eco_request, None
@@ -440,7 +510,7 @@ class JFViewServer:
                 if self._dap_request and w and w.get("id") == self._dap_request["id"]:
                     self._dap_request = None  # done (or failed): eco reported on it
             return {"config_version": self.config_version, "request": request, "auto": self.roi_auto_sync,
-                    "rois": {n: list(r.as_dap()) for n, r in self.rois.items()}, "geometry": self.geometry,
+                    "rois": self.roi_specs(), "geometry": self.geometry,
                     "dap_show": self.dap_show, "dap_request": self._dap_request}
 
     def dap(self, msg):
@@ -452,12 +522,19 @@ class JFViewServer:
             if msg.get("write"):
                 if not self.roi_sync_state()["connected"]:
                     raise ValueError("no eco session attached: only eco writes to DAP")
-                if not self.rois:
-                    raise ValueError("no ROIs to write")
+                rects = {n: r for n, r in self.rois.items() if isinstance(r, self._live.Roi)}
+                if not rects:
+                    raise ValueError("no rectangle ROIs to write (DAP takes rectangles only)"
+                                     if self.rois else "no ROIs to write")
                 self._dap_id += 1
-                self._dap_request = {"id": self._dap_id, "names": list(self.rois),
-                                     "rois": [list(r.as_dap()) for r in self.rois.values()]}
+                self._dap_request = {"id": self._dap_id, "names": list(rects),
+                                     "rois": [list(r.as_dap()) for r in rects.values()],
+                                     "skipped": [n for n in self.rois if n not in rects]}
             return self.dap_state()
+
+    def roi_specs(self):
+        """{name: [x1, x2, y1, y2] or {"ranges": {axis: [lo, hi]}}}"""
+        return {n: r.spec() for n, r in self.rois.items()}
 
     def dap_state(self):
         connected = self.eco_time > 0 and time.time() - self.eco_time < 5
@@ -476,12 +553,12 @@ class JFViewServer:
             elif d == "from_eco":
                 if self.eco_rois is None:
                     raise ValueError("no ROIs reported by eco yet")
-                self._set_rois({n: self._live.Roi(*r, name=n) for n, r in self.eco_rois.items()})
+                self._set_rois({n: self._live.roi_from_spec(n, r) for n, r in self.eco_rois.items()})
                 self.config_version += 1
             return self.roi_sync_state()
 
     def roi_sync_state(self):
-        mine = {n: list(r.as_dap()) for n, r in self.rois.items()}
+        mine = self.roi_specs()
         connected = self.eco_time > 0 and time.time() - self.eco_time < 5
         eco = self.eco_rois if connected else None
         last = self.trace[-1] if self.trace else {}
@@ -563,7 +640,7 @@ class JFViewServer:
                 "full_shape": list(self.full_shape) if self.full_shape else None,
                 "bin": frame.binner.b if frame.binner else None,
                 "geometry": self.geometry,
-                "rois": {n: list(r.as_dap()) for n, r in self.rois.items()},
+                "rois": self.roi_specs(),
                 "roi_sync": self.roi_sync_state(),
                 "dap": self.dap_state(),
                 "history_len": len(self.history),
@@ -622,6 +699,18 @@ class _Handler(BaseHTTPRequestHandler):
                 with s._lock:
                     rows = [r for r in s.trace if r["i"] > since]
                 self._json({"rows": rows[-5000:], "rois": list(s.rois)})
+            elif u.path == "/api/roi_mask":
+                # boolean pixel map of one ROI at the current position, full
+                # resolution: one byte per pixel (0/1), shape in X-Meta
+                name = q.get("name", [""])[0]
+                if name not in s.rois:
+                    self._json({"error": f"no ROI {name!r}"}, 404)
+                    return
+                m = s.roi_mask(name)
+                meta = {"name": name, "shape": list(m.shape), "n_pixels": int(m.sum()),
+                        "position": s.position["id"], "spec": s.rois[name].spec()}
+                self._send(np.ascontiguousarray(m, np.uint8).tobytes(), "application/octet-stream",
+                           {"X-Meta": json.dumps(meta)})
             elif u.path == "/api/history":
                 with s._lock:
                     rows = list(s.history)
@@ -663,7 +752,7 @@ class _Handler(BaseHTTPRequestHandler):
                     self._json({"error": str(e)})
             elif u.path == "/api/roi":
                 s.set_roi(msg)
-                self._json({"ok": True, "rois": {k: list(r.as_dap()) for k, r in s.rois.items()}})
+                self._json({"ok": True, "rois": s.roi_specs()})
             elif u.path == "/api/reset":
                 s.reset(msg.get("what", "accumulation"))
                 self._json({"ok": True})

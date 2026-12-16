@@ -25,9 +25,12 @@ pytest.importorskip("hklforge")
 from eco.detector.jungfrau_live import (  # noqa: E402
     DetectorGeometry,
     JungfrauLive,
+    RegionRoi,
     Roi,
+    coordinates_from_matrices,
     pixel_coordinates,
     project,
+    roi_from_spec,
 )
 from eco.utilities import recspace_calc as rc  # noqa: E402
 
@@ -409,3 +412,119 @@ def test_live_project_with_explicit_angles(tmp_path):
     lo, hi = p.edges[0][0], p.edges[0][-1]
     assert lo < 20 < hi
     assert JungfrauLive(settings_file=tmp_path / "s.json").geometry.distance == 300
+
+
+# --- region ROIs: ranges of coordinates -> boolean pixel maps ------------------------------
+
+
+@pytest.mark.parametrize("delta,gamma", [(0, 0), (30, 0), (0, 20), (25, 15), (10, -40)])
+def test_pixel_gamma_delta_are_the_arm_angles(delta, gamma):
+    c = pixel_coordinates(SHAPE, GEOM, dict(delta=delta, gamma=gamma, eta=7, mu=2), ENERGY)
+    assert c["gamma"][30, 50] == pytest.approx(gamma, abs=1e-9)
+    assert c["delta"][30, 50] == pytest.approx(delta, abs=1e-9)
+
+
+def test_coordinates_from_matrices_match():
+    G = rc.GEOMETRY
+    a = {n: 0.0 for n in ("mu", "delta", "gamma", "eta", "chi", "phi")}
+    a.update(delta=22.0, gamma=-5.0, eta=11.0, chi=3.0)
+    ub = rc.lattice_b(dict(a=4.1, b=5.2, c=6.3, alpha=87, beta=95, gamma=101))
+    c = pixel_coordinates(SHAPE, GEOM, a, ENERGY, ub)
+    k = 2 * np.pi / rc.en2lam(ENERGY)
+    c2 = coordinates_from_matrices(SHAPE, GEOM, G.detector_matrix(a), G.sample_matrix(a), k, G.beam, ub)
+    for key in c:
+        np.testing.assert_allclose(c2[key], c[key], atol=1e-9, err_msg=key)
+
+
+def test_region_roi_mask_is_the_pixel_selection():
+    c = pixel_coordinates(SHAPE, GEOM, dict(delta=10, gamma=5), ENERGY)
+    t0 = float(np.median(c["tth"]))
+    r = RegionRoi({"tth": (t0 - 0.2, t0 + 0.2), "azimuth": (-60, 60)}, name="sector")
+    m = r.mask(c)
+    expect = (c["tth"] >= t0 - 0.2) & (c["tth"] < t0 + 0.2) & (c["azimuth"] >= -60) & (c["azimuth"] < 60)
+    assert m.dtype == bool and m.shape == SHAPE
+    np.testing.assert_array_equal(m, expect)
+    assert 0 < m.sum() < m.size
+
+    # gamma/delta box and a |q| ring
+    gd = RegionRoi({"gamma": (4, 6), "delta": (9, 10.5)}).mask(c)
+    np.testing.assert_array_equal(gd, (c["gamma"] >= 4) & (c["gamma"] < 6) & (c["delta"] >= 9) & (c["delta"] < 10.5))
+    assert gd[30, 50]                                     # the arm points at gamma 5, delta 10
+    q0 = float(np.median(c["q"]))
+    ring = RegionRoi({"q": (q0 + 0.01, q0 - 0.01)}).mask(c)   # lo > hi: sorted (q does not wrap)
+    np.testing.assert_array_equal(ring, (c["q"] >= q0 - 0.01) & (c["q"] < q0 + 0.01))
+
+    # bound: sums like a rectangle, bbox for DAP
+    img = np.arange(np.prod(SHAPE), dtype=float).reshape(SHAPE)
+    r.bind(c)
+    assert r.sum(img) == pytest.approx(img[expect].sum())
+    assert r.mean(img) == pytest.approx(img[expect].mean())
+    b = r.bbox()
+    rows, cols = np.nonzero(expect)
+    assert b.as_dap() == (cols.min(), cols.max() + 1, rows.min(), rows.max() + 1)
+    with pytest.raises(RuntimeError, match="no pixel map"):
+        RegionRoi({"tth": (1, 2)}).sum(img)
+    with pytest.raises(KeyError, match="crystal"):
+        RegionRoi({"h": (0.9, 1.1)}).mask(c)
+
+
+def test_region_roi_azimuth_wraps_through_180():
+    c = pixel_coordinates(SHAPE, GEOM, {}, ENERGY)        # beam on the detector: all azimuths
+    m = RegionRoi({"azimuth": (150, -150)}).mask(c)
+    np.testing.assert_array_equal(m, (c["azimuth"] >= 150) | (c["azimuth"] < -150))
+    assert m[20, 50] and not m[40, 50]                    # straight down yes, up no
+
+
+def test_roi_specs_round_trip():
+    for r in (Roi(1, 5, 2, 7, name="a"), RegionRoi({"tth": (10, 12), "azimuth": (170, -170)}, name="b")):
+        back = roi_from_spec(r.name, json.loads(json.dumps(r.spec())))
+        assert type(back) is type(r) and back.spec() == r.spec()
+    assert roi_from_spec("x", {"x1": 0, "x2": 2, "y1": 0, "y2": 3}).as_dap() == (0, 2, 0, 3)
+
+
+def test_live_region_rois(tmp_path):
+    live = JungfrauLive(settings_file=tmp_path / "s.json")
+    live.set_geometry(distance=500, center=(50, 30))
+    live.add_roi("box", 0, 10, 0, 5)
+    r = live.add_region_roi("ring", tth=(9.9, 10.1))
+    assert r.axes == ("tth",)
+    with pytest.raises(ValueError, match="unknown coordinate"):
+        live.add_region_roi("bad", theta=(1, 2))
+    angles = dict(delta=10)
+    with pytest.raises(ValueError, match="position"):
+        live.pixel_mask("ring", shape=SHAPE)                # no position given, nothing computed yet
+    m = live.pixel_mask("ring", shape=SHAPE, angles=angles, energy=ENERGY)
+    c = pixel_coordinates(SHAPE, live.geometry, angles, ENERGY)
+    np.testing.assert_array_equal(m, (c["tth"] >= 9.9) & (c["tth"] < 10.1))
+    # the coordinates computed last are used without a position; union of names
+    both = live.pixel_mask(["ring", "box"], shape=SHAPE)
+    np.testing.assert_array_equal(both, m | Roi(0, 10, 0, 5).mask(SHAPE))
+    # projections restricted to the region
+    img = np.ones(SHAPE)
+    p = live.project("azimuth", image=img, angles=angles, energy=ENERGY, roi="ring", bins=36)
+    assert p.counts.sum() == m.sum()
+    # stored and read back
+    live2 = JungfrauLive(settings_file=tmp_path / "s.json")
+    assert isinstance(live2.rois["ring"], RegionRoi) and live2.rois["ring"].spec() == r.spec()
+    assert isinstance(live2.rois["box"], Roi)
+
+
+def test_live_region_rois_not_sent_to_dap(tmp_path):
+    class JF:
+        jf_id = "JFTEST"
+        dap = {"threshold": 1}
+
+        def get_dap_settings(self, force=False):
+            return dict(self.dap)
+
+        def set_dap_settings(self, p):
+            self.dap = dict(p)
+            return True
+
+    live = JungfrauLive(JF(), settings_file=tmp_path / "s.json")
+    live.add_region_roi("ring", tth=(9.9, 10.1))
+    with pytest.raises(ValueError, match="rectangles only"):
+        live.rois_to_dap()
+    live.add_roi("box", 0, 10, 0, 5)
+    assert live.rois_to_dap() == {0: "box"}
+    assert live._jf.dap["roi_x1"] == [0]

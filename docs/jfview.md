@@ -50,13 +50,54 @@ and the middle swaps the two. Drag the gaps between panes to resize them.
 
 | Pane | Contents |
 |---|---|
-| Detector | Last frame, mean since the diffractometer last moved, laser on, laser off, on−off, (on−off)/off. Colour maps, lin/sqrt/log/asinh scales, a diverging map for differences, percentile or manual range. Hover readout of 2θ, azimuth, γ/δ, \|q\| and h k l. Shift-drag draws a ROI, which is written back to `jf.live`. |
+| Detector | Last frame, mean since the diffractometer last moved, laser on, laser off, on−off, (on−off)/off. Colour maps, lin/sqrt/log/asinh scales, a diverging map for differences, percentile or manual range. Hover readout of 2θ, azimuth, γ/δ, \|q\| and h k l. Shift-drag draws a ROI, which is written back to `jf.live`. Region ROIs (from the angular map) are shown as tinted pixels. |
 | 3D | Every diffractometer position leaves its patch of the Ewald sphere, in q (sample frame) or h k l. Patches are kept until "clear 3D", so a scan builds a 3D map. Options: surfaces or points, opacity, vertices per patch, auto-store on move, keep N, reciprocal lattice ±N with near-Ewald highlighting, Ewald sphere, unit cell, labels, axes, views along a*, b*, c* and the beam, PNG, JSON export. |
 | Planes | Cutting planes in h k l: presets HK, HL, KL, HHL or any u, v, w. Each plane has an offset slider (or is dragged in 3D by its handle), a thickness and a snap. Focus dimming of everything off the plane. |
 | Plane cut | The stored intensity within the slab of the selected plane, as a 2D map in plane coordinates. |
-| Angular map | Every pixel seen so far at its detector angles: γ/δ (cartesian), γ/δ polar (a sky map: δ = 0 on the outer circle, 90° in the centre, γ around, beam at the top), polar (2θ radial, azimuth around), cake (2θ vs azimuth), \|q\| vs azimuth. Combine as mean, max or latest. |
+| Angular map | Every pixel seen so far at its detector angles: γ/δ (cartesian), γ/δ polar (a sky map: δ = 0 on the outer circle, 90° in the centre, γ around, beam at the top), polar (2θ radial, azimuth around), cake (2θ vs azimuth), \|q\| vs azimuth. Combine as mean, max or latest. Shift-drag draws a region ROI in the map's coordinates (see below). |
 | ROI trace | ROI sums per frame, coloured laser on / off (off by default). |
 | ROI vs parameter | x = **time** (the default): one point per block, the mean of its frames, split into laser on / off; in the full stream one point per frame. Any other x (position, angles, watched parameters, energy): one point per diffractometer position, the mean of all its frames: on, off, on−off. |
+
+### Region ROIs from the angular map
+
+**Shift-drag in the angular map** draws a ROI in that map's coordinates
+instead of detector pixels:
+
+| Mode | Drag selects |
+|---|---|
+| γ / δ (cartesian) | a γ range and a δ range |
+| cake | a 2θ range and an azimuth range |
+| \|q\| / azimuth | a \|q\| range and an azimuth range |
+| polar (2θ radial) | a sector: 2θ between the two radii, azimuth from the first to the second point (the short way) |
+| γ / δ polar | a sector: δ between the two radii, γ from the first to the second point |
+
+With **alt** held, only the first range is taken: a whole 2θ or \|q\| ring, all
+δ at those γ, and so on. The ROI is stored as ranges
+(`{"ranges": {"tth": [lo, hi], "azimuth": [lo, hi]}}`, a `RegionRoi` in
+`jungfrau_live`). For every diffractometer position the server converts it into a
+boolean mask of the full-resolution image, from the same pixel coordinates
+as `jf.live.coordinates`, and sums it per frame like a rectangle. Trace, history and
+the scan counter work the same way.
+
+The detector image tints the pixels each region selects at the current
+position. The angular map tints them in any mode and outlines the region in
+its own coordinates. Region ROIs go to `jf.live` like rectangles. The mask itself:
+
+```python
+v = jf.live.viewer(crystal=si)
+m = v.pixel_mask("ring")                # bool, full image shape, current position (from the viewer)
+m = jf.live.pixel_mask("ring", crystal=si)   # the same in eco, once synced
+```
+
+![region ROIs](images/jfview_region_rois.png)
+
+*Simulated Si: a 2θ/azimuth sector (orange, drawn in the polar map), a γ/δ box
+(green) and a whole |q| ring (purple, alt-drag). Left: the pixels they select on
+the detector at this position. Right: the polar map with the outlines.*
+
+`GET /api/roi_mask?name=ring` serves it as one byte per pixel (shape in the
+`X-Meta` header). DAP takes rectangles only. "ROIs → DAP" sends the
+rectangles and names the region ROIs it leaves out.
 
 ### ROIs and DAP
 
@@ -185,10 +226,12 @@ clears the stored data on the server. The 3D patches live in the page ("clear 3D
 | `GET /api/frame` | float32 `[4, h, w]` (last, mean, on, off); `X-Meta` header with the position and counts |
 | `GET /api/trace?since=` | per-frame ROI sums |
 | `GET /api/history` | per-position ROI sums and parameters |
+| `GET /api/roi_mask?name=` | boolean pixel mask of one ROI at the current position (uint8, full resolution; shape in `X-Meta`) |
 | `POST /api/position` | angles, energy, matrices, parameters (from the client) |
 | `POST /api/config` | geometry, ROIs, bin, laser key, planes, address, block, interval |
 | `POST /api/dap` | `{show}`: eco reads DAP's ROIs for the page; `{write: true}`: eco writes the viewer's ROIs to DAP (refused if `allow_dap_write` is False) |
-| `POST /api/roi`, `/api/reset`, `/api/acquire`, `/api/stop` | |
+| `POST /api/roi` | `{name, x1, x2, y1, y2}` (rectangle), `{name, ranges: {axis: [lo, hi]}}` (region), `{name, remove: true}` |
+| `POST /api/reset`, `/api/acquire`, `/api/stop` | |
 
 ## Untested on the beamline
 

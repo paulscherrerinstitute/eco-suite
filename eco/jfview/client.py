@@ -77,6 +77,10 @@ class _Http:
         with urllib.request.urlopen(self.url + path, timeout=timeout) as r:
             return json.loads(r.read())
 
+    def get_raw(self, path, timeout=10):
+        with urllib.request.urlopen(self.url + path, timeout=timeout) as r:
+            return r.read(), dict(r.headers)
+
     def post(self, path, obj, timeout=5):
         req = urllib.request.Request(self.url + path, json.dumps(obj).encode(),
                                      {"Content-Type": "application/json"})
@@ -124,7 +128,7 @@ class JFView:
         cfg = {"title": self.title}
         if self.live is not None:
             cfg["geometry"] = self.live.geometry.to_dict()
-            cfg["rois"] = {n: list(r.as_dap()) for n, r in self.live.rois.items()}
+            cfg["rois"] = {n: r.spec() for n, r in self.live.rois.items()}
         if self.laser_key:
             cfg["laser_key"] = self.laser_key
         if self.planes:
@@ -244,14 +248,15 @@ class JFView:
         if self.live is None:
             return
         live = self.live
-        rep = self.http.post("/api/eco", {"rois": {n: list(r.as_dap()) for n, r in live.rois.items()},
+        rep = self.http.post("/api/eco", {"rois": {n: r.spec() for n, r in live.rois.items()},
                                           "applied_version": self._config_version, "dap": self._dap_status()})
         self._dap_requests(rep)
-        if self._config_version is None:  # the viewer was started from jf.live's config
+        asked = rep.get("request") == "to_eco"
+        if self._config_version is None and not asked:  # the viewer was started from jf.live's config
             self._config_version = rep["config_version"]
             return
-        changed = rep["config_version"] != self._config_version
-        take_rois = rep.get("request") == "to_eco" or (changed and rep.get("auto", True))
+        changed = self._config_version is not None and rep["config_version"] != self._config_version
+        take_rois = asked or (changed and rep.get("auto", True))
         if not (changed or take_rois):
             return
         self._config_version = rep["config_version"]
@@ -259,8 +264,8 @@ class JFView:
             g = rep["geometry"]
             live.set_geometry(g["distance"], g["center"], g["pixel_size"], g["fast_axis"], g["slow_axis"])
         if take_rois:
-            Roi = _roi_cls()
-            live.rois = {n: Roi(*r, name=n) for n, r in rep["rois"].items()}
+            from_spec = _live_module().roi_from_spec
+            live.rois = {n: from_spec(n, r) for n, r in rep["rois"].items()}
             live.save()
 
     # DAP (see the module docstring)
@@ -309,7 +314,7 @@ class JFView:
     def push_config(self):
         """jf.live's ROIs and geometry -> the page."""
         self.http.post("/api/config", {"geometry": self.live.geometry.to_dict(),
-                                       "rois": {n: list(r.as_dap()) for n, r in self.live.rois.items()}})
+                                       "rois": {n: r.spec() for n, r in self.live.rois.items()}})
         self._config_version = self.http.get("/api/state")["config_version"]
 
     # results
@@ -322,6 +327,18 @@ class JFView:
         import pandas as pd
 
         return pd.DataFrame(self.http.get("/api/history")["rows"])
+
+    def pixel_mask(self, name):
+        """Boolean map (full-resolution pixel space) of the viewer's ROI
+        ``name`` at the current position, as the viewer evaluates it, also
+        for ROIs drawn in the angular map (2theta/azimuth, gamma/delta,
+        |q|/azimuth). ``jf.live.pixel_mask`` gives the same from eco once
+        the ROIs are synced."""
+        from urllib.parse import quote
+
+        body, h = self.http.get_raw(f"/api/roi_mask?name={quote(name)}")
+        meta = json.loads(h["X-Meta"])
+        return np.frombuffer(body, np.uint8).reshape(meta["shape"]).astype(bool)
 
     def acquire(self, n=10, timeout=30):
         """ROI sums of the next n frames (mean, sem, n; all / on / off / diff)."""
@@ -346,14 +363,18 @@ class JFView:
             return f"<JFView {self.url} (no answer: {e})>"
 
 
-def _roi_cls():
+def _live_module():
     try:
-        from eco.detector.jungfrau_live import Roi
+        from eco.detector import jungfrau_live
     except Exception:  # running without eco importable (demo): the server's copy
         from .server import _load_live
 
-        Roi = _load_live().Roi
-    return Roi
+        jungfrau_live = _load_live()
+    return jungfrau_live
+
+
+def _roi_cls():
+    return _live_module().Roi
 
 
 class _Acquisition:

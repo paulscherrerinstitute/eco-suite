@@ -306,6 +306,71 @@ def test_dap_rois_from_the_page(server, tmp_path):
         v._stop.set()
 
 
+def test_region_rois_from_the_angular_map(server, tmp_path):
+    """A ROI drawn in a projection (2theta/azimuth, gamma/delta, |q|) is a
+    region ROI: the server turns it into a pixel mask per position, sums it,
+    serves the mask, eco gets it as a RegionRoi, DAP only the rectangles."""
+    from eco.detector.jungfrau_live import RegionRoi
+
+    u = server.url
+    shape = (8, 16)
+    pos = _pos()
+    post(u + "api/position", pos)
+    feed(server, 1, shape=shape)
+    # the region: everything above the beam centre row in gamma/delta
+    g = DetectorGeometry(**{k: tuple(v) if isinstance(v, list) else v for k, v in server.geometry.items()})
+    c = pixel_coordinates(shape, g, pos["angles"], 9000)
+    d0 = float(np.median(c["delta"]))
+    rg = {"delta": [d0, 90], "gamma": [-180, 180]}
+    assert post(u + "api/roi", {"name": "upper", "ranges": rg})["rois"]["upper"] == {"ranges": rg}
+    expect = (c["delta"] >= d0) & (c["delta"] < 90)
+    assert 0 < expect.sum() < expect.size
+
+    body, h = get(u + "api/roi_mask?name=upper")
+    meta = json.loads(h["X-Meta"])
+    m = np.frombuffer(body, np.uint8).reshape(meta["shape"]).astype(bool)
+    np.testing.assert_array_equal(m, expect)
+    assert meta["n_pixels"] == expect.sum() and meta["spec"] == {"ranges": rg}
+
+    feed(server, 2, value=1.0, shape=shape)
+    tr = json.loads(get(u + "api/trace?since=0")[0])["rows"]
+    assert tr[-2]["upper"] == pytest.approx(expect.sum() * 1.0) and tr[-1]["upper"] == pytest.approx(expect.sum() * 2.0)
+
+    # another position: the same ranges select other pixels
+    pos2 = _pos(eta=10.0)
+    pos2 = position_message(dict(delta=22, eta=10.0), 9000, pos["UB"])
+    post(u + "api/position", pos2)
+    feed(server, 1, shape=shape)
+    c2 = pixel_coordinates(shape, g, pos2["angles"], 9000)
+    body, h = get(u + "api/roi_mask?name=upper")
+    m2 = np.frombuffer(body, np.uint8).reshape(shape).astype(bool)
+    np.testing.assert_array_equal(m2, (c2["delta"] >= d0) & (c2["delta"] < 90))
+    assert m2.sum() > m.sum()
+
+    # eco: synced as a RegionRoi, its mask equal to the viewer's
+    live = JungfrauLive(settings_file=tmp_path / "l.json")
+    live.set_geometry(**{k: v for k, v in server.geometry.items()})
+    live.add_roi("r", 0, 4, 0, 4)
+    v = JFView(live, angles=lambda: dict(delta=22, eta=10.0), energy=lambda: 9000, interval=0.05)
+    from eco.jfview.client import _Http
+
+    v.http = _Http(u)
+    threading.Thread(target=v._feed, daemon=True).start()
+    try:
+        post(u + "api/roi_sync", {"direction": "to_eco"})
+        assert _until(lambda: isinstance(live.rois.get("upper"), RegionRoi))
+        np.testing.assert_array_equal(v.pixel_mask("upper"), m2)
+        np.testing.assert_array_equal(live.pixel_mask("upper", shape=shape, angles=dict(delta=22, eta=10.0), energy=9000), m2)
+        assert _until(lambda: json.loads(get(u + "api/state")[0])["roi_sync"]["in_sync"])
+    finally:
+        v._stop.set()
+
+    # DAP: only rectangles go
+    server.eco_time = time.time()
+    st = server.dap({"write": True})
+    assert server._dap_request["names"] == ["r"] and server._dap_request["skipped"] == ["upper"]
+
+
 def test_subprocess_lifecycle():
     v = JFView(None, angles=lambda: {"delta": 10}, energy=lambda: 9000, interval=0.1, title="t")
     v.start(open_browser=False)
@@ -340,6 +405,8 @@ def test_geom_js_matches_python():
     np.testing.assert_allclose(out["az"], c["azimuth"].ravel(), atol=1e-4)
     np.testing.assert_allclose(out["q"], c["q"].ravel(), atol=1e-5)
     np.testing.assert_allclose(out["hkl"], np.stack([c["h"], c["k"], c["l"]], -1).ravel(), atol=1e-5)
+    np.testing.assert_allclose(out["gam"], c["gamma"].ravel(), atol=1e-4)
+    np.testing.assert_allclose(out["del"], c["delta"].ravel(), atol=1e-4)
     # gamma/delta of a pixel: the detector circles that point the arm at it
     i = 7 * W + 11
     kout = rc.GEOMETRY.k_out({**{n: 0.0 for n in rc.POSITION_ORDER}, "gamma": out["gam"][i], "delta": out["del"][i]})

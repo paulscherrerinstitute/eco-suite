@@ -16,9 +16,15 @@ On top of the images, eco adds:
   ``jf.live.select_roi("peak")``), read as sums/means/projections from live
   frames, and copied to the DAP online processing with
   ``jf.live.rois_to_dap()``.
+- **Region ROIs**: ranges of pixel coordinates instead of a rectangle, e.g.
+  a 2theta/azimuth sector, a gamma/delta box, a ``|q|`` ring
+  (``jf.live.add_region_roi``, or drawn in the viewer's angular map);
+  ``jf.live.pixel_mask(name, crystal=...)`` converts them to a boolean map
+  in the original pixel space for the current diffractometer position.
 - **Coordinates for every pixel** from the detector geometry (distance,
   beam centre, pixel size) and the diffractometer: scattering angle 2theta,
-  azimuth, ``|q|``, q in the lab and sample frames and, with a recspace
+  azimuth, gamma/delta (the arm angles that point at the pixel), ``|q|``,
+  q in the lab and sample frames and, with a recspace
   crystal (UB), ``h, k, l`` -- the same Bernina geometry (hklforge) as
   ``xrd.recspace`` / ``rob.recspace``.
 - **Projections** of an image (or of a ROI) onto any one or two of these
@@ -61,6 +67,7 @@ JF_PIXEL_SIZE_MM = 0.075
 
 LABELS = {
     "tth": "2theta (deg)", "azimuth": "azimuth (deg)", "q": "|q| (1/A)",
+    "gamma": "gamma (deg)", "delta": "delta (deg)",
     "qx_lab": "q_x lab (1/A)", "qy_lab": "q_y lab (1/A)", "qz_lab": "q_z lab (1/A)",
     "qx": "q_x sample (1/A)", "qy": "q_y sample (1/A)", "qz": "q_z sample (1/A)",
     "h": "h (r.l.u.)", "k": "k (r.l.u.)", "l": "l (r.l.u.)", "row": "row", "col": "column",
@@ -70,6 +77,8 @@ COORDINATES = {
     "tth": "scattering angle 2theta (deg)",
     "azimuth": "azimuth around the beam, 0 up, 90 towards lab x+ (deg)",
     "q": "|q| (1/A, 2 pi convention)",
+    "gamma": "detector gamma that points the arm at the pixel: atan2(x, z) of k_out (deg)",
+    "delta": "detector delta that points the arm at the pixel: asin(y) of k_out (deg)",
     "qx_lab": "q along lab x (1/A)",
     "qy_lab": "q along lab y (1/A)",
     "qz_lab": "q along lab z (1/A)",
@@ -82,6 +91,11 @@ COORDINATES = {
     "row": "image row (pixel)",
     "col": "image column (pixel)",
 }
+
+
+# coordinates that go once around the circle (-180..180): a region ROI
+# with lo > hi on one of them wraps through +-180
+PERIODIC = {"azimuth", "gamma"}
 
 
 # --- stream ------------------------------------------------------------------------------
@@ -540,8 +554,143 @@ class Roi:
     def as_dap(self):
         return (self.x1, self.x2, self.y1, self.y2)
 
+    def spec(self):
+        """JSON form (settings file, jfview): [x1, x2, y1, y2]."""
+        return list(self.as_dap())
+
     def __repr__(self):
         return f"Roi({self.name!r}: x {self.x1}:{self.x2}, y {self.y1}:{self.y2})"
+
+
+class RegionRoi:
+    """ROI given by ranges of pixel coordinates (see ``COORDINATES``), e.g.
+    a 2theta/azimuth sector, a gamma/delta box or a |q| ring::
+
+        RegionRoi({"tth": (20, 24), "azimuth": (-30, 30)}, name="ring")
+        RegionRoi({"gamma": (10, 14), "delta": (2, 5)})
+        RegionRoi({"q": (2.1, 2.3)})                 # all azimuths
+
+    A pixel belongs to it when every coordinate is in [lo, hi). On
+    ``PERIODIC`` coordinates (azimuth, gamma) lo > hi wraps through 180.
+
+    Which pixels that are depends on the diffractometer position and the
+    geometry: ``mask(coords)`` gives the boolean map in the original pixel
+    space for one set of coordinates (``pixel_coordinates``).
+    ``bind(coords)`` keeps that map, after which ``sum``/``mean``/``cut``
+    work on images like those of a ``Roi``.
+    """
+
+    def __init__(self, ranges, name="roi"):
+        if not ranges:
+            raise ValueError("a region ROI needs at least one coordinate range")
+        self.ranges = {}
+        for a, r in dict(ranges).items():
+            lo, hi = (float(x) for x in r)
+            if a not in PERIODIC:
+                lo, hi = min(lo, hi), max(lo, hi)
+            self.ranges[str(a)] = (lo, hi)
+        self.name = name
+        self._mask = None
+        self.bound_key = None
+
+    @property
+    def axes(self):
+        return tuple(self.ranges)
+
+    def mask(self, coords):
+        """Boolean pixel map (True = in the ROI) for these coordinates (a
+        dict of arrays as from ``pixel_coordinates``). A shape instead of
+        coordinates returns the bound map (see ``bind``)."""
+        if not isinstance(coords, dict):
+            m = self._need_mask()
+            if tuple(coords)[-2:] != m.shape:
+                raise ValueError(f"{self!r} is bound to shape {m.shape}, not {tuple(coords)}")
+            return m.copy()
+        missing = [a for a in self.ranges if a not in coords]
+        if missing:
+            hint = " (a crystal / UB is needed for h, k, l)" if set(missing) & set("hkl") else ""
+            raise KeyError(f"no coordinate {missing}{hint}; available: {sorted(coords)}")
+        m = None
+        for a, (lo, hi) in self.ranges.items():
+            v = np.asarray(coords[a], float)
+            with np.errstate(invalid="ignore"):
+                if a in PERIODIC and lo > hi:
+                    inside = (v >= lo) | (v < hi)
+                else:
+                    inside = (v >= lo) & (v < hi)
+            m = inside if m is None else m & inside
+        return m
+
+    def bind(self, coords, key=None):
+        """Keep the pixel map for ``coords``; ``key`` marks what they were
+        computed from (a later ``bind`` with the same key can be skipped)."""
+        self._mask = self.mask(coords)
+        self.bound_key = key
+        return self
+
+    @property
+    def bound(self):
+        return self._mask is not None
+
+    def _need_mask(self):
+        if self._mask is None:
+            raise RuntimeError(f"{self!r} has no pixel map yet: it depends on the position "
+                               f"(bind(coords) or JungfrauLive.pixel_mask)")
+        return self._mask
+
+    @property
+    def n_pixels(self):
+        return int(self._need_mask().sum())
+
+    def cut(self, image):
+        """The ROI's pixels (last two axes flattened to the selected ones)."""
+        return np.asarray(image)[..., self._need_mask()]
+
+    def sum(self, image):
+        return float(np.nansum(self.cut(image)))
+
+    def mean(self, image):
+        c = self.cut(image)
+        return float(np.nanmean(c)) if c.size else float("nan")
+
+    def bbox(self):
+        """The bounding rectangle of the bound pixel map as a ``Roi`` (e.g.
+        for DAP, which only takes rectangles), None if no pixel is in it."""
+        m = self._need_mask()
+        rows, cols = np.nonzero(m)
+        if not rows.size:
+            return None
+        return Roi(cols.min(), cols.max() + 1, rows.min(), rows.max() + 1, name=self.name)
+
+    def spec(self):
+        """JSON form (settings file, jfview): {"ranges": {axis: [lo, hi]}}."""
+        return {"ranges": {a: [lo, hi] for a, (lo, hi) in self.ranges.items()}}
+
+    def __eq__(self, other):
+        return isinstance(other, RegionRoi) and other.ranges == self.ranges and other.name == self.name
+
+    def __repr__(self):
+        rg = ", ".join(f"{a} {lo:g}:{hi:g}" for a, (lo, hi) in self.ranges.items())
+        return f"RegionRoi({self.name!r}: {rg})"
+
+
+def roi_spec(roi):
+    """JSON form of a ``Roi`` ([x1, x2, y1, y2]) or ``RegionRoi`` ({"ranges": ...})."""
+    return roi.spec()
+
+
+def roi_from_spec(name, spec):
+    """``Roi`` or ``RegionRoi`` from its JSON form (also accepts an existing
+    ROI, a dict with x1, x2, y1, y2, or one with "ranges")."""
+    if isinstance(spec, (Roi, RegionRoi)):
+        return spec
+    if isinstance(spec, dict):
+        if "ranges" in spec:
+            return RegionRoi(spec["ranges"], name=name)
+        if {"x1", "x2", "y1", "y2"} <= set(spec):
+            return Roi(spec["x1"], spec["x2"], spec["y1"], spec["y2"], name=name)
+        raise ValueError(f"ROI {name!r}: unknown form {spec!r}")
+    return Roi(*spec, name=name)
 
 
 # --- geometry ----------------------------------------------------------------------------
@@ -610,24 +759,34 @@ def pixel_coordinates(shape, geometry: DetectorGeometry, angles: dict, energy, u
     G = _geometry()
     a = {n: 0.0 for n in ("mu", "delta", "gamma", "eta", "chi", "phi")}
     a.update({k: float(v) for k, v in angles.items() if k in a})
-    k = _wavevector(energy)
+    return coordinates_from_matrices(shape, geometry, G.detector_matrix(a), G.sample_matrix(a),
+                                     _wavevector(energy), G.beam, ub, rows, cols)
+
+
+def coordinates_from_matrices(shape, geometry: DetectorGeometry, D, S, k, beam=(0.0, 0.0, 1.0), ub=None,
+                              rows=None, cols=None):
+    """``pixel_coordinates`` from the matrices of one diffractometer
+    position: D (detector arm rotation), S (sample rotation), k (1/A),
+    beam (unit vector). jfview gets these from eco and has no diffractometer
+    model of its own (the same formulas as jfview/geom.js)."""
     if rows is None or cols is None:
         rows, cols = np.indices(shape[-2:], dtype=float)
     v = geometry.pixel_vectors(shape, rows, cols)
-    D = G.detector_matrix(a)
-    kout = v @ D.T
+    kout = v @ np.asarray(D, float).T
     kout /= np.linalg.norm(kout, axis=-1, keepdims=True)
-    beam = np.asarray(G.beam, float)
-    q_lab = k * (kout - beam)
+    beam = np.asarray(beam if beam is not None else (0.0, 0.0, 1.0), float)
+    q_lab = float(k) * (kout - beam)
     out = {"row": rows, "col": cols}
     out["tth"] = np.degrees(np.arccos(np.clip(kout @ beam, -1, 1)))
     # azimuth around the incoming beam (powder "cake"): 0 up, +90 towards lab x+
     out["azimuth"] = np.degrees(np.arctan2(kout[..., 0], kout[..., 1]))
+    # the detector circles that would put the pixel on the arm's axis
+    out["gamma"] = np.degrees(np.arctan2(kout[..., 0], kout[..., 2]))
+    out["delta"] = np.degrees(np.arcsin(np.clip(kout[..., 1], -1, 1)))
     out["q"] = np.linalg.norm(q_lab, axis=-1)
     for i, c in enumerate("xyz"):
         out[f"q{c}_lab"] = q_lab[..., i]
-    S = G.sample_matrix(a)
-    q_phi = q_lab @ S  # S.T @ q for every pixel
+    q_phi = q_lab @ np.asarray(S, float)  # S.T @ q for every pixel
     for i, c in enumerate("xyz"):
         out[f"q{c}"] = q_phi[..., i]
     if ub is not None:
@@ -783,6 +942,8 @@ class JungfrauLive:
         jf.live.select_roi("peak")             # draw it with the mouse
         jf.live.roi_values(n=50)               # sums over 50 new frames
         jf.live.rois_to_dap()                  # the same ROIs for DAP / the data files
+        jf.live.add_region_roi("ring", tth=(20, 24), azimuth=(-30, 30))
+        jf.live.pixel_mask("ring", crystal=rob.recspace.si)   # bool map in pixel space
 
         jf.live.set_geometry(distance=480, center=(520, 260))
         jf.live.project("tth", n=100).plot()
@@ -826,7 +987,12 @@ class JungfrauLive:
             return
         self.stream_address = self.stream_address or d.get("stream_address")
         self.sources = dict(d.get("sources", {}))
-        self.rois = {n: Roi(*r, name=n) for n, r in d.get("rois", {}).items()}
+        self.rois = {}
+        for n, r in d.get("rois", {}).items():
+            try:
+                self.rois[n] = roi_from_spec(n, r)
+            except Exception:
+                logger.exception(f"ROI {n!r} in {self.settings_file} not understood: {r!r}")
         if "geometry" in d:
             g = d["geometry"]
             self.geometry = DetectorGeometry(**{k: tuple(v) if isinstance(v, list) else v for k, v in g.items()})
@@ -838,7 +1004,7 @@ class JungfrauLive:
         d = {
             "stream_address": self.stream_address,
             "sources": self.sources,
-            "rois": {n: list(r.as_dap()) for n, r in self.rois.items()},
+            "rois": {n: roi_spec(r) for n, r in self.rois.items()},
             "geometry": self.geometry.to_dict(),
         }
         try:
@@ -975,21 +1141,100 @@ class JungfrauLive:
         self.save()
         return self.rois[name]
 
+    def add_region_roi(self, name, tth=None, azimuth=None, gamma=None, delta=None, q=None, **other):
+        """ROI as ranges of pixel coordinates instead of a rectangle, each a
+        (lo, hi) pair; any of ``COORDINATES`` can be used (h, k, l need a
+        crystal when evaluated)::
+
+            jf.live.add_region_roi("ring", tth=(20, 24))                 # 2theta ring
+            jf.live.add_region_roi("sector", q=(2.1, 2.3), azimuth=(150, -150))  # wraps through 180
+            jf.live.add_region_roi("spot", gamma=(10, 14), delta=(2, 5))
+
+        Which pixels it covers follows the diffractometer: see ``pixel_mask``."""
+        ranges = {a: r for a, r in dict(tth=tth, azimuth=azimuth, gamma=gamma, delta=delta, q=q, **other).items()
+                  if r is not None}
+        unknown = set(ranges) - set(COORDINATES)
+        if unknown:
+            raise ValueError(f"unknown coordinate(s) {sorted(unknown)}; available: {list(COORDINATES)}")
+        self.rois[name] = RegionRoi(ranges, name=name)
+        self.save()
+        return self.rois[name]
+
     def remove_roi(self, name):
         self.rois.pop(name)
         self.save()
 
-    def roi_values(self, n=1, what="sum", new=True, timeout=10.0, per_frame=False):
+    def pixel_mask(self, names=None, shape=None, crystal=None, angles=None, energy=None, ub=None):
+        """Boolean map in the original pixel space (True = in the ROI) of the
+        ROI ``names`` (one name or several: their union; default all).
+        Rectangles need only the shape; region ROIs (``add_region_roi``,
+        or drawn in the viewer's angular map) need the position: a crystal,
+        or angles + energy, else the coordinates computed last are used.
+
+            m = jf.live.pixel_mask("ring", crystal=rob.recspace.si)
+            np.save("ring_mask.npy", m)
+        """
+        names = list(self.rois) if names is None else [names] if isinstance(names, str) else list(names)
+        if shape is None:
+            shape = self._shape()
+        shape = tuple(shape)[-2:]
+        m = np.zeros(shape, bool)
+        coords = None
+        for n in names:
+            r = self.rois[n]
+            if isinstance(r, RegionRoi):
+                if coords is None:
+                    coords = self._coords_or_last(shape, crystal, angles, energy, ub)
+                m |= r.mask(coords)
+            else:
+                m |= r.mask(shape)
+        return m
+
+    def _shape(self):
+        key, c = self._coord_cache
+        if self.receiver is None and c is not None:
+            return np.shape(c["row"])
+        return self.image(1, new=False).shape
+
+    def _coords_or_last(self, shape, crystal=None, angles=None, energy=None, ub=None):
+        if crystal is None and (angles is None or energy is None):
+            key, c = self._coord_cache
+            if c is not None and np.shape(c["row"]) == tuple(shape) and (ub is None or "h" in c):
+                return c
+            raise ValueError("region ROIs depend on the position: give a crystal, or angles and energy")
+        return self.coordinates(shape, crystal, angles, energy, ub)
+
+    def _bound_rois(self, shape, crystal=None, angles=None, energy=None, ub=None):
+        """jf.live's ROIs, region ROIs bound to the coordinates for ``shape``."""
+        regions = [r for r in self.rois.values() if isinstance(r, RegionRoi)]
+        if regions:
+            coords = self._coords_or_last(shape, crystal, angles, energy, ub)
+            key = self._coord_cache[0]
+            for r in regions:
+                if r.bound_key != key:
+                    r.bind(coords, key)
+        return self.rois
+
+    def roi_values(self, n=1, what="sum", new=True, timeout=10.0, per_frame=False,
+                   crystal=None, angles=None, energy=None, ub=None):
         """{roi name: value} of the mean of ``n`` frames (or per frame:
         ``per_frame=True`` gives arrays of n values). ``what``: sum, mean,
-        projection_x, projection_y."""
+        projection_x, projection_y (the last two: rectangles only). Region
+        ROIs use the position from ``crystal`` / ``angles`` + ``energy``
+        (else the coordinates computed last)."""
         if not self.rois:
             raise ValueError("no ROIs yet: add_roi(...) or select_roi(...)")
+        if what in ("projection_x", "projection_y"):
+            regions = [n for n, r in self.rois.items() if isinstance(r, RegionRoi)]
+            if regions:
+                raise ValueError(f"{what} needs rectangles; region ROIs: {regions}")
         if per_frame:
             fr = self.frames(n, new, timeout)
-            return {k: np.array([getattr(r, what)(f) for f in fr]) for k, r in self.rois.items()}
+            rois = self._bound_rois(np.shape(fr[0]), crystal, angles, energy, ub)
+            return {k: np.array([getattr(r, what)(f) for f in fr]) for k, r in rois.items()}
         img = self.image(n, new, timeout)
-        return {k: getattr(r, what)(img) for k, r in self.rois.items()}
+        rois = self._bound_rois(img.shape, crystal, angles, energy, ub)
+        return {k: getattr(r, what)(img) for k, r in rois.items()}
 
     def rois_to_dap(self, names=None, rois=None):
         """Use these ROIs in DAP (roi_intensities, data_online_processing_roiN),
@@ -1007,8 +1252,16 @@ class JungfrauLive:
             raise RuntimeError("not attached to a Jungfrau")
         if rois is None:
             names = names or list(self.rois)
-            rois = {n: self.rois[n].as_dap() for n in names}
-        rois = {n: [int(v) for v in r] for n, r in rois.items()}
+            rois = {n: self.rois[n] for n in names}
+        regions = [n for n, r in rois.items() if isinstance(r, (RegionRoi, dict))]
+        if regions:
+            # DAP only knows rectangles: region ROIs are left out (their
+            # bounding box would count other pixels; use pixel_mask instead)
+            logger.warning(f"region ROIs {regions} not sent to DAP (rectangles only)")
+            rois = {n: r for n, r in rois.items() if n not in regions}
+            if not rois:
+                raise ValueError(f"DAP takes rectangles only; {regions} are region ROIs")
+        rois = {n: [int(v) for v in (r.as_dap() if isinstance(r, Roi) else r)] for n, r in rois.items()}
         params = self._jf.get_dap_settings(force=True)
         if not params:
             raise RuntimeError(f"could not read the DAP settings of {self._name()} (broker)")
@@ -1054,6 +1307,13 @@ class JungfrauLive:
             im = ax.imshow(image, origin="lower", vmin=vmin, vmax=vmax, interpolation="nearest")
         if rois:
             for r in self.rois.values():
+                if isinstance(r, RegionRoi):
+                    if r.bound and r._mask.shape == np.shape(image):
+                        ax.contour(r._mask.astype(float), levels=[0.5], colors="orange", linewidths=1)
+                        rows, cols = np.nonzero(r._mask)
+                        if rows.size:
+                            ax.text(cols.min(), rows.max(), r.name, color="orange", va="bottom", fontsize=8)
+                    continue
                 ax.add_patch(Rectangle((r.x1 - 0.5, r.y1 - 0.5), r.x2 - r.x1, r.y2 - r.y1,
                                        fill=False, ec="r", lw=1))
                 ax.text(r.x1, r.y2, r.name, color="r", va="bottom", fontsize=8)
@@ -1163,10 +1423,7 @@ class JungfrauLive:
         coords = self.coordinates(np.shape(image), crystal, angles, energy, ub)
         mask = None
         if roi is not None:
-            names = [roi] if isinstance(roi, str) else list(roi)
-            mask = np.zeros(np.shape(image), bool)
-            for nme in names:
-                mask |= self.rois[nme].mask(np.shape(image))
+            mask = self.pixel_mask(roi, np.shape(image), crystal, angles, energy, ub)
         p = project(image, coords, axes, bins=bins, ranges=ranges, mask=mask)
         p.info.update(title=f"{self._name()}: {' vs '.join(axes)}" + (f" in {roi}" if roi else ""),
                       geometry=self.geometry.to_dict(), n_frames=n)
@@ -1177,11 +1434,11 @@ class JungfrauLive:
         in the current image: where a peak in the ROI sits in reciprocal space."""
         img = self.image(1)
         coords = self.coordinates(img.shape, crystal, angles, energy, ub)
-        r = self.rois[name]
-        w = np.clip(np.nan_to_num(r.cut(img)), 0, None)
+        m = self.pixel_mask(name, img.shape, crystal, angles, energy, ub)
+        w = np.clip(np.nan_to_num(img[m]), 0, None)
         if w.sum() == 0:
-            raise ValueError(f"no intensity in {r}")
-        return {k: float((r.cut(v) * w).sum() / w.sum()) for k, v in coords.items()}
+            raise ValueError(f"no intensity in {self.rois[name]}")
+        return {k: float((np.asarray(v)[m] * w).sum() / w.sum()) for k, v in coords.items()}
 
     # the optional browser playground (eco.jfview)
     def viewer(self, crystal=None, open_browser=True, **kwargs):

@@ -69,7 +69,7 @@ SHIM = r"""
       case "/api/trace": { const s = +(u.searchParams.get("since") || 0), pid = P.state.position.id;
         return json({ rows: R.trace.filter(r => r.i > s && r.pos <= pid), rois: Object.keys(rois) }); }
       case "/api/history": { const pid = P.state.position.id; return json({ rows: R.history.filter(r => r.pos < pid) }); }
-      case "/api/roi": if (body.remove) delete rois[body.name]; else rois[body.name] = [body.x1, body.x2, body.y1, body.y2];
+      case "/api/roi": if (body.remove) delete rois[body.name]; else rois[body.name] = body.ranges ? { ranges: body.ranges } : [body.x1, body.x2, body.y1, body.y2];
         extraV++; return json({ ok: true, rois });
       case "/api/config": extraV++; return json({ ok: true });
       case "/api/reset": return json({ ok: true });
@@ -129,7 +129,7 @@ def record(frames_per_position=12, dwell=1.4):
     print(f"\nrecorded {len(positions)} positions in {time.time() - t:.0f} s")
     trace = [json.loads(json.dumps(r, default=float)) for r in srv.trace]
     return {"positions": positions, "trace": trace, "history": json.loads(json.dumps(srv.history, default=float)),
-            "rois": {k: list(v.as_dap()) for k, v in srv.rois.items()}, "dwell": dwell}, srv
+            "rois": srv.roi_specs(), "dwell": dwell}, srv
 
 
 def main(out="jfview_mockup.html"):

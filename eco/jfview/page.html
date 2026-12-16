@@ -104,7 +104,10 @@ table.kv td:last-child { text-align:right; }
   </details>
 
   <details open><summary>ROIs, traces, history</summary>
-    <div class="small">ROIs: <b>shift-drag</b> on the detector image draws one. Dashed = sent, not confirmed yet.</div>
+    <div class="small">ROIs: <b>shift-drag</b> on the detector image draws a rectangle. <b>Shift-drag</b> in the angular map
+      draws a region in its coordinates (γ/δ, 2θ/azimuth, |q|/azimuth; in the polar maps a sector, with <b>alt</b> a whole ring);
+      the server turns it into a pixel mask of the full image for every position (eco: <code>jf.live.pixel_mask(name)</code>).
+      Dashed = sent, not confirmed yet.</div>
     <div id="roiList"></div>
     <div class="row"><span id="roiSync" class="small">eco: –</span></div>
     <div class="row"><button id="roiToEco" title="eco (jf.live) takes the viewer's ROIs">→ eco</button>
@@ -199,6 +202,7 @@ table.kv td:last-child { text-align:right; }
     <div class="pb"><canvas id="cCut"></canvas></div><div class="pf" id="fCut"></div></section>
 
   <section class="pane" id="pAng" data-name="angular map"><div class="ph"><b>Angular map</b><span class="small" id="angName"></span><span class="sp"></span>
+    <label class="small" title="region ROIs (shift-drag here draws one)"><input type="checkbox" id="aRoi" checked> ROIs</label>
     <button id="angReset" title="forget stored patches in this map (3D keeps them)">clear</button><button class="mx">⤢</button></div>
     <div class="pb"><canvas id="cAng"></canvas></div><div class="pf" id="fAng"></div></section>
 
@@ -439,6 +443,46 @@ function regridAll() {
   refreshDerived();
 }
 
+// ============================================================================ region ROIs
+// A ROI drawn in the angular map is a range of pixel coordinates
+// ({ranges: {tth: [lo, hi], azimuth: [lo, hi]}}, or gamma/delta, q, ...);
+// the server turns it into a pixel mask of the full image for every
+// position (jungfrau_live.RegionRoi). Here: the same selection on the
+// page's grids, to show it on the detector image and in the angular map.
+const REG = {
+  colors: ["#ffb347", "#7ee081", "#c58cff", "#5ec8ff", "#ff7eb6", "#e6e65c", "#9ad0c2", "#ff8f6b"],
+  grid: { tth: "tth", azimuth: "az", gamma: "gam", delta: "del", q: "q" },
+  periodic: new Set(["azimuth", "gamma"]),
+  names: { tth: "2θ", azimuth: "az", gamma: "γ", delta: "δ", q: "|q|" },
+  is: r => !!r && !Array.isArray(r) && !!r.ranges,
+  key: r => JSON.stringify(r),
+  text(r) { return this.is(r) ? Object.entries(r.ranges).map(([a, [lo, hi]]) => `${this.names[a] || a} ${fmtg(lo)}…${fmtg(hi)}`).join(", ") : r.join(", "); },
+  // the region ROIs to show: [[name, roi, colour, pending], ...] (at most 8)
+  list() {
+    if (!ST.state) return [];
+    const pend = ST.pendingRois || {}, out = [];
+    for (const [n, r] of Object.entries(ST.state.rois)) if (this.is(r) && !(n in pend)) out.push([n, r, false]);
+    for (const [n, r] of Object.entries(pend)) if (this.is(r)) out.push([n, r, true]);
+    return out.slice(0, 8).map(([n, r, p], i) => [n, r, this.colors[i], p]);
+  },
+  // the coordinate arrays of a grid (geom.js) for the ROI's axes; null if the page has one of them not
+  accessors(r, g) {
+    const acc = [];
+    for (const [a, [lo, hi]] of Object.entries(r.ranges)) {
+      let get;
+      if (this.grid[a]) { const arr = g[this.grid[a]]; get = i => arr[i]; }
+      else if ("hkl".includes(a) && a.length === 1 && g.hkl) { const H = g.hkl, o = "hkl".indexOf(a); get = i => H[3 * i + o]; }
+      else return null;
+      acc.push([get, lo, hi, this.periodic.has(a) && lo > hi]);
+    }
+    return acc;
+  },
+  inside(acc, i) {
+    for (const [get, lo, hi, wrap] of acc) { const v = get(i); if (wrap ? !(v >= lo || v < hi) : !(v >= lo && v < hi)) return false; }
+    return true;
+  },
+};
+
 // ============================================================================ detector pane
 const det = {
   off: document.createElement("canvas"), drag: null, view: null, zoom: newZoom(),
@@ -467,10 +511,12 @@ const det = {
     if ($("dRoi").checked && ST.state) {
       ctx.lineWidth = 1.5; ctx.font = `${11 * (window.devicePixelRatio || 1)}px sans-serif`;
       const pend = ST.pendingRois || {};
+      this.drawRegions(ctx, w, h, pl);
       for (const [name, r] of [...Object.entries(ST.state.rois), ...Object.entries(pend)]) {
+        if (REG.is(r)) continue;
         const b = ST.meta.bin, x0 = ox + (r[0] / b) * s, x1 = ox + (r[1] / b) * s;
         const y0 = oy + (h - r[3] / b) * s, y1 = oy + (h - r[2] / b) * s;
-        const p = name in pend && !(name in ST.state.rois && ST.state.rois[name].join() === r.join());
+        const p = name in pend && !(name in ST.state.rois && REG.key(ST.state.rois[name]) === REG.key(r));
         if (p) ctx.setLineDash([4, 3]);
         ctx.strokeStyle = p ? "#ffd166" : "#ff5a5a"; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0); ctx.setLineDash([]);
         ctx.fillStyle = p ? "#ffd166" : "#ff8080"; ctx.fillText(p ? name + " …" : name, x0 + 2, y0 - 3);
@@ -492,6 +538,37 @@ const det = {
       ctx.strokeRect(Math.min(d.x0, d.x1), Math.min(d.y0, d.y1), Math.abs(d.x1 - d.x0), Math.abs(d.y1 - d.y0)); ctx.setLineDash([]);
     }
     zoomBadge(ctx, pl.z, pl.area);
+  },
+  // region ROIs on the (binned) image: the pixels they select at the
+  // current position, tinted, with the name at the top
+  drawRegions(ctx, w, h, pl) {
+    const regs = REG.list(); if (!regs.length || !ST.pos || !ST.geom) return;
+    const b = ST.meta.bin, gk = `${ST.posVersion}|${JSON.stringify(ST.geom)}|${h}|${w}|${b}`;
+    if (!this.rgrid || this.rgrid.key !== gk) this.rgrid = { key: gk, g: G.grid(ST.pos, ST.geom, h, w, b) };
+    const rk = gk + "|" + regs.map(([n, r, c, p]) => n + REG.key(r) + p).join();
+    if (!this.rtint || this.rtint.key !== rk) {
+      const o = document.createElement("canvas"); o.width = w; o.height = h;
+      const octx = o.getContext("2d"), img = octx.createImageData(w, h), D = img.data, labels = [];
+      for (const [n, r, col, p] of regs) {
+        const acc = REG.accessors(r, this.rgrid.g); if (!acc) continue;
+        const rgb = [1, 3, 5].map(k => parseInt(col.slice(k, k + 2), 16));
+        let top = null, cnt = 0;
+        for (let rr = h - 1; rr >= 0; rr--) for (let x = 0; x < w; x++) {
+          const i = rr * w + x; if (!REG.inside(acc, i)) continue;
+          const j = 4 * ((h - 1 - rr) * w + x); D[j] = rgb[0]; D[j + 1] = rgb[1]; D[j + 2] = rgb[2]; D[j + 3] = p ? 60 : 95;
+          if (!top) top = [x, h - 1 - rr]; cnt++;
+        }
+        labels.push([n, col, top, p, cnt]);
+      }
+      octx.putImageData(img, 0, 0);
+      this.rtint = { key: rk, canvas: o, labels };
+    }
+    const { s, ox, oy } = pl;
+    ctx.save(); ctx.imageSmoothingEnabled = false; ctx.drawImage(this.rtint.canvas, ox, oy, w * s, h * s);
+    for (const [n, col, top, p, cnt] of this.rtint.labels) {
+      ctx.fillStyle = col; ctx.fillText((p ? n + " …" : n) + (top ? "" : " (no pixel here)"), top ? ox + top[0] * s + 2 : ox + 4, top ? oy + top[1] * s - 3 : oy + 14);
+    }
+    ctx.restore();
   },
   toPixel(ev) {   // canvas event -> full-resolution (col, row)
     if (!this.view) return null;
@@ -1021,8 +1098,10 @@ const angView = {
     const px = (x1 - x0) * 0.03 + 1e-6, py = (y1 - y0) * 0.03 + 1e-6; x0 -= px; x1 += px; y0 -= py; y1 += py;
     const ar = (y1 - y0) / (x1 - x0), nx = R, ny = Math.max(20, Math.min(4 * R, Math.round(R * ar)));
     const sum = new Float32Array(nx * ny), cnt = new Uint32Array(nx * ny), mx = new Float32Array(nx * ny).fill(-Infinity), last = new Float32Array(nx * ny);
+    const regs = $("aRoi").checked ? REG.list() : [], inRoi = regs.length ? new Uint8Array(nx * ny) : null;
     for (const s of srcs) {
       const N = s.h * s.w;
+      const accs = regs.map(([, r]) => REG.accessors(r, s.grid));
       // splat each pixel; fill a small footprint so coarse patches do not leave holes
       // footprint: the angle one (decimated) pixel spans, in map cells
       const pixDeg = s.b * ST.geom.pixel_size / ST.geom.distance * 180 / Math.PI * (mode === "q" ? s.pos.k * Math.PI / 180 : 1);
@@ -1032,9 +1111,12 @@ const angView = {
         const v = chanValue(s.vals, chm, i); if (!isFinite(v)) continue;
         const [x, y] = xy(g, i);
         const X = Math.floor((x - x0) / (x1 - x0) * nx - fpx / 2), Y = Math.floor((y - y0) / (y1 - y0) * ny - fpy / 2);
+        let bits = 0;
+        for (let k = 0; k < accs.length; k++) if (accs[k] && REG.inside(accs[k], i)) bits |= 1 << k;
         for (let dy = 0; dy < fpy; dy++) for (let dx = 0; dx < fpx; dx++) {
           const xx = X + dx, yy = Y + dy; if (xx < 0 || yy < 0 || xx >= nx || yy >= ny) continue;
           const j = yy * nx + xx; sum[j] += v; cnt[j]++; if (v > mx[j]) mx[j] = v; last[j] = v;
+          if (bits) inRoi[j] |= bits;
         }
       }
     }
@@ -1069,6 +1151,8 @@ const angView = {
       ctx.restore(); ctx.fillStyle = "#9aa3ad";
       ctx.fillText("az 0 = up, 90 = lab x+", v.area.x0 + 4, v.area.y0 + 12 * dpr);
     } };
+    const base = this.g.overlay;
+    this.g.overlay = (ctx, v) => { base(ctx, v); angRois.draw(ctx, v, mode, regs, inRoi); };
     this.rerender();
     $("angName").textContent = ` ${{ gd: "γ/δ", gdpolar: "γ/δ polar", polar: "polar", cake: "cake", q: "|q|/az" }[mode]}, ${srcs.length} patch(es)`;
   },
@@ -1084,6 +1168,124 @@ $("cAng").addEventListener("mousemove", ev => {
   $("fAng").textContent = `${txt}   I ${fmtg(v.val[Math.floor(y) * v.nx + Math.floor(x)])}`;
 });
 $("angReset").addEventListener("click", () => { angView.forget = ST.nextPatch - 1; angView.draw(); });
+$("aRoi").addEventListener("change", () => angView.draw());
+
+// region ROIs in the angular map: drawn with shift-drag, shown as an outline
+// in their own coordinates and as tinted map cells in any other mode
+const angRois = {
+  drag: null,
+  axes: { gd: ["gamma", "delta"], cake: ["tth", "azimuth"], q: ["q", "azimuth"], polar: ["tth", "azimuth"], gdpolar: ["delta", "gamma"] },
+  toMap(v, ev) {   // canvas event -> map (X, Y)
+    const r = $("cAng").getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    const x = ((ev.clientX - r.left) * dpr - v.ox) / v.s, y = v.ny - ((ev.clientY - r.top) * dpr - v.oy) / v.s;
+    const [x0, x1, y0, y1] = v.ext;
+    return [x0 + x / v.nx * (x1 - x0), y0 + y / v.ny * (y1 - y0)];
+  },
+  toCanvas(v, X, Y) {
+    const [x0, x1, y0, y1] = v.ext;
+    return [v.ox + (X - x0) / (x1 - x0) * v.nx * v.s, v.oy + v.ny * v.s - (Y - y0) / (y1 - y0) * v.ny * v.s];
+  },
+  // the ranges a drag from P0 to P1 selects in this mode; ring: radial / x range only
+  ranges(mode, P0, P1, ring) {
+    const lohi = (a, b) => [Math.min(a, b), Math.max(a, b)], R = Math.PI / 180;
+    const wrap = a => ((a + 540) % 360) - 180;
+    const sector = (a0, a1) => { const d = wrap(a1 - a0); return d >= 0 ? [wrap(a0), wrap(a0 + d)] : [wrap(a0 + d), wrap(a0)]; };
+    if (mode === "polar" || mode === "gdpolar") {
+      const r0 = Math.hypot(...P0), r1 = Math.hypot(...P1), a0 = Math.atan2(P0[0], P0[1]) / R, a1 = Math.atan2(P1[0], P1[1]) / R;
+      const [rlo, rhi] = lohi(r0, r1);
+      const out = mode === "polar" ? { tth: [rlo, rhi] } : { delta: [90 - rhi, 90 - rlo] };
+      if (!ring) out[mode === "polar" ? "azimuth" : "gamma"] = sector(a0, a1);
+      return out;
+    }
+    const [ax, ay] = this.axes[mode], out = { [ax]: lohi(P0[0], P1[0]) };
+    if (!ring) out[ay] = lohi(P0[1], P1[1]);
+    return out;
+  },
+  // outline of ``ranges`` in this mode's map, as a polygon in map coordinates; null if other axes
+  outline(mode, ranges, ext) {
+    const axes = Object.keys(ranges), [ax, ay] = this.axes[mode];
+    if (!axes.every(a => a === ax || a === ay)) return null;
+    const R = Math.PI / 180;
+    if (mode === "polar" || mode === "gdpolar") {
+      const rad = mode === "polar" ? "tth" : "delta", ang = mode === "polar" ? "azimuth" : "gamma";
+      let rlo = 0, rhi = Math.max(Math.abs(ext[0]), Math.abs(ext[1]), Math.abs(ext[2]), Math.abs(ext[3]));
+      if (ranges[rad]) { const [lo, hi] = ranges[rad]; [rlo, rhi] = mode === "polar" ? [lo, hi] : [90 - hi, 90 - lo]; }
+      let [alo, ahi] = ranges[ang] || [-180, 180]; if (ahi <= alo) ahi += 360;
+      const n = Math.max(2, Math.ceil(ahi - alo)), pts = [];
+      for (let i = 0; i <= n; i++) { const a = (alo + (ahi - alo) * i / n) * R; pts.push([rhi * Math.sin(a), rhi * Math.cos(a)]); }
+      for (let i = n; i >= 0; i--) { const a = (alo + (ahi - alo) * i / n) * R; pts.push([rlo * Math.sin(a), rlo * Math.cos(a)]); }
+      return [pts];
+    }
+    const [xlo, xhi] = ranges[ax] || [ext[0], ext[1]];
+    const box = (ylo, yhi) => [[xlo, ylo], [xhi, ylo], [xhi, yhi], [xlo, yhi]];
+    if (!ranges[ay]) return [box(ext[2], ext[3])];
+    const [ylo, yhi] = ranges[ay];
+    if (REG.periodic.has(ay) && ylo > yhi) return [box(ylo, Math.max(ext[3], 180)), box(Math.min(ext[2], -180), yhi)];
+    return [box(ylo, yhi)];
+  },
+  path(ctx, v, polys) {
+    ctx.beginPath();
+    for (const poly of polys) poly.forEach(([X, Y], i) => { const [cx, cy] = this.toCanvas(v, X, Y); i ? ctx.lineTo(cx, cy) : ctx.moveTo(cx, cy); }), ctx.closePath();
+  },
+  draw(ctx, v, mode, regs, inRoi) {
+    const dpr = window.devicePixelRatio || 1;
+    v = { ...v, ext: angView.g ? angView.g.ext : v.ext };
+    ctx.save(); clipArea(ctx, v.area); ctx.font = `${11 * dpr}px sans-serif`; ctx.lineWidth = 1.5;
+    if (inRoi && regs.length) {
+      // tinted cells: what each region selects, whatever coordinates it is in
+      const o = document.createElement("canvas"); o.width = v.nx; o.height = v.ny;
+      const octx = o.getContext("2d"), img = octx.createImageData(v.nx, v.ny), D = img.data;
+      const rgb = regs.map(([, , c]) => [1, 3, 5].map(k => parseInt(c.slice(k, k + 2), 16)));
+      for (let y = 0; y < v.ny; y++) for (let x = 0; x < v.nx; x++) {
+        const bits = inRoi[y * v.nx + x]; if (!bits) continue;
+        const k = 31 - Math.clz32(bits & -bits), j = 4 * ((v.ny - 1 - y) * v.nx + x);
+        D[j] = rgb[k][0]; D[j + 1] = rgb[k][1]; D[j + 2] = rgb[k][2]; D[j + 3] = 80;
+      }
+      octx.putImageData(img, 0, 0); ctx.imageSmoothingEnabled = false; ctx.drawImage(o, v.ox, v.oy, v.nx * v.s, v.ny * v.s);
+      regs.forEach(([n, r, col, p], k) => {
+        const polys = this.outline(mode, r.ranges, v.ext);
+        let at = null;
+        if (polys) { this.path(ctx, v, polys); if (p) ctx.setLineDash([4, 3]); ctx.strokeStyle = col; ctx.stroke(); ctx.setLineDash([]);
+          const pts = polys.flat(), cs = pts.map(([X, Y]) => this.toCanvas(v, X, Y)); at = cs.reduce((a, b) => b[1] < a[1] ? b : a); }
+        else for (let y = v.ny - 1; y >= 0 && !at; y--) for (let x = 0; x < v.nx; x++) if (inRoi[y * v.nx + x] & (1 << k)) { at = [v.ox + x * v.s, v.oy + (v.ny - 1 - y) * v.s]; break; }
+        if (at) { ctx.fillStyle = col; ctx.fillText(p ? n + " …" : n, at[0] + 2, at[1] - 3); }
+      });
+    }
+    if (this.drag && this.drag.P1) {
+      const d = this.drag, polys = this.outline(mode, this.ranges(mode, d.P0, d.P1, d.ring), v.ext);
+      if (polys) { this.path(ctx, v, polys); ctx.strokeStyle = "#fff"; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]); }
+    }
+    ctx.restore();
+  },
+};
+$("cAng").addEventListener("mousedown", ev => {
+  const v = angView.view; if (!ev.shiftKey || ev.button !== 0 || !v) return;
+  ev.preventDefault();
+  angRois.drag = { P0: angRois.toMap(v, ev), P1: null, ring: ev.altKey, mode: $("aMode").value };
+});
+window.addEventListener("mousemove", ev => {
+  const d = angRois.drag, v = angView.view; if (!d || !v) return;
+  d.P1 = angRois.toMap(v, ev); d.ring = ev.altKey; angView.rerender();
+});
+window.addEventListener("mouseup", async ev => {
+  const d = angRois.drag; if (!d) return;
+  angRois.drag = null;
+  const v = angView.view;
+  if (!d.P1 || !v || d.mode !== $("aMode").value) { angView.rerender(); return; }
+  const [c0, c1] = [angRois.toCanvas(v, ...d.P0), angRois.toCanvas(v, ...d.P1)];
+  if (Math.hypot(c1[0] - c0[0], c1[1] - c0[1]) < 4) { angView.rerender(); return; }
+  const ranges = angRois.ranges(d.mode, d.P0, d.P1, d.ring);
+  const r6 = x => +x.toPrecision(6);
+  for (const a in ranges) ranges[a] = ranges[a].map(r6);
+  const n = Object.keys(ST.state.rois).length;
+  const name = prompt(`Region ROI (${REG.text({ ranges })}) name`, `roi${n}`);
+  if (!name) { angView.rerender(); return; }
+  const roi = { ranges };
+  ST.pendingRois = { ...(ST.pendingRois || {}), [name]: roi }; angView.draw(); det.draw();
+  try { await post("/api/roi", { name, ranges }); }
+  catch (e) { delete ST.pendingRois[name]; alert(`ROI ${name} not stored: ${e}`); }
+  pollState();
+});
 
 // ============================================================================ trace and history (line plots)
 // y range of a line plot: auto (fit the visible data, every update), grow
@@ -1319,8 +1521,10 @@ $("roiToDap").onclick = async () => {
   const d = (ST.state && ST.state.dap) || {}, rois = ST.state ? ST.state.rois : {}, names = Object.keys(rois);
   if (!d.connected) { alert("No eco session attached: DAP is written by the eco session that started this viewer."); return; }
   if (!d.allowed) { alert("DAP writes are switched off in this eco session. To allow them, in eco:\n\n    JungfrauLive.allow_dap_write = True\n\n(or jf.live.allow_dap_write = True for this detector only)"); return; }
-  if (!names.length) { alert("No ROIs to write."); return; }
-  const txt = names.map((n, i) => `  DAP ${i}: ${n}  ${rois[n].join(", ")}`).join("\n");
+  const rects = names.filter(n => !REG.is(rois[n])), regions = names.filter(n => REG.is(rois[n]));
+  if (!rects.length) { alert(names.length ? "DAP takes rectangles only; these are region ROIs (drawn in the angular map)." : "No ROIs to write."); return; }
+  const txt = rects.map((n, i) => `  DAP ${i}: ${n}  ${rois[n].join(", ")}`).join("\n")
+    + (regions.length ? `\n\nnot sent (region ROIs, DAP takes rectangles only): ${regions.join(", ")}` : "");
   if (!confirm(`Replace the DAP ROIs of ${d.detector || "this detector"} with these?\n\n${txt}\n\nDAP's roi_intensities then follow this order. The other DAP settings stay as they are.`)) return;
   try { const r = await post("/api/dap", { write: true }); if (r.error) alert(r.error); } catch (e) { alert(e); }
   pollState();
@@ -1370,11 +1574,11 @@ async function pollState() {
   const names = Object.keys(s.rois);
   const rs = s.roi_sync || {};
   for (const n of Object.keys(ST.pendingRois || {}))   // confirmed by the server: no longer pending
-    if (s.rois[n] && s.rois[n].join() === ST.pendingRois[n].join()) delete ST.pendingRois[n];
+    if (s.rois[n] && REG.key(s.rois[n]) === REG.key(ST.pendingRois[n])) delete ST.pendingRois[n];
   $("roiList").innerHTML = names.map(n => {
     const f = (rs.frames || {})[n], v = (rs.last || {})[n];
     const ev = f ? `${f} fr, last ${fmtg(v)}` : "no frame yet";
-    return `<div class="row"><span>${n}</span><span class="small">${s.rois[n].join(", ")}</span><span style="flex:1"></span><span class="small">${ev}</span><button data-roi="${n}">✕</button></div>`;
+    return `<div class="row"><span>${n}</span><span class="small" title="${REG.is(s.rois[n]) ? "region: pixel mask from these coordinate ranges, at every position" : "rectangle x1, x2, y1, y2 (pixels)"}">${REG.text(s.rois[n])}</span><span style="flex:1"></span><span class="small">${ev}</span><button data-roi="${n}">✕</button></div>`;
   }).join("") || '<div class="small">no ROIs</div>';
   showRoiSync(rs); showDap(s.dap);
   $("roiList").querySelectorAll("button").forEach(b => b.onclick = async () => { await post("/api/roi", { name: b.dataset.roi, remove: true }); pollState(); });
@@ -1456,7 +1660,7 @@ csControls("pCut", CS.cut, () => cutView.rerender());
 csControls("pAng", CS.ang, () => angView.rerender());
 attachZoom($("cDet"), () => det.view, det.zoom, redrawDet, ev => !ev.shiftKey);
 attachZoom($("cCut"), () => cutView.view, cutView.zoom, () => cutView.rerender());
-attachZoom($("cAng"), () => angView.view, angView.zoom, () => angView.rerender());
+attachZoom($("cAng"), () => angView.view, angView.zoom, () => angView.rerender(), ev => !ev.shiftKey);
 lineControls("pTr", trace.ctl, () => trace.draw(), [[0, "all frames"], [200, "last 200"], [1000, "last 1000"], [5000, "last 5000"]]);
 lineControls("pHist", hist.ctl, () => hist.draw(), [[0, "all blocks"], [20, "last 20"], [200, "last 200"], [1000, "last 1000"]]);
 attachLineZoom($("cTr"), trace.ctl, () => trace.draw());
